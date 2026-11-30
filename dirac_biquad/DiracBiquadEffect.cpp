@@ -111,6 +111,8 @@ int DiracBiquadEffect::Configure(const effect_config_t &config) {
         return 0;
     }
 
+    chainRunning_ = false;
+
     // Re-read the QEM parity state on every configure. The rate also sets the
     // watcher's poll window, and the request is serviced within it.
     configWatcher_.SetSampleRate(config.inputCfg.samplingRate);
@@ -301,7 +303,7 @@ void DiracBiquadEffect::ApplySnapshot(bool force, bool fromSetConfig) {
     // ~8 ms hole in the stream.
     // A non-identical SET_CONFIG forces the rebuild; the filter's own configured
     // state only clears when it refuses the input.
-    if (fromSetConfig || !filter_.Configured()) {
+    if (fromSetConfig) {
         if (filter_.Configure(sampleRateHz, channelCount, targetGains)) {
             memcpy(gainsHalfDb_, targetGains, sizeof(gainsHalfDb_));
             if (planMatches) {
