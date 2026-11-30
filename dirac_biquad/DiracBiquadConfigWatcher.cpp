@@ -237,21 +237,28 @@ void DiracBiquadConfigWatcher::Loop() {
     }
 }
 
+void DiracBiquadConfigWatcher::RecordLoadError(int error) {
+    if (error == lastLoadError_) {
+        return;
+    }
+    lastLoadError_ = error;
+    ALOGW("%s: state file %s unusable (%s); keeping last good state", __func__,
+          DiracBiquadConfig::ConfigPath(), strerror(error));
+}
+
 void DiracBiquadConfigWatcher::PublishOnce(bool force) {
     struct stat st;
     // The timestamp is only read here, never recorded: it is committed once the
     // file has been parsed, because a writer that truncates the file and rewrites
     // it inside one clock tick would otherwise be skipped for good - the
     // timestamp taken from the empty file is the one the finished file carries.
+    errno = 0;
     const bool haveStat = stat(DiracBiquadConfig::ConfigPath(), &st) == 0;
-    if (!force) {
-        if (!haveStat) {
-            return;
-        }
-        if (mtimeValid_ && static_cast<int64_t>(st.st_mtim.tv_sec) == mtimeSec_ &&
-            st.st_mtim.tv_nsec == mtimeNsec_) {
-            return;
-        }
+    const int statError = errno;
+    if (haveStat && !force && lastLoadError_ == 0 && mtimeValid_ &&
+        static_cast<int64_t>(st.st_mtim.tv_sec) == mtimeSec_ &&
+        st.st_mtim.tv_nsec == mtimeNsec_) {
+        return;
     }
 
     int gains[DiracBiquadConfig::kBandCount];
@@ -261,7 +268,9 @@ void DiracBiquadConfigWatcher::PublishOnce(bool force) {
     double volumeDb = lastGoodVolumeDb_;
 
     int error = 0;
-    if (DiracBiquadConfig::Load(gains, &enabled, &fallback, &volumeDb, &error)) {
+    const bool loaded = haveStat &&
+            DiracBiquadConfig::Load(gains, &enabled, &fallback, &volumeDb, &error);
+    if (loaded) {
         memcpy(lastGoodGainsHalfDb_, gains, sizeof(gains));
         lastGoodEnabled_ = enabled;
         lastGoodFallback_ = fallback;
@@ -270,18 +279,14 @@ void DiracBiquadConfigWatcher::PublishOnce(bool force) {
         // Only now is the file's timestamp the state's timestamp: a file that
         // could not be parsed keeps its previous mtime on record, so the next poll
         // reads it again instead of skipping it as unchanged.
-        if (haveStat) {
-            mtimeSec_ = static_cast<int64_t>(st.st_mtim.tv_sec);
-            mtimeNsec_ = st.st_mtim.tv_nsec;
-            mtimeValid_ = true;
-        }
-    } else if (error != lastLoadError_) {
+        mtimeSec_ = static_cast<int64_t>(st.st_mtim.tv_sec);
+        mtimeNsec_ = st.st_mtim.tv_nsec;
+        mtimeValid_ = true;
+    } else {
         // Keep the last good state: an unreadable or torn file must never
-        // silently convert the effect to a full pass-through. Log each distinct
-        // failure once, so an EACCES is visible without flooding logcat.
-        lastLoadError_ = error;
-        ALOGW("%s: state file %s unusable (%s); keeping last good state", __func__,
-              DiracBiquadConfig::ConfigPath(), strerror(error));
+        // silently convert the effect to a full pass-through.
+        const int loadError = haveStat ? error : statError;
+        RecordLoadError(loadError != 0 ? loadError : EIO);
     }
 
     // Build the plan for the rate and gains this snapshot will carry. This runs
@@ -350,7 +355,7 @@ void DiracBiquadConfigWatcher::PublishOnce(bool force) {
     publishedGeneration_.store(snapshot.generation, std::memory_order_release);
     // Seed the next instance from this state, but only when it really came from
     // the file: a baked or failed read must not overwrite the last real state.
-    if (lastLoadError_ == 0 && mtimeValid_) {
+    if (loaded) {
         PublishSeed(snapshot);
     }
 }

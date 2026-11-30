@@ -121,6 +121,10 @@ class DiracBiquadConfigWatcher {
     static void *ThreadMain(void *self);
     void Loop();
     void PublishOnce(bool force);
+
+    // Reports a load failure once per consecutive error value, keeping the last
+    // good state; a successful load clears it.
+    void RecordLoadError(int error);
     void Publish(const DiracBiquadConfigSnapshot &snapshot);
     // Writer thread only.
     DiracBiquadConfigSnapshot MakeSnapshot(unsigned sampleRateHz, const Biquad *designed,
