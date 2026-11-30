@@ -96,8 +96,10 @@ class DiracBandShaper {
     static constexpr unsigned kMaxStages = DiracBandPlan::kMaxStages;
 
     // Builds the law and the engagement slew and leaves the stage with no plan:
-    // the recovered level stage, applied broadband. Allocates nothing.
-    void Configure(unsigned sampleRateHz, unsigned channelCount, const DiracLimiter::Params &law);
+    // the recovered level stage, applied broadband. Returns false when the law
+    // cannot be configured for this stream, leaving the stage unconfigured.
+    // Allocates nothing.
+    bool Configure(unsigned sampleRateHz, unsigned channelCount, const DiracLimiter::Params &law);
 
     // Adopts a plan built for this stage's rate. Returns false and changes
     // nothing on a rate mismatch, an invalid plan, a non-finite coefficient, or a

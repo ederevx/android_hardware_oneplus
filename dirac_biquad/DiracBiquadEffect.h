@@ -34,7 +34,7 @@ class DiracBiquadEffect {
   public:
     // Re-runnable, but a repeated INIT clears the stream configuration: a
     // SET_CONFIG must follow before the effect processes again.
-    int Init();
+    void Init();
 
     // An unchanged rate, channel count and format is a no-op: AudioFlinger
     // re-sends a configuration to a live effect.
@@ -46,7 +46,9 @@ class DiracBiquadEffect {
     // Returns -ENODATA once a disabled effect has handed back to the dry stream.
     int32_t Process(const audio_buffer_t *inBuffer, audio_buffer_t *outBuffer);
 
-    void SetEnabled(bool enabled);
+    // Refused before the first accepted SET_CONFIG, because there is no stream
+    // to enable yet; returns the reply status the caller publishes.
+    int SetEnabled(bool enabled);
     void SetDevice(audio_devices_t device);
 
     // Marks the effect uninitialised and stops the watcher thread.
@@ -55,6 +57,10 @@ class DiracBiquadEffect {
     bool Initialized() const { return state_ != kUninitialized; }
     const effect_config_t &Config() const { return config_; }
     void Dump(int fd) const;
+
+    // Counts an unsupported command for the dump: a rejected command is a
+    // caller's error, so it is answered without a log write and reported here.
+    void CountUnhandledCommand() { ++unhandledCommands_; }
 
   private:
     enum State { kUninitialized = 0, kInitialized, kActive };
@@ -70,7 +76,7 @@ class DiracBiquadEffect {
     void PassThrough(const audio_buffer_t *inBuffer, audio_buffer_t *outBuffer) const;
 
     uint32_t state_ = kUninitialized;
-    // True once any SET_CONFIG has been received.
+    // True once SET_CONFIG has accepted the PCM buffer configuration.
     bool configured_ = false;
     bool enabled_ = false;
 
@@ -78,6 +84,10 @@ class DiracBiquadEffect {
 
     // Dirac-QEM parity state, reloaded on configure and on every device change.
     int gainsHalfDb_[DiracBiquadFilter::kBandCount] = {};
+    // The baked preset a stream that has never applied a curve builds from, so
+    // the initial seed and the applied curve stay distinct.
+    int initialGainsHalfDb_[DiracBiquadFilter::kBandCount] = {};
+    bool haveAppliedGains_ = false;
     bool diracEnabled_ = false;
     // The software-fallback switch: the effect is a fallback for routes the
     // HAL/DSP Dirac topology cannot reach, so it stays bypassed unless the user
@@ -86,14 +96,15 @@ class DiracBiquadEffect {
     // Stream attenuation from `volume_db` in the QEM state file, kept for the
     // dump and the additive conf contract; nothing consumes it.
     double volumeDb_ = DiracBiquadConfig::kUnknownVolumeDb;
-    // The snapshot generation the chain was last rebuilt from.
-    uint64_t appliedGeneration_ = 0;
+    // The last snapshot examined, including publications that only updated flags.
+    uint64_t seenSnapshotGeneration_ = 0;
     // False while the stream goes out unprocessed: the framework's STARTING
     // bypass before the first ENABLE, and every frame this effect's gate closes.
     bool chainRunning_ = false;
 
     uint32_t planRefusals_ = 0;
     uint32_t buffersBeforeEngage_ = 0;
+    uint32_t unhandledCommands_ = 0;
 
     // Owns the only thread that touches the QEM state file. The mixer thread
     // reads a published snapshot and takes no filesystem call.

@@ -107,6 +107,9 @@ class DiracBiquadFilter {
     // A successful call leaves the chain fresh: the coefficients are rebuilt and
     // the memories behind them are cleared, so a caller that reconfigures
     // mid-stream does not have the previous configuration ring into the new one.
+    // Returns false when the rate or channel count is unsupported or a stage
+    // cannot be built, leaving the chain unconfigured; the rate and channel
+    // count it accepted are what the caller's PCM pass-through uses.
     bool Configure(unsigned sampleRateHz, unsigned channelCount,
                    const int gainsHalfDb[kBandCount]);
 
@@ -121,6 +124,13 @@ class DiracBiquadFilter {
 
     void Reset();
 
+    // Drops the stream's validity: the chain is no longer built for the accepted
+    // configuration, so the owner must pass the stream through until a later
+    // Configure succeeds. Clears the bend plan with it, because a plan is a
+    // property of that configuration, and restarts the engage ramp so a rebuild
+    // is never spliced against a chain that was running before it.
+    void Invalidate();
+
     // The effect reads this instead of keeping its own copy of that state.
     bool Configured() const { return configured_; }
 
@@ -134,7 +144,10 @@ class DiracBiquadFilter {
     bool Disengaged() const { return !fadeIn_ && engageDelay_ == 0 && fadePosition_ == 0; }
 
     // Diagnostics for the effect dump.
-    unsigned NonFiniteFlushes() const { return nonFiniteFlushes_; }
+    // Channels reset after non-finite cascade output, since the last INIT, so a
+    // dump can tell whether the emergency path ran.
+    unsigned CascadeRecoveries() const { return cascadeRecoveries_; }
+    void ResetCascadeRecoveries() { cascadeRecoveries_ = 0; }
     unsigned FadePosition() const { return fadePosition_; }
     bool FadeIn() const { return fadeIn_; }
 
@@ -200,9 +213,8 @@ class DiracBiquadFilter {
     unsigned engageDelay_ = 0;
     unsigned fadePosition_ = 0;
     bool fadeIn_ = true;
-    // Count of non-finite input or cascade samples flushed since the last
-    // Init, so the effect dump can tell whether the emergency path ran.
-    unsigned nonFiniteFlushes_ = 0;
+    // Channels reset after non-finite cascade output, since the last INIT.
+    unsigned cascadeRecoveries_ = 0;
     // The fixed signature: one coefficient set for the stream rate, and one
     // state holder per channel.
     DiracSignatureCoefficients signature_;
