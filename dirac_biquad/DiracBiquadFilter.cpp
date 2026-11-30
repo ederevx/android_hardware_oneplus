@@ -306,10 +306,8 @@ float DiracBiquadFilter::EngageWet() {
 
 float DiracBiquadFilter::ProcessSample(float x, unsigned channel) {
     // A non-finite sample stored in the cascade's IIR state persists there, so
-    // every later output stays non-finite; an ACCUMULATE buffer is one source.
-    // Flush it before it reaches any memory.
+    // every later output stays non-finite. Flush it before it reaches any memory.
     if (!std::isfinite(x)) {
-        ++nonFiniteFlushes_;
         x = 0.0f;
     }
     x = signatureBank_[channel].ProcessSample(signature_, x);
@@ -322,7 +320,7 @@ float DiracBiquadFilter::ProcessSample(float x, unsigned channel) {
     // of carrying it into the limiters. This is an emergency flush of that
     // channel's state, not a smooth operation.
     if (!std::isfinite(x)) {
-        ++nonFiniteFlushes_;
+        ++cascadeRecoveries_;
         ResetBiquads(channel);
         return 0.0f;
     }

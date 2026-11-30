@@ -144,7 +144,10 @@ class DiracBiquadFilter {
     bool Disengaged() const { return !fadeIn_ && engageDelay_ == 0 && fadePosition_ == 0; }
 
     // Diagnostics for the effect dump.
-    unsigned NonFiniteFlushes() const { return nonFiniteFlushes_; }
+    // Channels reset after non-finite cascade output, since the last INIT, so a
+    // dump can tell whether the emergency path ran.
+    unsigned CascadeRecoveries() const { return cascadeRecoveries_; }
+    void ResetCascadeRecoveries() { cascadeRecoveries_ = 0; }
     unsigned FadePosition() const { return fadePosition_; }
     bool FadeIn() const { return fadeIn_; }
 
@@ -210,9 +213,8 @@ class DiracBiquadFilter {
     unsigned engageDelay_ = 0;
     unsigned fadePosition_ = 0;
     bool fadeIn_ = true;
-    // Count of non-finite input or cascade samples flushed since the last
-    // Init, so the effect dump can tell whether the emergency path ran.
-    unsigned nonFiniteFlushes_ = 0;
+    // Channels reset after non-finite cascade output, since the last INIT.
+    unsigned cascadeRecoveries_ = 0;
     // The fixed signature: one coefficient set for the stream rate, and one
     // state holder per channel.
     DiracSignatureCoefficients signature_;

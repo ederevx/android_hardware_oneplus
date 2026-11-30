@@ -37,38 +37,37 @@ double ToDb(float gain) {
 
 }  // namespace
 
-int DiracBiquadEffect::Init() {
+void DiracBiquadEffect::Init() {
+    const bool firstInit = !Initialized();
+    if (firstInit) {
+        DiracBiquadConfig::Fallback(initialGainsHalfDb_, &diracEnabled_, &fallback_, &volumeDb_);
+    }
+
+    DiracBiquadConfigSnapshot snapshot;
+    if (configWatcher_.Read(&snapshot)) {
+        if (firstInit) {
+            memcpy(initialGainsHalfDb_, snapshot.gainsHalfDb, sizeof(initialGainsHalfDb_));
+        }
+        diracEnabled_ = snapshot.diracEnabled;
+        fallback_ = snapshot.fallback;
+        volumeDb_ = snapshot.volumeDb;
+    }
+
     state_ = kInitialized;
     configured_ = false;
     enabled_ = false;
-    fallback_ = false;
     device_ = AUDIO_DEVICE_NONE;
-    appliedGeneration_ = 0;
+    seenSnapshotGeneration_ = 0;
     chainRunning_ = false;
     planRefusals_ = 0;
     buffersBeforeEngage_ = 0;
-    DiracBiquadConfig::Fallback(gainsHalfDb_, &diracEnabled_, &fallback_, &volumeDb_);
-    // The effect is created per music session, so the watcher's constructor seeds
-    // its state from the last real read of the file (or the baked preset). Take
-    // that before Start, so the first SET_CONFIG builds the chain with the state
-    // the user already chose rather than the baked preset.
-    {
-        DiracBiquadConfigSnapshot snapshot;
-        if (configWatcher_.Read(&snapshot)) {
-            memcpy(gainsHalfDb_, snapshot.gainsHalfDb, sizeof(gainsHalfDb_));
-            diracEnabled_ = snapshot.diracEnabled;
-            fallback_ = snapshot.fallback;
-            volumeDb_ = snapshot.volumeDb;
-        }
+    config_ = {};
+    filter_.Invalidate();
+    filter_.ResetCascadeRecoveries();
+
+    if (firstInit) {
+        configWatcher_.Start();
     }
-    configWatcher_.Start();
-
-    // INIT is a full (re)initialisation, so the configuration is cleared here;
-    // EFFECT_CMD_RESET must not clear it (see Reset).
-    memset(&config_, 0, sizeof(config_));
-
-    Reset();
-    return 0;
 }
 
 int DiracBiquadEffect::Configure(const effect_config_t &config) {
@@ -135,6 +134,12 @@ void DiracBiquadEffect::Reset() {
 }
 
 int32_t DiracBiquadEffect::Process(const audio_buffer_t *inBuffer, audio_buffer_t *outBuffer) {
+    // No stream has been accepted yet: INIT cleared it, so there is no buffer
+    // layout to synthesize a dry sample in.
+    if (!configured_) {
+        return -EINVAL;
+    }
+
     // Lock-free: the audio deadline takes no filesystem call, and only
     // SET_CONFIG builds a stream configuration.
     ApplySnapshot(/*force=*/false, /*fromSetConfig=*/false);
@@ -180,12 +185,17 @@ int32_t DiracBiquadEffect::Process(const audio_buffer_t *inBuffer, audio_buffer_
     return 0;
 }
 
-void DiracBiquadEffect::SetEnabled(bool enabled) {
+int DiracBiquadEffect::SetEnabled(bool enabled) {
+    if (enabled && !configured_) {
+        return -ENODEV;
+    }
+
     enabled_ = enabled;
     state_ = kActive;
     // This handler runs on the mixer thread, so it applies the flags only.
     configWatcher_.RequestReload();
     ApplySnapshot(/*force=*/true, /*fromSetConfig=*/false);
+    return 0;
 }
 
 void DiracBiquadEffect::SetDevice(audio_devices_t device) {
@@ -249,7 +259,7 @@ void DiracBiquadEffect::ApplySnapshot(bool force, bool fromSetConfig) {
     }
 
     // Nothing is copied while the state stands still.
-    if (!force && configWatcher_.SnapshotGeneration() == appliedGeneration_) {
+    if (!force && configWatcher_.SnapshotGeneration() == seenSnapshotGeneration_) {
         return;
     }
 
@@ -257,17 +267,15 @@ void DiracBiquadEffect::ApplySnapshot(bool force, bool fromSetConfig) {
     const bool haveSnapshot = configWatcher_.Read(&snapshot);
     bool gainsChanged = false;
     if (haveSnapshot) {
-        if (!force && snapshot.generation == appliedGeneration_) {
+        if (!force && snapshot.generation == seenSnapshotGeneration_) {
             return;
         }
-        // gainsChanged is against the gains still applied: when a curve change
-        // cannot be adopted with its plan the applied pair is held and this stays
-        // true, so the next matching publication retries.
-        gainsChanged =
+        // A snapshot can carry flags before its curve is usable at this rate.
+        gainsChanged = !haveAppliedGains_ ||
                 memcmp(snapshot.gainsHalfDb, gainsHalfDb_, sizeof(gainsHalfDb_)) != 0;
-        appliedGeneration_ = snapshot.generation;
-        // The flags apply unconditionally; the gains apply only together with
-        // their plan, below, so gainsHalfDb_ keeps the applied pair.
+        seenSnapshotGeneration_ = snapshot.generation;
+        // The flags apply as observed; the curve applies through its own
+        // coefficients, and gainsHalfDb_ tracks the pair actually applied.
         diracEnabled_ = snapshot.diracEnabled;
         fallback_ = snapshot.fallback;
         volumeDb_ = snapshot.volumeDb;
@@ -287,7 +295,8 @@ void DiracBiquadEffect::ApplySnapshot(bool force, bool fromSetConfig) {
     const unsigned channelCount =
             audio_channel_count_from_out_mask(config_.inputCfg.channels);
     const unsigned sampleRateHz = config_.inputCfg.samplingRate;
-    const int *const targetGains = haveSnapshot ? snapshot.gainsHalfDb : gainsHalfDb_;
+    const int *const retainedGains = haveAppliedGains_ ? gainsHalfDb_ : initialGainsHalfDb_;
+    const int *const targetGains = haveSnapshot ? snapshot.gainsHalfDb : retainedGains;
     // The filter's AdoptBendPlan re-checks the rate and gains; this decides
     // whether the pair can be applied together at all.
     const bool planMatches =
@@ -305,9 +314,12 @@ void DiracBiquadEffect::ApplySnapshot(bool force, bool fromSetConfig) {
     // state only clears when it refuses the input.
     if (fromSetConfig) {
         if (filter_.Configure(sampleRateHz, channelCount, targetGains)) {
-            memcpy(gainsHalfDb_, targetGains, sizeof(gainsHalfDb_));
+            if (targetGains != gainsHalfDb_) {
+                memcpy(gainsHalfDb_, targetGains, sizeof(gainsHalfDb_));
+            }
+            haveAppliedGains_ = true;
             if (planMatches) {
-                filter_.AdoptBendPlan(snapshot.plan);
+                AdoptPlanOrClear(snapshot.plan);
             }
         }
     } else if (gainsChanged && snapshot.bandsRateHz == sampleRateHz) {
@@ -320,13 +332,14 @@ void DiracBiquadEffect::ApplySnapshot(bool force, bool fromSetConfig) {
         // rate change brings the matching set.
         if (filter_.UpdateGains(targetGains, snapshot.userBands)) {
             memcpy(gainsHalfDb_, targetGains, sizeof(gainsHalfDb_));
+            haveAppliedGains_ = true;
+            if (planMatches) {
+                AdoptPlanOrClear(snapshot.plan);
+            } else {
+                filter_.ClearBendPlan();
+            }
         }
-        if (planMatches) {
-            AdoptPlanOrClear(snapshot.plan);
-        } else {
-            filter_.ClearBendPlan();
-        }
-    } else if (!filter_.HasBendPlan() && planMatches) {
+    } else if (!gainsChanged && !filter_.HasBendPlan() && planMatches) {
         // The chain is built but has no plan yet - the window after a configure
         // or a rate change - so adopt the matching plan without touching the
         // curve.
@@ -358,9 +371,9 @@ void DiracBiquadEffect::Dump(int fd) const {
             static_cast<double>(DiracBiquadFilter::PeakStage().thresholdDb),
             static_cast<double>(DiracBiquadFilter::PeakStage().maxAttenuationDb));
     dprintf(fd, "Dirac Biquad Filter: accessMode %d chainRunning %d"
-            " buffersBeforeEngage %u planRefusals %u nonFiniteFlushes %u"
+            " buffersBeforeEngage %u planRefusals %u cascadeRecoveries %u"
             " fade %s %u\n",
             static_cast<int>(config_.outputCfg.accessMode), chainRunning_,
-            buffersBeforeEngage_, planRefusals_, filter_.NonFiniteFlushes(),
+            buffersBeforeEngage_, planRefusals_, filter_.CascadeRecoveries(),
             filter_.FadeIn() ? "in" : "out", filter_.FadePosition());
 }
