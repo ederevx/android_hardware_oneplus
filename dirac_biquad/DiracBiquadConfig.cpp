@@ -62,7 +62,9 @@ bool ParseBands(const char *value, int gains[DiracBiquadConfig::kBandCount]) {
     char buffer[128];
     snprintf(buffer, sizeof(buffer), "%s", value);
     size_t index = 0;
-    for (char *token = strtok(buffer, ";, \t"); token != nullptr; token = strtok(nullptr, ";, \t")) {
+    char *save = nullptr;
+    for (char *token = strtok_r(buffer, ";, \t", &save); token != nullptr;
+         token = strtok_r(nullptr, ";, \t", &save)) {
         if (index >= DiracBiquadConfig::kBandCount) {
             return false;
         }
@@ -74,6 +76,17 @@ bool ParseBands(const char *value, int gains[DiracBiquadConfig::kBandCount]) {
         gains[index++] = static_cast<int>(parsed);
     }
     return index == DiracBiquadConfig::kBandCount;
+}
+
+bool ParseBoolean(const char *value, bool *out) {
+    char *end = nullptr;
+    errno = 0;
+    const long parsed = strtol(value, &end, 10);
+    if (end == value || *end != '\0' || errno == ERANGE) {
+        return false;
+    }
+    *out = parsed != 0;
+    return true;
 }
 
 // A usable value is a finite, strictly positive attenuation. Everything else,
@@ -120,6 +133,7 @@ bool DiracBiquadConfig::Load(int gainsHalfDb[kBandCount], bool *enabled, bool *f
     bool parsedFallback = false;
     bool haveEnabled = false;
     bool haveBands = false;
+    bool malformedBoolean = false;
     double parsedVolumeDb = kUnknownVolumeDb;
 
     FILE *file = fopen(kConfigPath, "re");
@@ -131,7 +145,11 @@ bool DiracBiquadConfig::Load(int gainsHalfDb[kBandCount], bool *enabled, bool *f
     }
 
     char line[256];
-    while (fgets(line, sizeof(line), file) != nullptr) {
+    for (;;) {
+        errno = 0;
+        if (fgets(line, sizeof(line), file) == nullptr) {
+            break;
+        }
         char *text = Trim(line);
         if (*text == '\0' || *text == '#') {
             continue;
@@ -145,26 +163,32 @@ bool DiracBiquadConfig::Load(int gainsHalfDb[kBandCount], bool *enabled, bool *f
         const char *value = Trim(equals + 1);
 
         if (strcmp(key, "enabled") == 0) {
-            parsedEnabled = strtol(value, nullptr, 10) != 0;
-            haveEnabled = true;
+            if (ParseBoolean(value, &parsedEnabled)) {
+                haveEnabled = true;
+            } else {
+                malformedBoolean = true;
+            }
         } else if (strcmp(key, "fallback") == 0) {
-            parsedFallback = strtol(value, nullptr, 10) != 0;
+            if (!ParseBoolean(value, &parsedFallback)) {
+                malformedBoolean = true;
+            }
         } else if (strcmp(key, "bands") == 0) {
             haveBands = ParseBands(value, gains);
         } else if (strcmp(key, "volume_db") == 0) {
             parsedVolumeDb = ParseVolumeDb(value);
         }
     }
-    const int readError = ferror(file);
+    const int readErrno = errno;
+    const bool readFailed = ferror(file) != 0;
     fclose(file);
 
-    if (readError != 0) {
+    if (readFailed) {
         if (errorCode != nullptr) {
-            *errorCode = readError;
+            *errorCode = readErrno != 0 ? readErrno : EIO;
         }
         return false;
     }
-    if (!haveEnabled || !haveBands) {
+    if (malformedBoolean || !haveEnabled || !haveBands) {
         if (errorCode != nullptr) {
             *errorCode = EINVAL;
         }

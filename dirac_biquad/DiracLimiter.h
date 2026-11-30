@@ -17,7 +17,7 @@
 
 #pragma once
 
-#include <vector>
+#include <memory>
 
 // One limiter stage of the host chain; the class is instantiated twice.
 //
@@ -79,8 +79,11 @@ class DiracLimiter {
     };
 
     // Builds the detector, the smoothing coefficients and the look-ahead ring
-    // for the stream rate. An unsupported combination leaves the stage bypassed.
-    void Configure(unsigned sampleRateHz, unsigned channelCount, const Params &params);
+    // for the stream rate. Returns false for an unsupported combination or a
+    // ring that cannot be allocated, leaving the stage bypassed either way; the
+    // ring is the one allocation, so it is taken here rather than on the audio
+    // path.
+    bool Configure(unsigned sampleRateHz, unsigned channelCount, const Params &params);
 
     // Replaces the attenuation cap, never past the configured one, and keeps
     // every detector and smoothing state, so a live cap change does not reset
@@ -150,7 +153,7 @@ class DiracLimiter {
 
   private:
     Envelope channels_[kMaxChannels];
-    std::vector<float> delay_;
+    std::unique_ptr<float[]> delay_;
     Params params_{};
     float kdbPerLog2_ = 0.0f;
     float levelMemoryCoef_ = 0.0f;

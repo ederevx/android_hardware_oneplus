@@ -121,6 +121,10 @@ class DiracBiquadConfigWatcher {
     static void *ThreadMain(void *self);
     void Loop();
     void PublishOnce(bool force);
+
+    // Reports a load failure once per consecutive error value, keeping the last
+    // good state; a successful load clears it.
+    void RecordLoadError(int error);
     void Publish(const DiracBiquadConfigSnapshot &snapshot);
     // Writer thread only.
     DiracBiquadConfigSnapshot MakeSnapshot(unsigned sampleRateHz, const Biquad *designed,
@@ -145,8 +149,9 @@ class DiracBiquadConfigWatcher {
 
     // The plan last built. `lastPlan_` has exactly one owner, this helper thread,
     // and is rebuilt whenever the rate or the gains it covers move; `plannedRate_`
-    // is the rate the last build actually covered, so a rate that moved while a
-    // build ran is seen and replanned. The planner itself is not a member: its
+    // is the rate last considered, including a build that produced no plan, so a
+    // rate that moved while a build ran is seen and replanned. The planner itself
+    // is not a member: its
     // grid scratch is about 125 KiB, a build is a function of the rate and the
     // gains alone, and the effect is created per session, so PublishOnce allocates
     // it for the build and a session that keeps the seeded plan never pays for it.

@@ -19,6 +19,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <new>
 
 namespace {
 
@@ -59,11 +61,24 @@ unsigned SamplesForMs(float milliseconds, unsigned sampleRateHz) {
 
 }  // namespace
 
-void DiracLimiter::Configure(unsigned sampleRateHz, unsigned channelCount, const Params &params) {
+bool DiracLimiter::Configure(unsigned sampleRateHz, unsigned channelCount,
+                             const Params &params) {
+    configured_ = false;
     if (sampleRateHz == 0 || channelCount == 0 || channelCount > kMaxChannels ||
         params.window == 0 || params.slope == 0.0f) {
-        configured_ = false;
-        return;
+        return false;
+    }
+
+    const unsigned delaySamples = SamplesForMs(params.lookaheadMs, sampleRateHz);
+    size_t delayCount;
+    if (__builtin_mul_overflow(static_cast<size_t>(kMaxChannels),
+                               static_cast<size_t>(delaySamples), &delayCount) ||
+        delayCount > std::numeric_limits<size_t>::max() / sizeof(float)) {
+        return false;
+    }
+    delay_.reset(delayCount != 0 ? new (std::nothrow) float[delayCount] : nullptr);
+    if (delayCount != 0 && delay_ == nullptr) {
+        return false;
     }
 
     params_ = params;
@@ -72,7 +87,7 @@ void DiracLimiter::Configure(unsigned sampleRateHz, unsigned channelCount, const
     releaseCoef_ = TimeConstantCoef(sampleRateHz, params.window, params.releaseMs);
     attackCoef_ = TimeConstantCoef(sampleRateHz, params.window, params.attackMs);
     holdSamples_ = SamplesForMs(params.peakHoldMs, sampleRateHz);
-    delaySamples_ = SamplesForMs(params.lookaheadMs, sampleRateHz);
+    delaySamples_ = delaySamples;
 
     // The ceiling's law and the detector's law are the same one, so a slope of
     // one lets the ceiling's level-to-dB-to-gain round trip be precomputed as a
@@ -87,8 +102,6 @@ void DiracLimiter::Configure(unsigned sampleRateHz, unsigned channelCount, const
         boundKneeGain_ = static_cast<float>(std::exp(halfKnee * kLn10Over20));
         boundKneeInverse_ = 1.0f / boundKneeGain_;
     }
-
-    delay_.assign(static_cast<size_t>(kMaxChannels) * delaySamples_, 0.0f);
 
     // The true-peak detector evaluates (P-1) fractional phases at p/P between
     // samples with a windowed-sinc of L = 2*taps coefficients, so it estimates
@@ -184,6 +197,7 @@ void DiracLimiter::Configure(unsigned sampleRateHz, unsigned channelCount, const
     channelCount_ = channelCount;
     Reset();
     configured_ = true;
+    return true;
 }
 
 void DiracLimiter::SetMaxAttenuationDb(float maxAttenuationDb) {
@@ -199,7 +213,9 @@ void DiracLimiter::Reset() {
     for (unsigned ch = 0; ch < kMaxChannels; ++ch) {
         channels_[ch] = Envelope{};
     }
-    std::fill(delay_.begin(), delay_.end(), 0.0f);
+    if (delay_ != nullptr) {
+        std::fill_n(delay_.get(), static_cast<size_t>(kMaxChannels) * delaySamples_, 0.0f);
+    }
 }
 
 float DiracLimiter::TargetDb(float levelDb) const {
@@ -258,8 +274,9 @@ float DiracLimiter::ProcessSample(float x, unsigned channel) {
     }
 
     Envelope &env = channels_[channel];
-    float *delay = delaySamples_ > 0 ? delay_.data() + static_cast<size_t>(channel) * delaySamples_
-                                     : nullptr;
+    float *delay = delaySamples_ > 0
+            ? delay_.get() + static_cast<size_t>(channel) * delaySamples_
+            : nullptr;
 
     // Look-ahead: emit the input written delaySamples_ ago, then store this one.
     float delayed = x;

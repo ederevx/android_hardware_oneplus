@@ -50,16 +50,12 @@
 //
 // This file is the C ABI alone; DiracBiquadEffect owns the semantics.
 
-#define LOG_TAG "dirac_biquad"
-
 #include <errno.h>
 #include <new>
 #include <stdint.h>
 #include <string.h>
 
 #include <type_traits>
-
-#include <log/log.h>
 
 #include <hardware/audio_effect.h>
 
@@ -148,14 +144,14 @@ static int32_t DiracBiquad_Command(effect_handle_t self, uint32_t cmdCode, uint3
         return -EINVAL;
     }
 
-    ALOGV("%s: command %u cmdSize %u", __func__, cmdCode, cmdSize);
-
     switch (cmdCode) {
         case EFFECT_CMD_INIT:
-            if (pReplyData == nullptr || replySize == nullptr || *replySize != sizeof(int)) {
+            if (cmdSize != 0 || pReplyData == nullptr || replySize == nullptr ||
+                *replySize != sizeof(int)) {
                 return -EINVAL;
             }
-            *reinterpret_cast<int *>(pReplyData) = module->effect.Init();
+            module->effect.Init();
+            *reinterpret_cast<int *>(pReplyData) = 0;
             break;
 
         case EFFECT_CMD_SET_CONFIG:
@@ -182,11 +178,12 @@ static int32_t DiracBiquad_Command(effect_handle_t self, uint32_t cmdCode, uint3
 
         case EFFECT_CMD_ENABLE:
         case EFFECT_CMD_DISABLE:
-            if (pReplyData == nullptr || replySize == nullptr || *replySize != sizeof(int)) {
+            if (cmdSize != 0 || pReplyData == nullptr || replySize == nullptr ||
+                *replySize != sizeof(int)) {
                 return -EINVAL;
             }
-            module->effect.SetEnabled(cmdCode == EFFECT_CMD_ENABLE);
-            *reinterpret_cast<int *>(pReplyData) = 0;
+            *reinterpret_cast<int *>(pReplyData) =
+                    module->effect.SetEnabled(cmdCode == EFFECT_CMD_ENABLE);
             break;
 
         case EFFECT_CMD_SET_DEVICE:
@@ -202,6 +199,10 @@ static int32_t DiracBiquad_Command(effect_handle_t self, uint32_t cmdCode, uint3
             // the device this effect gates on would make an input look like an
             // output. The host chain gates on the output route alone, so this is
             // accepted and ignored.
+            break;
+
+        case EFFECT_CMD_SET_AUDIO_MODE:
+            // Audio mode does not affect the output-route gate.
             break;
 
         case EFFECT_CMD_DUMP: {
@@ -239,7 +240,7 @@ static int32_t DiracBiquad_Command(effect_handle_t self, uint32_t cmdCode, uint3
         }
 
         case EFFECT_CMD_SET_PARAM:
-            if (pCmdData == nullptr || cmdSize != sizeof(effect_param_t) ||
+            if (pCmdData == nullptr || cmdSize < sizeof(effect_param_t) ||
                 pReplyData == nullptr || replySize == nullptr ||
                 *replySize != sizeof(int)) {
                 return -EINVAL;
@@ -248,7 +249,7 @@ static int32_t DiracBiquad_Command(effect_handle_t self, uint32_t cmdCode, uint3
             break;
 
         default:
-            ALOGW("%s: unhandled command %u", __func__, cmdCode);
+            module->effect.CountUnhandledCommand();
             return -EINVAL;
     }
 
@@ -282,8 +283,8 @@ static int32_t DiracBiquadLib_Create(const effect_uuid_t *uuid, int32_t /* sessi
     }
 
     // The module is built without exceptions, so a failed operator new would
-    // reach std::terminate and take the effects HAL down with it; the module is
-    // the only allocation, and a create that cannot have it reports so.
+    // reach std::terminate and take the effects HAL down with it; a failed module
+    // allocation is reported to the factory.
     dirac_biquad_module_t *module = new (std::nothrow) dirac_biquad_module_t{};
     if (module == nullptr) {
         return -ENOMEM;
@@ -291,11 +292,7 @@ static int32_t DiracBiquadLib_Create(const effect_uuid_t *uuid, int32_t /* sessi
 
     module->itfe = &gDiracBiquadInterface;
 
-    const int ret = module->effect.Init();
-    if (ret < 0) {
-        delete module;
-        return ret;
-    }
+    module->effect.Init();
 
     *pHandle = reinterpret_cast<effect_handle_t>(module);
     return 0;
