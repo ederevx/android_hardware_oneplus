@@ -21,11 +21,12 @@
 
 #include "DiracChainStages.h"
 
-void DiracBandShaper::Configure(unsigned sampleRateHz, unsigned channelCount,
+bool DiracBandShaper::Configure(unsigned sampleRateHz, unsigned channelCount,
                                 const DiracLimiter::Params &law) {
-    if (sampleRateHz == 0 || channelCount == 0 || channelCount > kMaxChannels) {
-        configured_ = false;
-        return;
+    configured_ = false;
+    if (sampleRateHz == 0 || channelCount == 0 || channelCount > kMaxChannels ||
+        !law_.Configure(sampleRateHz, channelCount, law)) {
+        return false;
     }
 
     sampleRateHz_ = sampleRateHz;
@@ -33,26 +34,22 @@ void DiracBandShaper::Configure(unsigned sampleRateHz, unsigned channelCount,
     // A section whose depth moved is moved to its new coefficients over this many
     // samples: 50 ms, the same fade the engagement uses.
     rampSamples_ = dirac_chain::FadeSamples(sampleRateHz);
-    law_.Configure(sampleRateHz, channelCount, law);
     slewCoef_ = static_cast<float>(
             1.0 - std::exp(-1000.0 / (static_cast<double>(sampleRateHz) * dirac_chain::kFadeMs)));
 
     for (Section &section : sections_) {
         section.active = false;
-        section.inPlan = false;
         section.reach = 0.0f;
-        section.reachTarget = 0.0f;
         for (unsigned ch = 0; ch < kMaxChannels; ++ch) {
             section.running[ch] = false;
         }
     }
-    adopted_ = DiracBandPlan{};
+    ClearPlan();
     flatCurrent_ = 1.0f;
     flatTarget_ = 1.0f;
     planWeight_ = 0.0f;
-    planTarget_ = 0.0f;
-    sectionCount_ = 0;
     configured_ = true;
+    return true;
 }
 
 bool DiracBandShaper::SameShape(const Section &section, const DiracBandPlan::Section &next,

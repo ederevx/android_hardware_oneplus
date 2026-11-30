@@ -91,9 +91,9 @@ const DiracLimiter::Params &DiracBiquadFilter::PeakStage() {
 
 bool DiracBiquadFilter::Configure(unsigned sampleRateHz, unsigned channelCount,
                                  const int gainsHalfDb[kBandCount]) {
+    Invalidate();
     if (sampleRateHz == 0 || channelCount == 0 || channelCount > kMaxChannels ||
         gainsHalfDb == nullptr) {
-        configured_ = false;
         return false;
     }
 
@@ -103,7 +103,6 @@ bool DiracBiquadFilter::Configure(unsigned sampleRateHz, unsigned channelCount,
     // chain rather than voice a rate it cannot be stable at. 44100 is the
     // lowest rate served and is included.
     if (sampleRateHz < 44100) {
-        configured_ = false;
         return false;
     }
 
@@ -123,7 +122,6 @@ bool DiracBiquadFilter::Configure(unsigned sampleRateHz, unsigned channelCount,
     // audio path, and shared by every channel.
     DiracSignatureCoefficients signature;
     if (!DiracCurveDesign::Signature(sampleRateHz, &signature)) {
-        configured_ = false;
         return false;
     }
     signature_ = signature;
@@ -145,8 +143,10 @@ bool DiracBiquadFilter::Configure(unsigned sampleRateHz, unsigned channelCount,
     // The chain build does not depend on the plan: the law, the peak stage and
     // the coefficients above are what the shaper runs, and the plan is built and
     // offered afterwards.
-    bandShaper_.Configure(sampleRateHz, channelCount, dirac_chain::LevelStage());
-    peakLimiter_.Configure(sampleRateHz, channelCount, dirac_chain::PeakStage());
+    if (!bandShaper_.Configure(sampleRateHz, channelCount, dirac_chain::LevelStage()) ||
+        !peakLimiter_.Configure(sampleRateHz, channelCount, dirac_chain::PeakStage())) {
+        return false;
+    }
 
     // A configured chain is a fresh chain. The coefficients above replace the
     // ones the filters were running with, so the memories behind them belong to
@@ -253,6 +253,14 @@ bool DiracBiquadFilter::AdoptBendPlan(const DiracBandPlan &plan) {
     return bandShaper_.AdoptPlan(plan);
 }
 
+void DiracBiquadFilter::Invalidate() {
+    configured_ = false;
+    ClearBendPlan();
+    engageDelay_ = 0;
+    fadePosition_ = 0;
+    fadeIn_ = true;
+}
+
 void DiracBiquadFilter::Reset() {
     for (unsigned ch = 0; ch < kMaxChannels; ++ch) {
         ResetBiquads(ch);
@@ -261,8 +269,9 @@ void DiracBiquadFilter::Reset() {
     peakLimiter_.Reset();
     // A reset is also a re-engagement: the next processed buffer must not splice
     // the live stream against a chain whose look-ahead ring is cold and whose
-    // filters start from rest. Reset runs from Configure (rampSamples_ is set and
-    // the peak stage is configured) and from Init (both are zero, so no fade).
+    // filters start from rest. Configure calls this after setting rampSamples_
+    // and configuring both stages, so the hold is the peak stage's own latency;
+    // a chain that was never configured holds nothing.
     engageDelay_ = peakLimiter_.LatencySamples();
     fadePosition_ = 0;
     fadeIn_ = true;
@@ -297,10 +306,8 @@ float DiracBiquadFilter::EngageWet() {
 
 float DiracBiquadFilter::ProcessSample(float x, unsigned channel) {
     // A non-finite sample stored in the cascade's IIR state persists there, so
-    // every later output stays non-finite; an ACCUMULATE buffer is one source.
-    // Flush it before it reaches any memory.
+    // every later output stays non-finite. Flush it before it reaches any memory.
     if (!std::isfinite(x)) {
-        ++nonFiniteFlushes_;
         x = 0.0f;
     }
     x = signatureBank_[channel].ProcessSample(signature_, x);
@@ -313,7 +320,7 @@ float DiracBiquadFilter::ProcessSample(float x, unsigned channel) {
     // of carrying it into the limiters. This is an emergency flush of that
     // channel's state, not a smooth operation.
     if (!std::isfinite(x)) {
-        ++nonFiniteFlushes_;
+        ++cascadeRecoveries_;
         ResetBiquads(channel);
         return 0.0f;
     }
