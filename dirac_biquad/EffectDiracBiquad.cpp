@@ -204,6 +204,10 @@ static int32_t DiracBiquad_Command(effect_handle_t self, uint32_t cmdCode, uint3
             // accepted and ignored.
             break;
 
+        case EFFECT_CMD_SET_AUDIO_MODE:
+            // Audio mode does not affect the output-route gate.
+            break;
+
         case EFFECT_CMD_DUMP: {
             if (pCmdData == nullptr || cmdSize != sizeof(uint32_t)) {
                 return -EINVAL;
@@ -239,7 +243,7 @@ static int32_t DiracBiquad_Command(effect_handle_t self, uint32_t cmdCode, uint3
         }
 
         case EFFECT_CMD_SET_PARAM:
-            if (pCmdData == nullptr || cmdSize != sizeof(effect_param_t) ||
+            if (pCmdData == nullptr || cmdSize < sizeof(effect_param_t) ||
                 pReplyData == nullptr || replySize == nullptr ||
                 *replySize != sizeof(int)) {
                 return -EINVAL;
