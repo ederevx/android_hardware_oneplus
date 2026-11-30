@@ -58,6 +58,10 @@ class DiracBiquadEffect {
     const effect_config_t &Config() const { return config_; }
     void Dump(int fd) const;
 
+    // Counts an unsupported command for the dump: a rejected command is a
+    // caller's error, so it is answered without a log write and reported here.
+    void CountUnhandledCommand() { ++unhandledCommands_; }
+
   private:
     enum State { kUninitialized = 0, kInitialized, kActive };
 
@@ -100,6 +104,7 @@ class DiracBiquadEffect {
 
     uint32_t planRefusals_ = 0;
     uint32_t buffersBeforeEngage_ = 0;
+    uint32_t unhandledCommands_ = 0;
 
     // Owns the only thread that touches the QEM state file. The mixer thread
     // reads a published snapshot and takes no filesystem call.

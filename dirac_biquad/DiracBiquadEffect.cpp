@@ -23,8 +23,6 @@
 #include <cmath>
 #include <cstdio>
 
-#include <log/log.h>
-
 #include "DiracBiquadConfig.h"
 #include "DiracRoute.h"
 #include "DiracSampleFormat.h"
@@ -205,7 +203,6 @@ int DiracBiquadEffect::SetEnabled(bool enabled) {
 
 void DiracBiquadEffect::SetDevice(audio_devices_t device) {
     device_ = device;
-    ALOGV("%s: device %#x", __func__, device_);
     // Re-read the QEM parity state so a host transition picks up the app
     // setting; this runs on the mixer thread, so it builds no stream.
     configWatcher_.RequestReload();
@@ -350,10 +347,6 @@ void DiracBiquadEffect::ApplySnapshot(bool force, bool fromSetConfig) {
         // curve.
         AdoptPlanOrClear(snapshot.plan);
     }
-    ALOGV("%s: dirac %d fallback %d volume_db %.1f gains %d;%d;%d;%d;%d;%d;%d", __func__,
-          diracEnabled_, fallback_, volumeDb_, gainsHalfDb_[0], gainsHalfDb_[1],
-          gainsHalfDb_[2], gainsHalfDb_[3], gainsHalfDb_[4], gainsHalfDb_[5],
-          gainsHalfDb_[6]);
 }
 
 void DiracBiquadEffect::Dump(int fd) const {
@@ -377,8 +370,8 @@ void DiracBiquadEffect::Dump(int fd) const {
             static_cast<double>(DiracBiquadFilter::PeakStage().maxAttenuationDb));
     dprintf(fd, "Dirac Biquad Filter: accessMode %d chainRunning %d"
             " buffersBeforeEngage %u planRefusals %u cascadeRecoveries %u"
-            " fade %s %u\n",
+            " unhandledCommands %u fade %s %u\n",
             static_cast<int>(config_.outputCfg.accessMode), chainRunning_,
             buffersBeforeEngage_, planRefusals_, filter_.CascadeRecoveries(),
-            filter_.FadeIn() ? "in" : "out", filter_.FadePosition());
+            unhandledCommands_, filter_.FadeIn() ? "in" : "out", filter_.FadePosition());
 }

@@ -50,16 +50,12 @@
 //
 // This file is the C ABI alone; DiracBiquadEffect owns the semantics.
 
-#define LOG_TAG "dirac_biquad"
-
 #include <errno.h>
 #include <new>
 #include <stdint.h>
 #include <string.h>
 
 #include <type_traits>
-
-#include <log/log.h>
 
 #include <hardware/audio_effect.h>
 
@@ -147,8 +143,6 @@ static int32_t DiracBiquad_Command(effect_handle_t self, uint32_t cmdCode, uint3
     if (module == nullptr || !module->effect.Initialized()) {
         return -EINVAL;
     }
-
-    ALOGV("%s: command %u cmdSize %u", __func__, cmdCode, cmdSize);
 
     switch (cmdCode) {
         case EFFECT_CMD_INIT:
@@ -255,7 +249,7 @@ static int32_t DiracBiquad_Command(effect_handle_t self, uint32_t cmdCode, uint3
             break;
 
         default:
-            ALOGW("%s: unhandled command %u", __func__, cmdCode);
+            module->effect.CountUnhandledCommand();
             return -EINVAL;
     }
 
