@@ -323,16 +323,14 @@ void DiracBiquadConfigWatcher::PublishOnce(bool force) {
         // create_effect, never on the audio path.
         std::unique_ptr<DiracBandPlanner> planner(new (std::nothrow) DiracBandPlanner);
         if (planner == nullptr) {
-            // No plan, but keyed to this rate: a plan with rate 0 would read as a
-            // rate change on every slice and turn the wait into a reload loop. The
-            // invalid plan fails the key, so the next file change or forced reload
-            // retries the build.
             lastPlan_ = DiracBandPlan{};
-            lastPlan_.sampleRateHz = rate;
             ALOGW("%s: cannot allocate the bend planner; publishing no plan", __func__);
         } else {
             planner->Build(rate, gains32, &lastPlan_);
-            if (lastPlan_.valid && !lastPlan_.holdsLimit) {
+            if (!lastPlan_.valid) {
+                lastPlan_ = DiracBandPlan{};
+                ALOGW("%s: cannot build the bend plan; publishing no plan", __func__);
+            } else if (!lastPlan_.holdsLimit) {
                 // The plan is applied anyway: it is the best the section budget
                 // can do, its output is still bounded by the peak stage, and
                 // reporting the shortfall is what keeps it from being silent.
@@ -342,10 +340,15 @@ void DiracBiquadConfigWatcher::PublishOnce(bool force) {
                       static_cast<double>(lastPlan_.flatGain), lastPlan_.sectionCount);
             }
         }
+        if (!lastPlan_.valid) {
+            // Keyed to this rate: a plan with rate 0 would read as a rate change on
+            // every slice and turn the wait into a reload loop. The invalid plan
+            // fails the key, so the next file change or forced reload retries it.
+            lastPlan_.sampleRateHz = rate;
+        }
     }
-    // The rate the plan actually covers: a rate that moved while the build ran
-    // differs from this on the next slice and forces a replan.
-    plannedRate_ = lastPlan_.sampleRateHz;
+    // A rate change during the build is detected against the attempted rate.
+    plannedRate_ = rate;
 
     const DiracBiquadConfigSnapshot snapshot = MakeSnapshot(rate, designed, lastPlan_);
     Publish(snapshot);
