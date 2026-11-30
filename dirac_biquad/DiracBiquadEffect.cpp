@@ -181,6 +181,10 @@ int32_t DiracBiquadEffect::Process(const audio_buffer_t *inBuffer, audio_buffer_
                     config_.outputCfg.accessMode == EFFECT_BUFFER_ACCESS_ACCUMULATE);
     if (!gateOpen && filter_.Disengaged()) {
         chainRunning_ = false;
+        // The buffer just written completed the fade back to the dry stream, so
+        // this is where AudioFlinger's stop wait ends; an enabled effect that is
+        // merely gated off keeps processing normally.
+        return enabled_ ? 0 : -ENODATA;
     }
     return 0;
 }
