@@ -144,14 +144,15 @@ int32_t DiracBiquadEffect::Process(const audio_buffer_t *inBuffer, audio_buffer_
     // SET_CONFIG builds a stream configuration.
     ApplySnapshot(/*force=*/false, /*fromSetConfig=*/false);
 
-    if (!filter_.Configured()) {
+    const bool dspRoute = dirac_route::IsDspOutput(device_);
+    if (dspRoute || !filter_.Configured()) {
         chainRunning_ = false;
         ++buffersBeforeEngage_;
         PassThrough(inBuffer, outBuffer);
         return enabled_ ? 0 : -ENODATA;
     }
-    const bool gateOpen =
-            enabled_ && diracEnabled_ && fallback_ && !dirac_route::IsDspOutput(device_);
+
+    const bool gateOpen = enabled_ && diracEnabled_ && fallback_;
     if (!gateOpen && !chainRunning_) {
         ++buffersBeforeEngage_;
         PassThrough(inBuffer, outBuffer);
