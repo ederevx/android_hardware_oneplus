@@ -92,8 +92,11 @@ void ResolveDynamics(const DiracSignatureSpec &, DiracSignatureDynamics *out) {
 }  // namespace
 
 bool DiracCurveDesign::Dynamics(unsigned sampleRateHz, DiracSignatureDynamics *out) {
+    if (out == nullptr || sampleRateHz == 0) {
+        return false;
+    }
     const DiracSignatureSpec *design = NearestDesign(sampleRateHz);
-    if (out == nullptr || sampleRateHz == 0 || design == nullptr) {
+    if (design == nullptr) {
         return false;
     }
     ResolveDynamics(*design, out);
@@ -102,9 +105,6 @@ bool DiracCurveDesign::Dynamics(unsigned sampleRateHz, DiracSignatureDynamics *o
 
 bool DiracCurveDesign::Signature(unsigned sampleRateHz, DiracSignatureCoefficients *out,
                                  DiracSignatureDynamics *dynamics) {
-    if (out == nullptr || sampleRateHz == 0) {
-        return false;
-    }
     if (out == nullptr || sampleRateHz == 0) {
         return false;
     }
