@@ -374,7 +374,8 @@ void DiracBiquadEffect::Dump(int fd) const {
             static_cast<double>(level.maxAttenuationDb),
             static_cast<double>(DiracBiquadFilter::PeakStage().thresholdDb),
             static_cast<double>(DiracBiquadFilter::PeakStage().maxAttenuationDb),
-            filter_.Configured() ? filter_.Dynamics().profileId : 0u,
+            filter_.Configured() ? filter_.Dynamics().profileId
+                                 : DiracSignatureDynamics::kVendorParityProfileId,
             static_cast<double>(level.kneeDb), static_cast<double>(level.levelMemoryMs),
             static_cast<double>(level.attackMs), static_cast<double>(level.releaseMs));
     dprintf(fd, "Dirac Biquad Filter: accessMode %d chainRunning %d"

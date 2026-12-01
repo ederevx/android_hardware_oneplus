@@ -79,14 +79,11 @@ const DiracSignatureSpec *NearestDesign(unsigned rateHz) {
     return nearest;
 }
 
-constexpr uint32_t kProfileVendorParity = 0;
-
 // The dynamics of one selected design. The generated record carries no profile
 // field yet, so every design resolves to the recovered stage.
 void ResolveDynamics(const DiracSignatureSpec &, DiracSignatureDynamics *out) {
     *out = DiracSignatureDynamics{};
     out->level = dirac_chain::LevelStage();
-    out->profileId = kProfileVendorParity;
 }
 
 }  // namespace

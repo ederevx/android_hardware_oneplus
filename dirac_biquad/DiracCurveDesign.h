@@ -36,8 +36,11 @@ struct DiracSignatureCoefficients {
 // The dynamics a signature runs with: the level law the band shaper engages
 // through, and the profile that law came from.
 struct DiracSignatureDynamics {
+    // The recovered level law with no overrides: the only profile that exists.
+    static constexpr uint32_t kVendorParityProfileId = 0;
+
     DiracLimiter::Params level;
-    uint32_t profileId = 0;  // 0 is the recovered level law with no overrides
+    uint32_t profileId = kVendorParityProfileId;
 };
 
 // The chain's designed response: the fixed Dirac signature followed by the seven
