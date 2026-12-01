@@ -33,15 +33,8 @@ struct DiracSignatureCoefficients {
     DiracSignatureTerm terms[DiracSignatureTable::kMaxTermCount] = {};
 };
 
-// The dynamics a signature runs with: the level-law parameters it engages the
-// shaper through, and the profile they came from. A profile can only move when
-// that law engages, how far it pulls down and how much work reaches the peak
-// stage; it cannot move the signature's own response, which is the fixed
-// transfer function the coefficients above describe.
-//
-// The default is the recovered stage unchanged, so a design that names no
-// profile runs vendor parity. The peak stage stays chain-wide and has no field
-// here for the same reason: nothing measured it as a function of the design.
+// The dynamics a signature runs with: the level law the band shaper engages
+// through, and the profile that law came from.
 struct DiracSignatureDynamics {
     DiracLimiter::Params level;
     uint32_t profileId = 0;  // 0 is the recovered level law with no overrides
@@ -71,10 +64,7 @@ class DiracCurveDesign {
     // rate these are the generated term doubles unchanged; at any other rate they
     // are those terms carried onto it. False for a rate the map cannot realise.
     //
-    // The dynamics that design runs with come back through `dynamics` when the
-    // caller asks for them, resolved from the same nearest design, so the law the
-    // shaper applies and the response the bank runs cannot come from two
-    // different designs.
+    // The dynamics that design runs with come back through `dynamics`.
     static bool Signature(unsigned sampleRateHz, DiracSignatureCoefficients *out,
                           DiracSignatureDynamics *dynamics = nullptr);
 

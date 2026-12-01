@@ -143,8 +143,7 @@ class DiracBiquadFilter {
     // pass-through.
     bool Disengaged() const { return !fadeIn_ && engageDelay_ == 0 && fadePosition_ == 0; }
 
-    // The dynamics this chain was configured with: the level law the shaper
-    // runs and the profile it came from. Unconfigured, it holds the defaults.
+    // The dynamics this chain was configured with.
     const DiracSignatureDynamics &Dynamics() const { return dynamics_; }
 
     // Diagnostics for the effect dump.
@@ -202,9 +201,7 @@ class DiracBiquadFilter {
     // curve change can shrink anything.
     bool identityPath_[kBandCount] = {};
 
-    // The level law and profile the shaper was built with, written only by
-    // Configure and read by the dump, so the dump reports what the chain runs
-    // rather than what the stage defaults say.
+    // Written only by Configure, read by the dump.
     DiracSignatureDynamics dynamics_ = {};
 
     Biquad stages_[kMaxChannels][kBandCount];

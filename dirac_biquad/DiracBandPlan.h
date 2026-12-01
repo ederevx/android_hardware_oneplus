@@ -31,9 +31,9 @@
 // This is a value, not an object: it holds no pointer, reference or handle, is
 // trivially copyable and trivially destructible, so it can cross from the thread
 // that builds it to the thread that runs it by copy and can never leak. Its key
-// (`sampleRateHz`, `gainsHalfDb`, `profileId` and `valid`) says what it was built
-// for; a
-// consumer adopts it only when the key matches the state it has applied.
+// (`sampleRateHz`, `gainsHalfDb`, `profileId` and `valid`) says what it was
+// built for; a consumer adopts it only when the key matches the state it has
+// applied.
 //
 // The coefficients stay `double` because the plan's certificate on the check
 // grid was computed on them, and an order-4 shelf with a low corner has poles

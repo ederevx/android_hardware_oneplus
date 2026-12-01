@@ -126,9 +126,6 @@ bool DiracBiquadFilter::Configure(unsigned sampleRateHz, unsigned channelCount,
         return false;
     }
     signature_ = signature;
-    // The law and the plan are read from the same design: the shaper runs this
-    // level stage and the planner's floor is this cap, so a profile moves both
-    // together or neither.
     dynamics_ = dynamics;
 
     // The user bands are designed here, on the command thread that reconfigures,

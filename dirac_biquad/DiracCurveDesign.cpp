@@ -79,27 +79,30 @@ const DiracSignatureSpec *NearestDesign(unsigned rateHz) {
     return nearest;
 }
 
-// The dynamics every design runs with today. The generated record carries no
-// profile, so the only one that exists is the recovered level law itself; a
-// design that ever names one takes its overrides from here, in one place, and
-// keeps the provenance in the design record rather than in this file.
 constexpr uint32_t kProfileVendorParity = 0;
+
+// The dynamics of one selected design. The generated record carries no profile
+// field yet, so every design resolves to the recovered stage.
+void ResolveDynamics(const DiracSignatureSpec &, DiracSignatureDynamics *out) {
+    *out = DiracSignatureDynamics{};
+    out->level = dirac_chain::LevelStage();
+    out->profileId = kProfileVendorParity;
+}
 
 }  // namespace
 
 bool DiracCurveDesign::Dynamics(unsigned sampleRateHz, DiracSignatureDynamics *out) {
-    if (out == nullptr || sampleRateHz == 0 || NearestDesign(sampleRateHz) == nullptr) {
+    const DiracSignatureSpec *design = NearestDesign(sampleRateHz);
+    if (out == nullptr || sampleRateHz == 0 || design == nullptr) {
         return false;
     }
-    *out = DiracSignatureDynamics{};
-    out->level = dirac_chain::LevelStage();
-    out->profileId = kProfileVendorParity;
+    ResolveDynamics(*design, out);
     return true;
 }
 
 bool DiracCurveDesign::Signature(unsigned sampleRateHz, DiracSignatureCoefficients *out,
                                  DiracSignatureDynamics *dynamics) {
-    if (dynamics != nullptr && !Dynamics(sampleRateHz, dynamics)) {
+    if (out == nullptr || sampleRateHz == 0) {
         return false;
     }
     if (out == nullptr || sampleRateHz == 0) {
@@ -108,6 +111,9 @@ bool DiracCurveDesign::Signature(unsigned sampleRateHz, DiracSignatureCoefficien
     const DiracSignatureSpec *design = NearestDesign(sampleRateHz);
     if (design == nullptr) {
         return false;
+    }
+    if (dynamics != nullptr) {
+        ResolveDynamics(*design, dynamics);
     }
 
     // A designed rate runs the certified doubles unchanged, so the measured
