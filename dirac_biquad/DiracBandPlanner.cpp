@@ -130,9 +130,15 @@ void DiracBandPlanner::Build(unsigned sampleRateHz,
     const double target = dirac_chain::kMagnitudeLimit * (1.0 - kPlanMargin);
 
     // The law is what applies the flat gain, so its own floor bounds how much of
-    // the shared excess the flat gain may take.
-    lawFloorGain_ = static_cast<float>(std::pow(
-            10.0, -static_cast<double>(dirac_chain::LevelStage().maxAttenuationDb) / 20.0));
+    // the shared excess the flat gain may take. It is read from the design the
+    // chain runs for this rate, the same lookup the filter configures from, so a
+    // profile moves the floor and the applied law together.
+    DiracSignatureDynamics dynamics;
+    if (!DiracCurveDesign::Dynamics(sampleRateHz, &dynamics)) {
+        return;
+    }
+    const double lawCapDb = static_cast<double>(dynamics.level.maxAttenuationDb);
+    lawFloorGain_ = static_cast<float>(std::pow(10.0, -lawCapDb / 20.0));
 
     // The part of the excess every grid point shares. While the whole scanned
     // band is over the limit no shaped section can hold it, because a shape
@@ -218,6 +224,7 @@ void DiracBandPlanner::Build(unsigned sampleRateHz,
 
     // The output is written once, after the last build has finished.
     out->sampleRateHz = sampleRateHz;
+    out->profileId = dynamics.profileId;
     for (size_t band = 0; band < DiracBandPlan::kBandCount; ++band) {
         out->gainsHalfDb[band] = gainsHalfDb[band];
     }

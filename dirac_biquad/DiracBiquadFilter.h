@@ -143,6 +143,10 @@ class DiracBiquadFilter {
     // pass-through.
     bool Disengaged() const { return !fadeIn_ && engageDelay_ == 0 && fadePosition_ == 0; }
 
+    // The dynamics this chain was configured with: the level law the shaper
+    // runs and the profile it came from. Unconfigured, it holds the defaults.
+    const DiracSignatureDynamics &Dynamics() const { return dynamics_; }
+
     // Diagnostics for the effect dump.
     // Channels reset after non-finite cascade output, since the last INIT, so a
     // dump can tell whether the emergency path ran.
@@ -197,6 +201,11 @@ class DiracBiquadFilter {
     // identity set and take the fast path. A band is never removed, so no live
     // curve change can shrink anything.
     bool identityPath_[kBandCount] = {};
+
+    // The level law and profile the shaper was built with, written only by
+    // Configure and read by the dump, so the dump reports what the chain runs
+    // rather than what the stage defaults say.
+    DiracSignatureDynamics dynamics_ = {};
 
     Biquad stages_[kMaxChannels][kBandCount];
     unsigned sampleRateHz_ = 0;

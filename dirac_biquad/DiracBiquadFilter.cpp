@@ -121,10 +121,15 @@ bool DiracBiquadFilter::Configure(unsigned sampleRateHz, unsigned channelCount,
     // The signature is one filter for the rate, realised here rather than on the
     // audio path, and shared by every channel.
     DiracSignatureCoefficients signature;
-    if (!DiracCurveDesign::Signature(sampleRateHz, &signature)) {
+    DiracSignatureDynamics dynamics;
+    if (!DiracCurveDesign::Signature(sampleRateHz, &signature, &dynamics)) {
         return false;
     }
     signature_ = signature;
+    // The law and the plan are read from the same design: the shaper runs this
+    // level stage and the planner's floor is this cap, so a profile moves both
+    // together or neither.
+    dynamics_ = dynamics;
 
     // The user bands are designed here, on the command thread that reconfigures,
     // rather than on the audio path; a live gain change loads the watcher's own
@@ -143,7 +148,7 @@ bool DiracBiquadFilter::Configure(unsigned sampleRateHz, unsigned channelCount,
     // The chain build does not depend on the plan: the law, the peak stage and
     // the coefficients above are what the shaper runs, and the plan is built and
     // offered afterwards.
-    if (!bandShaper_.Configure(sampleRateHz, channelCount, dirac_chain::LevelStage()) ||
+    if (!bandShaper_.Configure(sampleRateHz, channelCount, dynamics_.level) ||
         !peakLimiter_.Configure(sampleRateHz, channelCount, dirac_chain::PeakStage())) {
         return false;
     }
@@ -242,7 +247,8 @@ bool DiracBiquadFilter::UpdateGains(const int gainsHalfDb[kBandCount],
 }
 
 bool DiracBiquadFilter::AdoptBendPlan(const DiracBandPlan &plan) {
-    if (!configured_ || !plan.valid || plan.sampleRateHz != sampleRateHz_) {
+    if (!configured_ || !plan.valid || plan.sampleRateHz != sampleRateHz_ ||
+        plan.profileId != dynamics_.profileId) {
         return false;
     }
     for (size_t band = 0; band < kBandCount; ++band) {

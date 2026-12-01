@@ -19,6 +19,8 @@
 
 #include <cmath>
 
+#include "DiracChainStages.h"
+
 namespace {
 
 // The Dirac equalizer models each band with alpha = sin(w0)/2 (the app's
@@ -77,9 +79,29 @@ const DiracSignatureSpec *NearestDesign(unsigned rateHz) {
     return nearest;
 }
 
+// The dynamics every design runs with today. The generated record carries no
+// profile, so the only one that exists is the recovered level law itself; a
+// design that ever names one takes its overrides from here, in one place, and
+// keeps the provenance in the design record rather than in this file.
+constexpr uint32_t kProfileVendorParity = 0;
+
 }  // namespace
 
-bool DiracCurveDesign::Signature(unsigned sampleRateHz, DiracSignatureCoefficients *out) {
+bool DiracCurveDesign::Dynamics(unsigned sampleRateHz, DiracSignatureDynamics *out) {
+    if (out == nullptr || sampleRateHz == 0 || NearestDesign(sampleRateHz) == nullptr) {
+        return false;
+    }
+    *out = DiracSignatureDynamics{};
+    out->level = dirac_chain::LevelStage();
+    out->profileId = kProfileVendorParity;
+    return true;
+}
+
+bool DiracCurveDesign::Signature(unsigned sampleRateHz, DiracSignatureCoefficients *out,
+                                 DiracSignatureDynamics *dynamics) {
+    if (dynamics != nullptr && !Dynamics(sampleRateHz, dynamics)) {
+        return false;
+    }
     if (out == nullptr || sampleRateHz == 0) {
         return false;
     }

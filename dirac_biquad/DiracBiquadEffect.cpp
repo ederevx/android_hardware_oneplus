@@ -350,6 +350,10 @@ void DiracBiquadEffect::ApplySnapshot(bool force, bool fromSetConfig) {
 }
 
 void DiracBiquadEffect::Dump(int fd) const {
+    // What the chain runs, not what the stage defaults say: an unconfigured
+    // filter has no design yet, so it reports the defaults it would run.
+    const DiracLimiter::Params &level =
+            filter_.Configured() ? filter_.Dynamics().level : DiracBiquadFilter::LevelStage();
     dprintf(fd, "Dirac Biquad Filter: bend plan present %d holds_limit %d"
             " residual %zu flat_db %.4f applied_flat_db %.4f engaged %zu"
             " retiring %zu\n",
@@ -359,15 +363,20 @@ void DiracBiquadEffect::Dump(int fd) const {
             filter_.BendRetiringSections());
     dprintf(fd, "Dirac Biquad Filter: state %u enabled %d dirac %d fallback %d"
             " device %#x dsp %d volume_db=%.1f gains=%d;%d;%d;%d;%d;%d;%d"
-            " level_stage_db %.1f/%.1f peak_stage_db %.1f/%.1f\n",
+            " level_stage_db %.1f/%.1f peak_stage_db %.1f/%.1f"
+            " signature_profile %u level_knee_db %.2f level_memory_ms %.0f"
+            " level_attack_ms %.0f level_release_ms %.0f\n",
             state_, enabled_, diracEnabled_, fallback_, device_,
             dirac_route::IsDspOutput(device_), volumeDb_, gainsHalfDb_[0], gainsHalfDb_[1],
             gainsHalfDb_[2], gainsHalfDb_[3], gainsHalfDb_[4], gainsHalfDb_[5],
             gainsHalfDb_[6],
-            static_cast<double>(DiracBiquadFilter::LevelStage().thresholdDb),
-            static_cast<double>(DiracBiquadFilter::LevelStage().maxAttenuationDb),
+            static_cast<double>(level.thresholdDb),
+            static_cast<double>(level.maxAttenuationDb),
             static_cast<double>(DiracBiquadFilter::PeakStage().thresholdDb),
-            static_cast<double>(DiracBiquadFilter::PeakStage().maxAttenuationDb));
+            static_cast<double>(DiracBiquadFilter::PeakStage().maxAttenuationDb),
+            filter_.Configured() ? filter_.Dynamics().profileId : 0u,
+            static_cast<double>(level.kneeDb), static_cast<double>(level.levelMemoryMs),
+            static_cast<double>(level.attackMs), static_cast<double>(level.releaseMs));
     dprintf(fd, "Dirac Biquad Filter: accessMode %d chainRunning %d"
             " buffersBeforeEngage %u planRefusals %u cascadeRecoveries %u"
             " unhandledCommands %u fade %s %u\n",
