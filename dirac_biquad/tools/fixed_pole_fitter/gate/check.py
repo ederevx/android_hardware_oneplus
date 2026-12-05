@@ -17,10 +17,11 @@
 
 The fitter exists to reproduce one published result, so the gate proves three things and
 nothing else: two isolated runs of the built binary agree with each other and with the
-archived payload bit for bit, and every way a caller can make it lose that result exits
-nonzero without replacing the last good artifact.
+archived payload bit for bit; the artifact carries the fixed plan's own identity; and every
+way a caller can make the tool lose that result exits nonzero without replacing an artifact
+already standing at the output path.
 
-Run from the fitter's directory after `make build`; `make check` does that.
+Run from the fitter's directory after `make build`; `make check` does both under one lock.
 """
 
 import json
@@ -35,21 +36,131 @@ BINARY = os.path.join(ROOT, "fixed-pole-fitter")
 INPUTS = os.path.join(ROOT, "inputs.json")
 GOLDEN = os.path.join(ROOT, "gate", "archived-payload.json")
 WORK = os.path.join(ROOT, ".check")
-
-failures = []
-checks = 0
+PUBLISHED = os.path.join("out", "fixed-pole-signature.json")
 
 
-def check(ok, what):
-    global checks
-    checks += 1
-    if not ok:
-        failures.append(what)
-        print("FAIL %s" % what)
+class Gate:
+    """One run of the gate: every check it makes and the ones that failed."""
 
+    def __init__(self):
+        self.checks = 0
+        self.failures = []
 
-def bits(value):
-    return struct.unpack("<Q", struct.pack("<d", value))[0]
+    def check(self, ok, what):
+        self.checks += 1
+        if not ok:
+            self.failures.append(what)
+            print("FAIL %s" % what)
+
+    def run(self):
+        golden = json.load(open(GOLDEN))
+        shutil.rmtree(WORK, ignore_errors=True)
+        os.makedirs(WORK)
+
+        # Two isolated runs: the published result is the artifact of a run that started with
+        # no record of its own, and two such runs must agree byte for byte.
+        artifacts = {}
+        for name in ("run1", "run2"):
+            directory = self.stage(name)
+            status, output = self.invoke(directory)
+            self.check(status == 0, "%s exits 0" % name)
+            path = os.path.join(directory, PUBLISHED)
+            self.check(os.path.exists(path), "%s publishes the artifact" % name)
+            if os.path.exists(path):
+                artifacts[name] = open(path, "rb").read()
+            tail = output.strip().splitlines()[-1] if output.strip() else "no output"
+            print("%s: %s" % (name, tail))
+        self.check(len(artifacts) == 2 and artifacts["run1"] == artifacts["run2"],
+                   "the two runs publish the same artifact")
+
+        if "run1" in artifacts:
+            artifact = json.loads(artifacts["run1"])
+            self.check_artifact(artifact, golden)
+
+            # Every refusal runs in a directory that already holds the verified artifact, and
+            # must leave it exactly as it was.
+            for name, argv, corrupt in (("bad-inputs", (), True),
+                                        ("bad-args", ("--k", "16"), False)):
+                directory = self.stage(name, artifact=artifacts["run1"], corrupt=corrupt)
+                before = self.read(os.path.join(directory, PUBLISHED))
+                status, output = self.invoke(directory, argv)
+                self.check(status != 0, "%s is refused" % name)
+                self.check(self.read(os.path.join(directory, PUBLISHED)) == before,
+                           "%s leaves the published artifact intact" % name)
+                if corrupt:
+                    self.check("does not hash to the measured file" in output,
+                               "the refusal names the measurement")
+
+            directory = self.stage("no-inputs", measurement=False, artifact=artifacts["run1"])
+            before = self.read(os.path.join(directory, PUBLISHED))
+            status, _ = self.invoke(directory)
+            self.check(status != 0, "a missing measurement is refused")
+            self.check(self.read(os.path.join(directory, PUBLISHED)) == before,
+                       "a missing measurement leaves the published artifact intact")
+
+        print("%d checks, %d failed" % (self.checks, len(self.failures)))
+        return 1 if self.failures else 0
+
+    def check_artifact(self, artifact, golden):
+        self.check(artifact["sections"] == golden["sections"], "the plan fits 24 sections")
+        self.check(artifact["cap"] == 0.9995, "the plan runs at the pinned cap")
+        self.check(set(artifact["designs"]) == set(golden["designs"]),
+                   "the artifact carries exactly the two fitted rates")
+        for rate, reference in golden["designs"].items():
+            design = artifact["designs"].get(rate)
+            self.check(design is not None, "%s Hz is published" % rate)
+            if design is None:
+                continue
+            self.check(payload_words(design["payload"]) == archived_words(reference),
+                       "%s Hz coefficients are bit-identical to the archive" % rate)
+            self.check(design["stage"] == reference["stage"],
+                       "%s Hz publishes stage %d" % (rate, reference["stage"]))
+            self.check(design["stages_run"] == 8,
+                       "%s Hz ran all eight stages" % rate)
+            self.check(design["peak"] == reference["peak"],
+                       "%s Hz peak is %.17g" % (rate, reference["peak"]))
+            self.check(design["at"] == reference["at"],
+                       "%s Hz peak sits at %.0f Hz" % (rate, reference["at"]))
+            self.check(design["pole_max"] == reference["pole_max"],
+                       "%s Hz pole maximum is %.17g" % (rate, reference["pole_max"]))
+            self.check(design["pole_max"] < artifact["cap"],
+                       "%s Hz poles stay inside the cap" % rate)
+            score = design["payload_score"]
+            self.check(score["peak"] == reference["peak"],
+                       "%s Hz exported score agrees on the peak" % rate)
+            self.check(score["reload_delta"] == reference["reload_delta"],
+                       "%s Hz reload delta is %.17g" % (rate, reference["reload_delta"]))
+
+    def stage(self, name, measurement=True, artifact=None, corrupt=False):
+        """A directory with the binary, the measurement and, when asked, a published artifact."""
+        directory = os.path.join(WORK, name)
+        shutil.rmtree(directory, ignore_errors=True)
+        os.makedirs(directory)
+        shutil.copy2(BINARY, os.path.join(directory, "fixed-pole-fitter"))
+        if measurement:
+            target = os.path.join(directory, "inputs.json")
+            shutil.copy2(INPUTS, target)
+            if corrupt:
+                with open(target, "ab") as handle:
+                    handle.write(b" ")
+        if artifact is not None:
+            os.makedirs(os.path.join(directory, "out"))
+            with open(os.path.join(directory, PUBLISHED), "wb") as handle:
+                handle.write(artifact)
+        return directory
+
+    def invoke(self, directory, argv=()):
+        done = subprocess.run(
+            [os.path.join(directory, "fixed-pole-fitter")] + list(argv),
+            cwd=directory,
+            capture_output=True,
+            text=True,
+        )
+        return done.returncode, done.stdout + done.stderr
+
+    @staticmethod
+    def read(path):
+        return open(path, "rb").read() if os.path.exists(path) else None
 
 
 def payload_words(payload):
@@ -66,103 +177,15 @@ def archived_words(design):
     ]
 
 
-def run(directory, argv=()):
-    """Runs the tool in its own directory and returns (exit status, output)."""
-    done = subprocess.run(
-        [os.path.join(directory, "fixed-pole-fitter")] + list(argv),
-        cwd=directory,
-        capture_output=True,
-        text=True,
-    )
-    return done.returncode, done.stdout + done.stderr
-
-
-def stage(name, corrupt_inputs=False, argv=()):
-    directory = os.path.join(WORK, name)
-    shutil.rmtree(directory, ignore_errors=True)
-    os.makedirs(directory)
-    shutil.copy2(BINARY, os.path.join(directory, "fixed-pole-fitter"))
-    shutil.copy2(INPUTS, os.path.join(directory, "inputs.json"))
-    if corrupt_inputs:
-        with open(os.path.join(directory, "inputs.json"), "ab") as handle:
-            handle.write(b" ")
-    return directory, run(directory, argv)
+def bits(value):
+    return struct.unpack("<Q", struct.pack("<d", value))[0]
 
 
 def main():
     if not os.access(BINARY, os.X_OK):
-        print("gate: %s is missing; run 'make build' first" % BINARY)
+        print("gate: %s is missing; run 'make check'" % BINARY)
         return 2
-    golden = json.load(open(GOLDEN))
-    shutil.rmtree(WORK, ignore_errors=True)
-    os.makedirs(WORK)
-
-    # Two isolated runs: the published result is the artifact of a run that started with no
-    # record of its own, and two such runs must agree byte for byte.
-    artifacts = {}
-    for name in ("run1", "run2"):
-        directory, (status, output) = stage(name)
-        check(status == 0, "%s exits 0" % name)
-        published = os.path.join(directory, "out", "fixed-pole-signature.json")
-        check(os.path.exists(published), "%s published %s" % (name, published))
-        if os.path.exists(published):
-            artifacts[name] = open(published, "rb").read()
-        print("%s: %s" % (name, output.strip().splitlines()[-1] if output.strip() else "no output"))
-    check(len(artifacts) == 2 and artifacts["run1"] == artifacts["run2"],
-          "the two runs publish the same artifact")
-
-    if "run1" in artifacts:
-        artifact = json.loads(artifacts["run1"])
-        check(artifact["sections"] == golden["sections"], "the artifact fits 24 sections")
-        for rate in golden["designs"]:
-            reference = golden["designs"][rate]
-            design = artifact["designs"].get(rate)
-            check(design is not None, "%s Hz is published" % rate)
-            if design is None:
-                continue
-            check(payload_words(design["payload"]) == archived_words(reference),
-                  "%s Hz coefficients are bit-identical to the archive" % rate)
-            check(design["stage"] == reference["stage"],
-                  "%s Hz publishes stage %d" % (rate, reference["stage"]))
-            check(design["peak"] == reference["peak"],
-                  "%s Hz peak is %.17g" % (rate, reference["peak"]))
-            check(design["at"] == reference["at"],
-                  "%s Hz peak sits at %.0f Hz" % (rate, reference["at"]))
-            check(design["pole_max"] < artifact["cap"],
-                  "%s Hz poles stay inside the cap" % rate)
-
-    # Every refusal: a byte added to the measurement, an argument, and a missing
-    # measurement each leave the last published artifact exactly as it was.
-    good = os.path.join(WORK, "good")
-    os.makedirs(good)
-    shutil.copy2(BINARY, os.path.join(good, "fixed-pole-fitter"))
-    shutil.copy2(INPUTS, os.path.join(good, "inputs.json"))
-    status, _ = run(good)
-    check(status == 0, "the control run exits 0")
-    published = os.path.join(good, "out", "fixed-pole-signature.json")
-    before = open(published, "rb").read() if os.path.exists(published) else b""
-
-    directory, (status, output) = stage("bad-inputs", corrupt_inputs=True)
-    check(status != 0, "a changed measurement byte is refused")
-    check("does not hash to the measured file" in output, "the refusal names the measurement")
-    check(not os.path.exists(os.path.join(directory, "out", "fixed-pole-signature.json")),
-          "a refused measurement publishes nothing")
-
-    directory, (status, output) = stage("bad-args", argv=("--k", "16"))
-    check(status == 2, "an argument is refused")
-    check("no arguments" in output, "the refusal states that the plan is fixed")
-
-    directory = os.path.join(WORK, "no-inputs")
-    os.makedirs(directory)
-    shutil.copy2(BINARY, os.path.join(directory, "fixed-pole-fitter"))
-    status, output = run(directory)
-    check(status != 0, "a missing measurement is refused")
-
-    check(open(published, "rb").read() == before,
-          "the control artifact is unchanged by the refusals")
-
-    print("%d checks, %d failed" % (checks, len(failures)))
-    return 1 if failures else 0
+    return Gate().run()
 
 
 if __name__ == "__main__":

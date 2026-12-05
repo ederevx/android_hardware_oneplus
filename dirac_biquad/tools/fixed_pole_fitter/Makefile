@@ -25,7 +25,7 @@
 # `make deps-check` verifies the bytes the compiler will read, and every build runs it first.
 EIGEN_INCLUDE ?= $(CURDIR)/deps/eigen
 JSON_INCLUDE  ?= $(CURDIR)/deps
-DEPS_ARCHIVE  ?= $(CURDIR)/deps/eigen-3.4.0.tar.gz
+eigen_archive := $(CURDIR)/deps/eigen-3.4.0.tar.gz
 
 override CPPFLAGS := -I $(EIGEN_INCLUDE) -I $(JSON_INCLUDE) -DEIGEN_DONT_PARALLELIZE -MMD -MP
 override CXXFLAGS := -O3 -march=native -std=c++20 -ffp-contract=off
@@ -40,22 +40,31 @@ endif
 
 sources = main.cpp FixedFitPlan.cpp FixedRunner.cpp FixedPoleRoute.cpp FixedPoleSeed.cpp \
     Bank.cpp Criterion.cpp Engine.cpp Fitter.cpp Inputs.cpp Iso226.cpp Ladder.cpp \
-    Payload.cpp PolishRoute.cpp RowPool.cpp Seed.cpp Workspace.cpp Sha256.cpp
+    Payload.cpp PolishRoute.cpp RowPool.cpp Seed.cpp Workspace.cpp Sha256.cpp \
+    SignatureRun.cpp
 objs = $(sources:.cpp=.o)
 deps = $(objs:.o=.d)
 binary = fixed-pole-fitter
 build_dir = .build
 
-.PHONY: build check clean deps-check _all _clean
+.PHONY: build check clean deps-check _all _clean _deps-check
 
-# Every public goal runs inside one transaction lock, so two callers never share this
-# directory's intermediates; the lock is separate from the link's.
-build: deps-check
+# Every public goal holds one transaction lock for everything it does, so two callers never
+# share this directory's intermediates, its dependency reference tree, its program or its
+# gate's working directory; the lock is separate from the link's.
+build:
 	+@( flock -x 8 && $(MAKE) --no-print-directory _transaction=1 _clean && \
+	  $(MAKE) --no-print-directory _transaction=1 _deps-check && \
 	  $(MAKE) --no-print-directory _transaction=1 _all ) 8>.lock
 
-check: build
-	python3 gate/check.py
+check:
+	+@( flock -x 8 && $(MAKE) --no-print-directory _transaction=1 _clean && \
+	  $(MAKE) --no-print-directory _transaction=1 _deps-check && \
+	  $(MAKE) --no-print-directory _transaction=1 _all && \
+	  python3 gate/check.py ) 8>.lock
+
+deps-check:
+	+@( flock -x 8 && $(MAKE) --no-print-directory _transaction=1 _deps-check ) 8>.lock
 
 clean:
 	+@( flock -x 8 && $(MAKE) --no-print-directory _transaction=1 _clean ) 8>.lock
@@ -66,14 +75,14 @@ all: build
 # is hashed, the single header is hashed, and the include tree is compared byte for byte with
 # the archive's own `Eigen/` and `unsupported/Eigen/` trees. A substituted or edited header is
 # a different compiler input and fails here, before anything is compiled.
-deps-check:
+_deps-check:
 	@cd $(CURDIR) && sha256sum -c --quiet deps.sha256
 	@test -f "$(EIGEN_INCLUDE)/Eigen/Dense" || { \
 	  echo "deps: $(EIGEN_INCLUDE)/Eigen/Dense is missing; see deps.sha256" >&2; exit 1; }
 	@test -f "$(JSON_INCLUDE)/nlohmann/json.hpp" || { \
 	  echo "deps: $(JSON_INCLUDE)/nlohmann/json.hpp is missing; see deps.sha256" >&2; exit 1; }
 	@rm -rf "$(build_dir)/eigen-ref" && mkdir -p "$(build_dir)/eigen-ref" && \
-	  tar -xzf "$(DEPS_ARCHIVE)" -C "$(build_dir)/eigen-ref" eigen-3.4.0/Eigen eigen-3.4.0/unsupported/Eigen
+	  tar -xzf "$(eigen_archive)" -C "$(build_dir)/eigen-ref" eigen-3.4.0/Eigen eigen-3.4.0/unsupported/Eigen
 	@diff -r "$(build_dir)/eigen-ref/eigen-3.4.0/Eigen" "$(EIGEN_INCLUDE)/Eigen" && \
 	  diff -r "$(build_dir)/eigen-ref/eigen-3.4.0/unsupported/Eigen" "$(EIGEN_INCLUDE)/unsupported/Eigen"
 	@if [ "$(JSON_INCLUDE)" != "$(CURDIR)/deps" ]; then \
