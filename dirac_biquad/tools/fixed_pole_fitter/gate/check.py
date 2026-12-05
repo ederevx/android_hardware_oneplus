@@ -102,6 +102,10 @@ class Gate:
         return 1 if self.failures else 0
 
     def check_artifact(self, artifact, golden):
+        self.check(artifact["inputs_sha256"] == golden["inputs_sha256"],
+                   "the artifact names the pinned measurement by content")
+        self.check(artifact["inputs"] == golden["inputs"],
+                   "the artifact names the instrument's own digest of the measurement")
         self.check(artifact["sections"] == golden["sections"], "the plan fits 24 sections")
         self.check(artifact["cap"] == 0.9995, "the plan runs at the pinned cap")
         self.check(set(artifact["designs"]) == set(golden["designs"]),

@@ -25,7 +25,6 @@
 # `make deps-check` verifies the bytes the compiler will read, and every build runs it first.
 EIGEN_INCLUDE ?= $(CURDIR)/deps/eigen
 JSON_INCLUDE  ?= $(CURDIR)/deps
-eigen_archive := $(CURDIR)/deps/eigen-3.4.0.tar.gz
 
 override CPPFLAGS := -I $(EIGEN_INCLUDE) -I $(JSON_INCLUDE) -DEIGEN_DONT_PARALLELIZE -MMD -MP
 override CXXFLAGS := -O3 -march=native -std=c++20 -ffp-contract=off
@@ -71,23 +70,6 @@ clean:
 
 all: build
 
-# The compiler reads these headers, so the bytes are checked rather than trusted: the archive
-# is hashed, the single header is hashed, and the include tree is compared byte for byte with
-# the archive's own `Eigen/` and `unsupported/Eigen/` trees. A substituted or edited header is
-# a different compiler input and fails here, before anything is compiled.
-_deps-check:
-	@cd $(CURDIR) && sha256sum -c --quiet deps.sha256
-	@test -f "$(EIGEN_INCLUDE)/Eigen/Dense" || { \
-	  echo "deps: $(EIGEN_INCLUDE)/Eigen/Dense is missing; see deps.sha256" >&2; exit 1; }
-	@test -f "$(JSON_INCLUDE)/nlohmann/json.hpp" || { \
-	  echo "deps: $(JSON_INCLUDE)/nlohmann/json.hpp is missing; see deps.sha256" >&2; exit 1; }
-	@rm -rf "$(build_dir)/eigen-ref" && mkdir -p "$(build_dir)/eigen-ref" && \
-	  tar -xzf "$(eigen_archive)" -C "$(build_dir)/eigen-ref" eigen-3.4.0/Eigen eigen-3.4.0/unsupported/Eigen
-	@diff -r "$(build_dir)/eigen-ref/eigen-3.4.0/Eigen" "$(EIGEN_INCLUDE)/Eigen" && \
-	  diff -r "$(build_dir)/eigen-ref/eigen-3.4.0/unsupported/Eigen" "$(EIGEN_INCLUDE)/unsupported/Eigen"
-	@if [ "$(JSON_INCLUDE)" != "$(CURDIR)/deps" ]; then \
-	  cmp "$(CURDIR)/deps/nlohmann/json.hpp" "$(JSON_INCLUDE)/nlohmann/json.hpp"; fi
-
 ifeq ($(_transaction),)
 # Compiling and linking belong to the transaction above, so a direct invocation of a compile
 # or link goal says so rather than racing a caller that is inside it.
@@ -99,6 +81,23 @@ $(binary):
 else
 
 _all: $(binary)
+
+# The compiler reads these headers, so the bytes are checked rather than trusted: the archive
+# is hashed, the single header is hashed, and the include tree is compared byte for byte with
+# the archive's own `Eigen/` and `unsupported/Eigen/` trees. A substituted or edited header is
+# a different compiler input and fails here, before anything is compiled.
+_deps-check:
+	@cd $(CURDIR) && sha256sum -c --quiet deps.sha256
+	@test -f "$(EIGEN_INCLUDE)/Eigen/Dense" || { \
+	  echo "deps: $(EIGEN_INCLUDE)/Eigen/Dense is missing; see deps.sha256" >&2; exit 1; }
+	@test -f "$(JSON_INCLUDE)/nlohmann/json.hpp" || { \
+	  echo "deps: $(JSON_INCLUDE)/nlohmann/json.hpp is missing; see deps.sha256" >&2; exit 1; }
+	@rm -rf "$(build_dir)/eigen-ref" && mkdir -p "$(build_dir)/eigen-ref" && \
+	  tar -xzf "$(CURDIR)/deps/eigen-3.4.0.tar.gz" -C "$(build_dir)/eigen-ref" eigen-3.4.0/Eigen eigen-3.4.0/unsupported/Eigen
+	@diff -r "$(build_dir)/eigen-ref/eigen-3.4.0/Eigen" "$(EIGEN_INCLUDE)/Eigen" && \
+	  diff -r "$(build_dir)/eigen-ref/eigen-3.4.0/unsupported/Eigen" "$(EIGEN_INCLUDE)/unsupported/Eigen"
+	@if [ "$(JSON_INCLUDE)" != "$(CURDIR)/deps" ]; then \
+	  cmp "$(CURDIR)/deps/nlohmann/json.hpp" "$(JSON_INCLUDE)/nlohmann/json.hpp"; fi
 
 %.o: %.cpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c -o "$@" "$<"
