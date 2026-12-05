@@ -1,0 +1,12 @@
+# The dependency headers, the built program and its result are provisioned per host; the
+# pins that name them are tracked.
+# The measurement the coefficients are fitted to, provisioned beside the binary.
+/inputs.json
+/deps/
+/out/
+/.build/
+/.check/
+/.lock
+/fixed-pole-fitter
+*.o
+*.d
