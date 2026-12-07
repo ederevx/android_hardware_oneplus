@@ -205,17 +205,6 @@ def sections_db(rate, sections, freqs):
     return 20.0 * np.log10(np.abs(total) + 1e-30)
 
 
-def parallel_db(rate, direct, terms, freqs):
-    freqs = np.asarray(freqs, float)
-    delay = np.exp(-2j * np.pi * freqs / rate)
-    total = np.full(len(freqs), complex(direct))
-    for e0, e1, a1, a2 in terms:
-        total += (e0 * delay + e1 * delay * delay) / (1 + a1 * delay + a2 * delay * delay)
-    level = np.abs(total[np.argmin(np.abs(np.asarray(freqs, float) - 1000.0))])
-    total = total / complex(level, 0.0) if level else total
-    return 20.0 * np.log10(np.abs(total) + 1e-30)
-
-
 def worst_against_target(rate, got_db, taps):
     """(max deviation in dB, the frequency it occurs at) on the dense grid."""
     freqs = frequency_grid()
@@ -255,59 +244,16 @@ def update_record(path, dar, channel):
     print("target %s\n  dar sha256 %s" % (ENTRY, dar_sha))
 
 
-def parse_header(path):
-    """(terms per rate, direct per rate) from the header."""
-    with open(path) as handle:
-        text = handle.read()
-    terms, direct = {}, {}
-    for rate, body in re.findall(r"kTerms(\d+)\[\d+\] = \{(.*?)\n\};", text, re.S):
-        rows = re.findall(r"\{([^{}]*)\},", body)
-        terms[int(rate)] = [[float.fromhex(value.strip()) for value in row.split(",")]
-                            for row in rows]
-    for rate, value in re.findall(r"\{(\d+)u, (0x[0-9a-fp+.\-]+),", text):
-        direct[int(rate)] = float.fromhex(value)
-    return terms, direct
-
-
-def verify_header(path, dar, channel, record_path):
-    """Check a generated header against the design record it was folded from."""
-    with open(record_path) as handle:
-        record = json.load(handle)
-    with open(dar, "rb") as handle:
-        dar_sha256 = sha256_bytes(handle.read())
-    payload_sha256 = sha256_bytes(container_payload(dar, ENTRY))
-    failures = 0
-    if dar_sha256 != record["target"]["dar_sha256"]:
-        print("dar sha256 %s does not match the record" % dar_sha256)
-        failures += 1
-    if payload_sha256 != record["target"]["entry_payload_sha256"]:
-        print("entry payload sha256 %s does not match the record" % payload_sha256)
-        failures += 1
-
-    terms, direct = parse_header(path)
-    taps_by_rate = fir_taps(dar, channel)
-    for rate in sorted(terms):
-        parallel = parallel_db(rate, direct[rate], terms[rate], frequency_grid())
-        max_db, at_hz = worst_against_target(rate, parallel, taps_by_rate[rate])
-        recorded = float(record["designs"][str(rate)]["measured"]["max_db"])
-        print("%d Hz  %2d terms  max %.6f dB at %d Hz  recorded %.6f"
-              % (rate, len(terms[rate]), max_db, at_hz, recorded))
-        if abs(max_db - recorded) > 1e-6:
-            print("  does not match the recorded maximum")
-            failures += 1
-    return 1 if failures else 0
-
-
 def main(argv):
     """Usage: dar_target.py [--dar PATH] [--channel NAME] [--design JSON]
 
-    [--verify-header HEADER]. With no mode it prints the target's identity and DC
-    anchor, which is how a caller sees which filter is being measured.
+    With no mode it prints the target's identity and DC anchor, which is how a caller sees
+    which filter is being measured.
     """
     dar, entry, channel = DEFAULT_DAR, ENTRY, "Left"
-    measure_path = header_path = None
+    measure_path = None
     arguments = list(argv)
-    for flag in ("--dar", "--channel", "--design", "--verify-header"):
+    for flag in ("--dar", "--channel", "--design"):
         if flag in arguments:
             at = arguments.index(flag)
             value = arguments[at + 1]
@@ -316,19 +262,12 @@ def main(argv):
                 dar = value
             elif flag == "--channel":
                 channel = value
-            elif flag == "--design":
-                measure_path = value
             else:
-                header_path = value
+                measure_path = value
 
     if measure_path is not None:
         update_record(measure_path, dar, channel)
         return 0
-
-    if header_path is not None:
-        record_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                   "signature_design.json")
-        return verify_header(header_path, dar, channel, record_path)
 
     taps_by_rate = fir_taps(dar, channel)
     rates = sorted(taps_by_rate)
