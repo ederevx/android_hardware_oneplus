@@ -1,0 +1,13 @@
+# The dependency headers, the built program and its result are provisioned per host; the
+# pins that name them are tracked.
+# The measurement the coefficients are fitted to (inputs.json, 1825970 bytes, provisioned
+# beside the binary); it is not tracked, and the pin in FixedFitPlan.h names it by content.
+/inputs.json
+/deps/
+/out/
+/.build/
+/.check/
+/.lock
+/fixed-pole-fitter
+*.o
+*.d
