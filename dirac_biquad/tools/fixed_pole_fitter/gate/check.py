@@ -27,6 +27,7 @@ Run from the fitter's directory after `make build`; `make check` does both under
 
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -36,6 +37,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BINARY = os.path.join(ROOT, "fixed-pole-fitter")
 INPUTS = os.path.join(ROOT, "inputs.json")
 GOLDEN = os.path.join(ROOT, "gate", "qualified-payload.json")
+TABLE = os.path.abspath(os.path.join(ROOT, "..", "..", "DiracSignatureTable.h"))
 WORK = os.path.join(ROOT, ".check")
 PUBLISHED = os.path.join("out", "fixed-pole-signature.json")
 
@@ -77,6 +79,7 @@ class Gate:
         if "run1" in artifacts:
             artifact = json.loads(artifacts["run1"])
             self.check_artifact(artifact, golden)
+            self.check_table(golden)
 
             # Every refusal runs in a directory that already holds the verified artifact, and
             # must leave it exactly as it was.
@@ -101,6 +104,17 @@ class Gate:
 
         print("%d checks, %d failed" % (self.checks, len(self.failures)))
         return 1 if self.failures else 0
+
+    def check_table(self, golden):
+        """The table the HAL compiles carries the coefficients this gate qualified."""
+        words = table_words(TABLE, golden["designs"])
+        for rate, reference in golden["designs"].items():
+            published = words.get(rate)
+            self.check(published is not None, "the table carries %s Hz" % rate)
+            if published is None:
+                continue
+            self.check(published == payload_words(reference["payload"]),
+                       "the table's %s Hz words are the qualified coefficients" % rate)
 
     def check_artifact(self, artifact, golden):
         self.check(artifact["inputs_sha256"] == golden["inputs_sha256"],
@@ -193,6 +207,24 @@ def payload_words(payload):
     for term in payload["terms"]:
         out.extend(bits(value) for value in term)
     return out
+
+
+def table_words(path, designs):
+    """The compiled table's words per rate, read from its exact binary64 literals."""
+    if not os.path.exists(path):
+        return {}
+    text = open(path).read()
+    words = {}
+    for rate in designs:
+        term = re.search(r"kTerms%s\[\d+\] = \{(.*?)\n\};" % rate, text, re.S)
+        design = re.search(r"\{%su, ([-+0-9a-fx.p]+), " % rate, text)
+        if not term or not design:
+            continue
+        values = re.findall(r"[-+]?0x[0-9a-fp.+-]+", term.group(1))
+        words[rate] = [bits(float.fromhex(design.group(1)))] + [
+            bits(float.fromhex(value)) for value in values
+        ]
+    return words
 
 
 def bits(value):
