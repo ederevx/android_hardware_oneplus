@@ -38,12 +38,13 @@
 // alpha = sin(w0)/2, i.e. Q = 1.0; DiracCurveDesign owns that construction for
 // this filter and for the plan builder.
 //
-// Before the user EQ the chain applies one Dirac signature: the FIR magnitude of
-// hdsound slot 8 (usecase/eheadset/hdsound-filters/
+// Before the user EQ the chain applies one Dirac signature fitted to the
+// product of the DAR's FIR magnitude and the captured hdsound curve
+// (usecase/eheadset/hdsound-filters/
 // 09-Oneplus-Earphone_General_Bluetooth_170928v02 in dirac_resource.dar), the
 // OEM earphone voicing. The design records its target, objective and measured
 // accuracy, and the generated table holds it as the single filter this runs;
-// only the FIR magnitude is modelled, not the module's dynamics.
+// the module's dynamics are not modelled.
 //
 // The chain ends in two stages, neither adding gain: the band shaper runs the
 // recovered level law on the low band alone, so the attenuation bends only the
