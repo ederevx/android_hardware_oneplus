@@ -28,6 +28,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -45,6 +46,13 @@
 #include "Workspace.h"
 
 namespace diracfit {
+
+// The order two decoded phase candidates are ranked by. The chord loss decides; the magnitude the
+// search spent only separates candidates the loss cannot, and a decoded candidate that ties the
+// incumbent exactly never displaces it.
+inline auto phase_key(const PhaseScore& phase, const PayloadScore& score) {
+    return std::tuple{phase.loss, score.weighted_sigma, score.peak};
+}
 
 struct Options {
     int rate = 44100;
@@ -72,6 +80,14 @@ struct Options {
     std::string init_source_route;  // the route recorded by the verified same-order seed
     std::string argv_line;      // the command that produced the record
     std::string build_digest;
+    // The magnitude budget the phase lane may spend, in the exported peak and the ISO-weighted
+    // sigma. Zero leaves the phase lane at the pinned candidate's own scores, which is the
+    // no-regression rule; a positive value is the owner's stated budget and is never inferred.
+    double phase_peak_db = 0.0;
+    double phase_sigma_db = 0.0;
+    // How many halvings the phase step may try along one direction before it gives up on that
+    // direction. Zero is refused by the solver rather than read as "no sweep".
+    int phase_sweep = 0;
     int stage = 0;              // 0 is the request's own run; later stages are the ladder's
     int ladder_stages = 0;      // requested stages, so every path this run may write is known   // the binary that produced it, so argv alone is not the claim
     int start_offset = 0;
@@ -229,6 +245,34 @@ PayloadScore score_payload(const Payload& b, const Grid& g,
                            const Eigen::VectorXd* model_err = nullptr,
                            const std::vector<double>* weights = nullptr,
                            std::span<double> signed_rows = {});
+
+// The phase half of the score for exported doubles: the energy-weighted chord distance between
+// the candidate's unit phasor and the target's, plus the phase errors and band group delays a
+// candidate has to be compared on. Reads the same sweep the magnitude score does.
+PhaseScore phase_score(const Payload& b, const Grid& g);
+
+// Why a polish stopped and what it spent, so a chain is auditable whether or not its model wins
+// the record. Shared by the magnitude and phase searches.
+struct PolishStats {
+    long long trials = 0;
+    int last_model_improving_round = 0;
+    const char* stop = "rounds-exhausted";
+};
+
+// The parameter vector a payload's doubles came from. The exported denominator is the
+// parameterisation's own under the cap, so inverting it recovers the pole coordinates; the
+// numerators and the direct term carry across unchanged. A payload whose denominators do not
+// come back inside the parameterisation is not a seed, and the caller says so.
+Eigen::VectorXd params_from_payload(const Payload& b, int k, double cap);
+
+// The phase half of the polish: the same damping, clamp, gauge and round budget, run on the
+// angle between the candidate's unit phasor and the target's. The two shipped magnitude bounds
+// come in as fixed limits and `accepted` carries the best decoded payload that holds them, so a
+// step pays only when the doubles that would ship both lower the chord loss and keep both
+// magnitude scores. Every trial is read back through the export path before it is judged.
+PolishStats phase_polish(Eigen::VectorXd& p, int k, double cap, const Options& o, const Grid& g,
+                         Workspace& w, const PayloadScore& limits, Result& accepted,
+                         RowPool* pool = nullptr, std::string_view seed = {});
 
 // How closely a record's stated criterion must rebuild from its own terms: a tolerance on two
 // readings of the same decoded doubles, not a fit tolerance.

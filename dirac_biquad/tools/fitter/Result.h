@@ -57,11 +57,28 @@ struct ResidualScore {
     bool finite = false;
 };
 
+// The phase half of the score: the target-energy-weighted chord distance between the
+// candidate's unit phasor and the target's, with the readings a regression has to be visible
+// in. Continuous across the wrap, and it takes no rotation at the anchor: both rows carry the
+// recorded time origin's own phase.
+struct PhaseScore {
+    double loss = 0.0;      // sum of w*|u-v|^2 over the grid, in [0,4]
+    double err_100 = 0.0;   // arg(u * conj(v)), radians, at 100 Hz
+    double err_1k = 0.0;    // the same at 1 kHz
+    double err_10k = 0.0;   // the same at 10 kHz
+    // The signed group-delay error in samples, mean over each band.
+    double gd_low = 0.0;    // [1, 100) Hz
+    double gd_mid = 0.0;    // [100, 1000) Hz
+    double gd_high = 0.0;   // [1000, 10000) Hz
+    double gd_top = 0.0;    // [10000, 20040] Hz
+};
+
 struct Result {
     int start = 0;
     double seed_peak = 0.0;
     Score score;
     PayloadScore payload;
+    PhaseScore phase;
     Payload bytes;
     std::vector<double> params;
     double pole_max = 0.0;

@@ -37,6 +37,8 @@ struct Grid {
     std::vector<double> rhs;    // the target, packed for the fixed-pole solve
     std::vector<double> ref;    // its anchored dB level
     size_t anchor = 0;
+    int rate = 44100;           // the rate the response was sampled at
+
 };
 
 }  // namespace diracfit

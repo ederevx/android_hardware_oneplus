@@ -260,6 +260,63 @@ PayloadScore score_payload(const Payload& b, const Grid& g,
     return s;
 }
 
+// The phase half of the score. Each row contributes the target's own share of the total energy
+// against the squared chord between the two unit phasors, so a near-null neither decides the
+// score nor divides by zero, and a candidate that meets the target in magnitude but not in
+// phase cannot read as met. The group delays come from the same phasor product between adjacent
+// rows, assigned to the interval's midpoint band.
+PhaseScore phase_score(const Payload& b, const Grid& g) {
+    PhaseScore s;
+    std::vector<Complex> unit(static_cast<size_t>(kGridSize));
+    std::vector<Complex> target_unit(static_cast<size_t>(kGridSize));
+    double energy = 0.0;
+    for (int i = 0; i < kGridSize; ++i) energy += std::norm(g.h[size_t(i)]);
+    if (!(energy > 0.0) || !std::isfinite(energy)) return s;
+    for (int i = 0; i < kGridSize; ++i) {
+        const Complex h = payload_at(b, g.q[size_t(i)], g.q2[size_t(i)]);
+        const double hm = std::abs(h);
+        const double tm = std::abs(g.h[size_t(i)]);
+        if (!std::isfinite(hm) || !std::isfinite(tm)) continue;
+        if (!(tm > 0.0)) continue;
+        if (!(hm > 0.0)) continue;
+        unit[size_t(i)] = h / hm;
+        target_unit[size_t(i)] = g.h[size_t(i)] / tm;
+        s.loss += (std::norm(g.h[size_t(i)]) / energy) *
+                  std::norm(unit[size_t(i)] - target_unit[size_t(i)]);
+    }
+    // The grid is one hertz per row, so a named frequency is its own row.
+    std::pair<int, double*> named[] = {{100, &s.err_100}, {1000, &s.err_1k}, {10000, &s.err_10k}};
+    for (const auto& [hz, slot] : named) {
+        const size_t i = size_t(hz - 1);
+        if (!(std::abs(unit[i]) > 0.0) || !(std::abs(target_unit[i]) > 0.0)) continue;
+        *slot = std::arg(unit[i] * std::conj(target_unit[i]));
+    }
+    double sum[4] = {0.0, 0.0, 0.0, 0.0};
+    long long count[4] = {0, 0, 0, 0};
+    for (int i = 0; i + 1 < kGridSize; ++i) {
+        const Complex& a = unit[size_t(i)];
+        const Complex& b_ = unit[size_t(i) + 1];
+        const Complex& ta = target_unit[size_t(i)];
+        const Complex& tb = target_unit[size_t(i) + 1];
+        if (!(std::abs(a) > 0.0) || !(std::abs(b_) > 0.0)) continue;
+        if (!(std::abs(ta) > 0.0) || !(std::abs(tb) > 0.0)) continue;
+        const double df = g.f[size_t(i) + 1] - g.f[size_t(i)];
+        if (!(df > 0.0) || !(g.rate > 0)) continue;
+        const Complex u0 = a * std::conj(ta);
+        const Complex u1 = b_ * std::conj(tb);
+        const double delay = -std::arg(u1 * std::conj(u0)) / (2.0 * M_PI * df / double(g.rate));
+        if (!std::isfinite(delay)) continue;
+        const double mid = 0.5 * (g.f[size_t(i)] + g.f[size_t(i) + 1]);
+        const int band = mid < 100.0 ? 0 : mid < 1000.0 ? 1 : mid < 10000.0 ? 2 : 3;
+        sum[band] += delay;
+        ++count[band];
+    }
+    double* mean[4] = {&s.gd_low, &s.gd_mid, &s.gd_high, &s.gd_top};
+    for (int band = 0; band < 4; ++band)
+        *mean[band] = count[band] ? sum[band] / double(count[band]) : 0.0;
+    return s;
+}
+
 // ---------------------------------------------------------------- scoring
 
 // The score of a residual already computed, without a new sweep. `weights` applies the same
@@ -463,14 +520,6 @@ void solve_numerators(Eigen::VectorXd& p, int k, double cap, const Grid& g,
 // weighted objective and damped by each parameter's own curvature; the model with
 // the lowest peak seen is the one returned.  A rejected step re-solves the damped
 // system at the same parameters, so its linearisation is built once.
-// Why a polish stopped and what it spent, so a chain is auditable whether or not
-// its model wins the record.
-struct PolishStats {
-    long long trials = 0;
-    int last_model_improving_round = 0;
-    const char* stop = "rounds-exhausted";
-};
-
 PolishStats polish(Eigen::VectorXd& p, int k, double cap, const Options& o, const Grid& g,
                    Workspace& w, RowPool* pool, std::string_view seed) {
     PolishStats stats;
@@ -606,6 +655,217 @@ PolishStats polish(Eigen::VectorXd& p, int k, double cap, const Options& o, cons
     return stats;
 }
 
+// The parameter vector a payload's doubles came from, for a search that starts where the
+// exported model is rather than where the fit last stood.
+Eigen::VectorXd params_from_payload(const Payload& b, int k, double cap) {
+    if (int(b.terms.size()) != k)
+        throw std::runtime_error("the payload is not this order");
+    Eigen::VectorXd p = Eigen::VectorXd::Zero(4 * k + 1);
+    for (int s = 0; s < k; ++s) {
+        const Section& t = b.terms[size_t(s)];
+        p[k + s] = t.a2 / (cap * cap);
+        const double g1 = 1.0 + p[k + s];
+        if (!(std::abs(g1) > 1e-12) || !std::isfinite(g1))
+            throw std::runtime_error("the payload's denominator has no pole coordinate");
+        p[s] = t.a1 / (cap * g1);
+        p[2 * k + s] = t.e0;
+        p[3 * k + s] = t.e1;
+    }
+    p[4 * k] = b.direct;
+    return p;
+}
+
+// The phase half of the same Levenberg: the same damping, clamp, gauge and round budget, run
+// against the angle between the candidate's unit phasor and the target's instead of against the
+// magnitude. Each row carries the anchored phasor cross product's imaginary part, whose
+// gradient is the response derivative projected onto that row's own tangent, so one real row
+// per frequency holds the same normal equations the two real chord rows would.
+// A step is accepted only when the full chord loss falls: the projected residual alone cannot
+// tell the two polarities apart, the chord loss can.
+bool phase_sweep(const Eigen::VectorXd& q, int k, double cap, const Grid& g, Workspace& w,
+                 Eigen::VectorXd& dest, bool want_jac, double& chord) {
+    fill_coeffs(q, k, cap, w.coeff);
+    const Coefficients& c = w.coeff;
+    double acc = 0.0;
+    for (size_t i = 0; i < static_cast<size_t>(kGridSize); ++i) {
+        const Complex h = at(q, k, cap, c, g.q[i], g.q2[i], want_jac ? &w.dh : nullptr);
+        const double habs = std::abs(h);
+        if (!std::isfinite(habs) || !(habs > 0.0)) return false;
+        const double tabs = std::abs(g.h[i]);
+        if (!(tabs > 0.0)) {
+            dest[long(i)] = 0.0;
+            continue;
+        }
+        const Complex hc = std::conj(h);
+        const Complex cross = hc * g.h[i];
+        // The row is the sine of the angle *from* the target's phasor, so its gradient is the
+        // response derivative projected on that row's own tangent: one real row, the same
+        // normal equations the two real chord rows would give.
+        dest[long(i)] = -cross.imag() / (habs * tabs);
+        // The chord itself, in its exact form: the subtraction near zero phase is what an
+        // expansion would lose, and this search works at a part in a million.
+        acc += w.weight[long(i)] *
+               std::norm(h / habs - g.h[i] / tabs);
+        if (!want_jac) continue;
+        const double scale = 1.0 / (habs * habs);
+        for (size_t j = 0; j < w.np; ++j)
+            w.jac(long(i), long(j)) = scale * (hc * w.dh[j]).imag();
+    }
+    chord = acc;
+    return true;
+}
+
+PolishStats phase_polish(Eigen::VectorXd& p, int k, double cap, const Options& o, const Grid& g,
+                         Workspace& w, const PayloadScore& limits, Result& accepted,
+                         RowPool* pool, std::string_view seed) {
+    if (o.phase_sweep < 1)
+        throw std::runtime_error("the plan states no phase sweep depth");
+    // The budget is stated in ISO-weighted units, so a trial scored without the criterion's own
+    // factors would be measured in a different unit than the one it is compared against.
+    if (o.criterion.weights().size() != size_t(g.f.size()))
+        throw std::logic_error("the phase lane needs the criterion's weight grid to score by");
+    (void)seed;
+    PolishStats stats;
+    Eigen::Index gauge_rel = 0;
+    p.tail(2 * k + 1).cwiseAbs().maxCoeff(&gauge_rel);
+    const int gauge = 2 * k + int(gauge_rel);
+    w.free_idx.clear();
+    const int first_free = o.freeze_poles ? 2 * k : 0;
+    for (int j = first_free; j < int(p.size()); ++j)
+        if (j != gauge) w.free_idx.push_back(j);
+    const double anchor = p[gauge];
+    const size_t nfree = w.free_idx.size();
+    const long unused = long(w.jtj.rows()) - long(nfree);
+
+    // The target's own share of the total energy: the weights this search ranks rows by, taken
+    // from the recorded target and held fixed across rounds so a round cannot reweight its way
+    // to a lower score.
+    double energy = 0.0;
+    for (int i = 0; i < kGridSize; ++i) energy += std::norm(g.h[size_t(i)]);
+    if (!(energy > 0.0) || !std::isfinite(energy))
+        throw std::runtime_error("the target has no energy to weight phase by");
+    for (int i = 0; i < kGridSize; ++i)
+        w.weight[long(i)] = std::norm(g.h[size_t(i)]) / energy;
+    w.sqrt_weight.array() = w.weight.array().sqrt();
+
+    // The accepted point starts at the seed and only ever moves to a decoded model that holds
+    // both bounds and ranks ahead of it on the phase key. Any strictly lower representable loss
+    // wins, so the tie this rule prevents is the exact one, not a near miss.
+    w.best_params = p;
+    bool jac_valid = false;
+    bool weighted_valid = false;
+    double lambda = 1e-3;
+    for (int round = 0; round < o.rounds; ++round) {
+        bool improved = false;
+        const char* inner = "iters-exhausted";
+        for (int it = 0; it < o.iters; ++it) {
+            if (!weighted_valid) {
+                if (!jac_valid) {
+                    double discarded = 0.0;
+                    if (!phase_sweep(p, k, cap, g, w, w.r, true, discarded)) {
+                        inner = "nonfinite-residual";
+                        break;
+                    }
+                    jac_valid = true;
+                }
+                assemble_normal(w, nfree, pool);
+                w.dscale = w.jtj.diagonal().cwiseAbs().cwiseMax(1e-12);
+                if (unused > 0) w.dscale.tail(unused).setOnes();
+                weighted_valid = true;
+            }
+            w.damped = w.jtj;
+            w.damped.diagonal() += lambda * w.dscale;
+            w.ldlt.compute(w.damped);
+            w.step = w.ldlt.solve(w.grad);
+            w.step = -w.step;
+            if (!w.step.allFinite()) {
+                inner = "nonfinite-step";
+                break;
+            }
+            // A direction that leaves the feasible set at full length may still enter it at a
+            // fraction of that length, so the trial is a backtracking search and never a single
+            // projected point: clamping after the fact cannot restore a magnitude the step spent.
+            // One direction, swept in full: every fraction that clears both bounds and decodes is
+            // scored, and the sweep keeps the best of them, so the accepted step follows the
+            // objective instead of stopping wherever a bound first truncates the line.
+            bool landed = false;
+            double alpha = 1.0;
+            const char* last = "phase-not-lowered";
+            Payload best_bytes;
+            PayloadScore best_score = accepted.payload;
+            PhaseScore best_phase = accepted.phase;
+            for (int back = 0; back < o.phase_sweep; ++back, alpha *= 0.5) {
+                w.trial = p;
+                for (size_t j = 0; j < nfree; ++j) {
+                    const int jj = w.free_idx[j];
+                    double value = p[jj] + alpha * w.step[long(j)];
+                    if (jj < 2 * k) value = std::clamp(value, -1.0 + kDelta, 1.0 - kDelta);
+                    w.trial[jj] = value;
+                }
+                w.trial[gauge] = anchor;
+                if ((w.trial.array() == p.array()).all()) break;
+                ++stats.trials;
+                // The bounds are checked on the doubles that would ship, not on the model that
+                // produced them, and the sigma is read with the criterion's own weights so it is
+                // measured in the unit the budget was stated in.
+                try {
+                    Payload bytes = payload_of(w.trial, k, cap, g, w);
+                    PayloadScore score = score_payload(bytes, g, nullptr, &o.criterion.weights());
+                    if (bytes.terms.size() != size_t(k) || !(score.pole_max < cap)) {
+                        last = "export-structure";
+                        continue;
+                    }
+                    if (!(score.peak <= limits.peak) ||
+                        !(score.weighted_sigma <= limits.weighted_sigma)) {
+                        last = "magnitude-bound";
+                        continue;
+                    }
+                    const PhaseScore phase = phase_score(bytes, g);
+                    if (!std::isfinite(phase.loss) ||
+                        !(phase_key(phase, score) < phase_key(best_phase, best_score)))
+                        continue;
+                    best_bytes = std::move(bytes);
+                    best_score = score;
+                    best_phase = phase;
+                    w.best_params = w.trial;
+                    landed = true;
+                } catch (const std::exception&) {
+                    last = "export-unreadable";
+                }
+            }
+            if (landed) {
+                p = w.best_params;
+                accepted.bytes = std::move(best_bytes);
+                accepted.payload = best_score;
+                accepted.phase = best_phase;
+                accepted.params.assign(p.data(), p.data() + p.size());
+                accepted.pole_max = best_score.pole_max;
+            }
+            if (landed) {
+                lambda = std::max(lambda * 0.3, 1e-9);
+                improved = true;
+                jac_valid = false;
+                weighted_valid = false;
+            } else {
+                // Keep why the search stopped last, so a feasibility stall is not reported as a
+                // convergence it never reached.
+                if (std::string(last) == "magnitude-bound") stats.stop = "feasibility-stall";
+                lambda = std::min(lambda * 8.0, 1e6);
+                if (lambda > 1e5) {
+                    inner = last;
+                    break;
+                }
+            }
+        }
+        if (!improved) {
+            stats.stop = inner;
+            break;
+        }
+    }
+    p = w.best_params;
+    return stats;
+}
+
 // Lawson's rule is the running product of each row's residual share, which parks the weight
 // on the extremal rows. Dividing out the mean keeps the product from drifting to either
 // extreme; the floor inside each factor keeps a row near a zero crossing from being zeroed
@@ -641,6 +901,7 @@ void finalize_payload(const Eigen::VectorXd& p, int k, double cap, const Grid& g
     r.payload = score_payload(r.bytes, g, &w.r,
                               criterion.weighted() ? &criterion.weights() : nullptr);
     r.payload.criterion = criterion.of(r.payload);
+    r.phase = phase_score(r.bytes, g);
 }
 
 void finalize(const Eigen::VectorXd& p, int k, double cap, const Grid& g, Workspace& w,
@@ -1042,6 +1303,14 @@ bool write_result(const Options& o, const Result& best) {
                             {"weighted_peak", best.payload.weighted_peak},
                             {Criterion::kStatisticKey, best.payload.weighted_sigma},
                             {"criterion", o.criterion.of(best.payload)}};
+    out["phase_score"] = {{"loss", best.phase.loss},
+                          {"err_100", best.phase.err_100},
+                          {"err_1k", best.phase.err_1k},
+                          {"err_10k", best.phase.err_10k},
+                          {"gd_low", best.phase.gd_low},
+                          {"gd_mid", best.phase.gd_mid},
+                          {"gd_high", best.phase.gd_high},
+                          {"gd_top", best.phase.gd_top}};
     out["weighting"] = {{"kind", o.criterion.kind()},
                         {"phon", o.criterion.phon()},
                         {"formula", Criterion::kFormula}};
