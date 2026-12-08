@@ -1,0 +1,7 @@
+{
+ "note": "Which lane the run publishes, and the magnitude the phase lane may spend to publish its model: peak_db and sigma_db are that budget in the exported peak and the ISO-weighted spread, and sweep is how many halvings of one phase step the plan pays for. A zero budget leaves that bound at the magnitude winner's own score, which is the no-regression rule; a positive value is the owner's stated budget and is never inferred.",
+ "selection": "magnitude",
+ "peak_db": 0.0,
+ "sigma_db": 0.0,
+ "sweep": 16
+}

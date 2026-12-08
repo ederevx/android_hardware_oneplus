@@ -16,16 +16,20 @@
 """The fitter's qualification gate.
 
 The fitter exists to reproduce one published result, so the gate proves four things and
-nothing else: two isolated runs of the built binary agree with each other and with the
-qualified payload bit for bit; the artifact carries the fixed plan's own identity and the
-criterion that ranked it; the table the HAL compiles carries those same coefficients; and
-every way a caller can make the tool lose that result exits nonzero without replacing an
-artifact already standing at the output path.
+nothing else: two isolated runs of the built binary agree with each other bit for bit and,
+for a magnitude selection, with the qualified payload; the artifact carries the fixed plan's
+own identity and the criterion that ranked it; the table the HAL compiles carries the coefficients this run
+selected - for a magnitude selection that is the qualified fixture, for a phase selection
+the lane's own records held to their budgets and to a strict phase gain; and every way a
+caller can make the tool lose that result exits nonzero without replacing an artifact
+already standing at the output path.
 
 Run from the fitter's directory after `make build`; `make check` does both under one lock.
 """
 
+import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -36,6 +40,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BINARY = os.path.join(ROOT, "fitter")
 INPUTS = os.path.join(ROOT, "inputs.json")
+PHASE_PLAN = os.path.join(ROOT, "phase-plan.json")
 GOLDEN = os.path.join(ROOT, "gate", "qualified-payload.json")
 TABLE = os.path.abspath(os.path.join(ROOT, "..", "..", "DiracSignatureTable.h"))
 WORK = os.path.join(ROOT, ".check")
@@ -63,8 +68,10 @@ class Gate:
         # Two isolated runs: the published result is the artifact of a run that started with
         # no record of its own, and two such runs must agree byte for byte.
         artifacts = {}
+        directories = {}
         for name in ("run1", "run2"):
             directory = self.stage(name)
+            directories[name] = directory
             status, output = self.invoke(directory)
             self.check(status == 0, "%s exits 0" % name)
             path = os.path.join(directory, PUBLISHED)
@@ -79,7 +86,10 @@ class Gate:
         if "run1" in artifacts:
             artifact = json.loads(artifacts["run1"])
             self.check_artifact(artifact, golden)
-            self.check_table(golden)
+            self.check_budget(artifact, directories["run1"])
+            self.check_selection(artifact, directories["run1"])
+            self.check_table(artifact)
+            self.check_records(artifact, directories["run1"])
 
             # Every refusal runs in a directory that already holds the verified artifact, and
             # must leave it exactly as it was.
@@ -105,16 +115,73 @@ class Gate:
         print("%d checks, %d failed" % (self.checks, len(self.failures)))
         return 1 if self.failures else 0
 
-    def check_table(self, golden):
-        """The table the HAL compiles carries the coefficients this gate qualified."""
-        words = table_words(TABLE, golden["designs"])
-        for rate, reference in golden["designs"].items():
-            published = words.get(rate)
-            self.check(published is not None, "the table carries %s Hz" % rate)
-            if published is None:
+    def check_budget(self, artifact, directory):
+        """The artifact's recorded budget is the owner input this run was staged with."""
+        path = os.path.join(directory, "phase-plan.json")
+        self.check(os.path.exists(path), "the staged run carries the owner's phase plan")
+        if not os.path.exists(path):
+            return
+        plan = json.load(open(path))
+        budget = artifact.get("phase_budget") or {}
+        for key in ("peak_db", "sigma_db", "sweep"):
+            self.check(budget.get(key) == plan.get(key),
+                       "the artifact records the owner's %s" % key)
+
+    def check_selection(self, artifact, directory):
+        """Each rate publishes the lane the staged plan selected."""
+        path = os.path.join(directory, "phase-plan.json")
+        if not os.path.exists(path):
+            return
+        selection = json.load(open(path)).get("selection")
+        self.check(selection in ("magnitude", "phase"),
+                   "the staged plan names the lane it selects")
+        for rate, design in artifact["designs"].items():
+            self.check(design.get("selected") == selection,
+                       "%s Hz publishes the lane the plan selected" % rate)
+
+    def check_table(self, artifact):
+        """The table the HAL compiles carries the coefficients this run selected."""
+        if not os.path.exists(TABLE):
+            self.check(False, "the table at %s exists" % TABLE)
+            return
+        words = table_words(TABLE, artifact["designs"])
+        for rate, design in artifact["designs"].items():
+            selected = words.get(rate)
+            self.check(selected is not None, "the table carries %s Hz" % rate)
+            if selected is None:
                 continue
-            self.check(published == payload_words(reference["payload"]),
-                       "the table's %s Hz words are the qualified coefficients" % rate)
+            self.check(selected == payload_words(design["payload"]),
+                       "the table's %s Hz words are this run's selected coefficients" % rate)
+
+    def check_records(self, artifact, directory):
+        """Every selected design names a record on disk, and that record agrees with it."""
+        installed = {}
+        for root, _, names in os.walk(directory):
+            for name in names:
+                if not name.endswith(".json"):
+                    continue
+                path = os.path.join(root, name)
+                installed[hashlib.sha256(open(path, "rb").read()).hexdigest()] = path
+        for rate, design in artifact["designs"].items():
+            digest = design.get("record_sha256")
+            self.check(digest in installed, "%s Hz selected record is on disk" % rate)
+            if digest not in installed:
+                continue
+            record = json.load(open(installed[digest]))
+            self.check(payload_words(record["payload"]) == payload_words(design["payload"]),
+                       "%s Hz the record's coefficients are the published ones" % rate)
+            self.check(record["stage"] == design["stage"],
+                       "%s Hz the record is stage %d" % (rate, design["stage"]))
+            self.check(record["payload_score"]["peak"] == design["peak"],
+                       "%s Hz the record agrees on the peak" % rate)
+            self.check(record["payload_score"]["weighted_sigma"] == design["ranked"],
+                       "%s Hz the record agrees on the spread" % rate)
+            self.check(record["payload_score"]["at"] == design["at"],
+                       "%s Hz the record agrees on where the peak sits" % rate)
+            if design.get("selected") == "phase":
+                score = record.get("phase_score") or {}
+                self.check(score.get("loss") == design["phase"]["loss"],
+                           "%s Hz the record agrees on the phase loss" % rate)
 
     def check_artifact(self, artifact, golden):
         self.check(artifact["inputs_sha256"] == golden["inputs_sha256"],
@@ -123,6 +190,9 @@ class Gate:
                    "the artifact names the instrument's own digest of the measurement")
         self.check(artifact["sections"] == golden["sections"], "the plan fits 24 sections")
         self.check(artifact["cap"] == golden["cap"], "the plan runs at the pinned cap")
+        self.check(artifact["peak_ceiling"] > 0.0,
+                   "the artifact states the %.17g dB output peak ceiling"
+                   % artifact["peak_ceiling"])
         self.check(artifact["ladder_starts"] == golden["ladder_starts"],
                    "the plan compares %d offset ladders" % golden["ladder_starts"])
         self.check(artifact["start_offset"] == golden["start_offset"],
@@ -133,6 +203,43 @@ class Gate:
             design = artifact["designs"].get(rate)
             self.check(design is not None, "%s Hz is published" % rate)
             if design is None:
+                continue
+            # A phase selection is a different model from the magnitude fixture, so it is held to
+            # its own budgets and to the output ceiling rather than to that fixture's bytes.
+            if design.get("selected") != "magnitude":
+                self.check(design.get("selected") == "phase",
+                           "%s Hz names which lane it published" % rate)
+                phase = design.get("phase") or {}
+                self.check(
+                    sorted(phase) == ["baseline_loss", "loss", "peak_limit", "sigma_limit"],
+                    "%s Hz states the lane's loss, its baseline and both budgets" % rate)
+                if sorted(phase) == ["baseline_loss", "loss", "peak_limit", "sigma_limit"]:
+                    self.check(
+                        math.isfinite(phase["loss"]) and math.isfinite(phase["baseline_loss"]),
+                        "%s Hz both phase losses are finite" % rate)
+                    self.check(0.0 <= phase["loss"] < phase["baseline_loss"],
+                               "%s Hz phase loss %.17g is below the magnitude result's %.17g"
+                               % (rate, phase["loss"], phase["baseline_loss"]))
+                    self.check(design["peak"] <= phase["peak_limit"],
+                               "%s Hz phase peak %.17g is inside the lane's %.17g dB"
+                               % (rate, design["peak"], phase["peak_limit"]))
+                    self.check(design["peak"] <= artifact["peak_ceiling"],
+                               "%s Hz phase peak %.17g is inside the %.17g dB output ceiling"
+                               % (rate, design["peak"], artifact["peak_ceiling"]))
+                    self.check(design["ranked"] <= phase["sigma_limit"],
+                               "%s Hz phase spread %.17g is inside the lane's %.17g"
+                               % (rate, design["ranked"], phase["sigma_limit"]))
+                    self.check(phase["loss"] >= 0.0,
+                               "%s Hz phase loss %.17g is a chord loss" % (rate, phase["loss"]))
+                self.check(payload_words(design["payload"]) != payload_words(reference["payload"]),
+                           "%s Hz phase selection is its own model, not the magnitude fixture"
+                           % rate)
+                self.check(design["pole_max"] < artifact["cap"],
+                           "%s Hz poles stay inside the cap" % rate)
+                self.check(design["payload_score"]["peak"] == design["peak"],
+                           "%s Hz the exported score agrees on the peak" % rate)
+                self.check(design["payload_score"]["weighted_sigma"] == design["ranked"],
+                           "%s Hz the exported score agrees on the spread" % rate)
                 continue
             self.check(payload_words(design["payload"]) == payload_words(reference["payload"]),
                        "%s Hz coefficients are bit-identical to the qualified fixture" % rate)
@@ -178,6 +285,7 @@ class Gate:
         if measurement:
             target = os.path.join(directory, "inputs.json")
             shutil.copy2(INPUTS, target)
+            shutil.copy2(PHASE_PLAN, os.path.join(directory, "phase-plan.json"))
             if corrupt:
                 with open(target, "ab") as handle:
                     handle.write(b" ")
@@ -232,6 +340,14 @@ def bits(value):
 
 
 def main():
+    global TABLE
+    argv = sys.argv[1:]
+    if "--table" in argv:
+        index = argv.index("--table")
+        if index + 1 >= len(argv):
+            print("gate: --table needs a path")
+            return 2
+        TABLE = os.path.abspath(argv[index + 1])
     if not os.access(BINARY, os.X_OK):
         print("gate: %s is missing; run 'make check'" % BINARY)
         return 2

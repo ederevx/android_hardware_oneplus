@@ -88,6 +88,9 @@ struct Options {
     // How many halvings the phase step may try along one direction before it gives up on that
     // direction. Zero is refused by the solver rather than read as "no sweep".
     int phase_sweep = 0;
+    // Whether the plan asks for the phase lane at all: a magnitude plan runs the rungs as the
+    // ladder always did, with no phase polish and no phase record beside the magnitude winner.
+    bool phase_enabled = false;
     int stage = 0;              // 0 is the request's own run; later stages are the ladder's
     int ladder_stages = 0;      // requested stages, so every path this run may write is known   // the binary that produced it, so argv alone is not the claim
     int start_offset = 0;
