@@ -42,6 +42,7 @@ BINARY = os.path.join(ROOT, "fitter")
 INPUTS = os.path.join(ROOT, "inputs.json")
 PHASE_PLAN = os.path.join(ROOT, "phase-plan.json")
 GOLDEN = os.path.join(ROOT, "gate", "qualified-payload.json")
+PHASE_GOLDEN = os.path.join(ROOT, "gate", "phase-qualified-payload.json")
 TABLE = os.path.abspath(os.path.join(ROOT, "..", "..", "DiracSignatureTable.h"))
 WORK = os.path.join(ROOT, ".check")
 PUBLISHED = os.path.join("out", "signature.json")
@@ -88,6 +89,8 @@ class Gate:
             self.check_artifact(artifact, golden)
             self.check_budget(artifact, directories["run1"])
             self.check_selection(artifact, directories["run1"])
+            self.check_phase_fixture("run1", directories["run1"])
+            self.check_phase_fixture("run2", directories["run2"])
             self.check_table(artifact)
             self.check_records(artifact, directories["run1"])
 
@@ -138,6 +141,19 @@ class Gate:
         for rate, design in artifact["designs"].items():
             self.check(design.get("selected") == selection,
                        "%s Hz publishes the lane the plan selected" % rate)
+
+    def check_phase_fixture(self, name, directory):
+        """A plan that selects the phase lane reproduces the pinned phase artifact."""
+        plan = os.path.join(directory, "phase-plan.json")
+        if not os.path.exists(plan) or json.load(open(plan)).get("selection") != "phase":
+            return
+        self.check(os.path.exists(PHASE_GOLDEN),
+                   "the phase fixture at %s exists" % PHASE_GOLDEN)
+        if not os.path.exists(PHASE_GOLDEN):
+            return
+        published = os.path.join(directory, PUBLISHED)
+        self.check(open(published, "rb").read() == open(PHASE_GOLDEN, "rb").read(),
+                   "%s publishes the qualified phase artifact byte for byte" % name)
 
     def check_table(self, artifact):
         """The table the HAL compiles carries the coefficients this run selected."""
