@@ -23,11 +23,13 @@
 // carries skips evaluating the signature at every grid point; a rate it does not
 // carry evaluates it as before.
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "Biquad.h"
@@ -52,53 +54,76 @@ struct Digest {
     std::string value;
 };
 
+// A point the grid returned with a usable unit-circle coordinate. An unwritten
+// component stays NaN, and an all-zero pair is no unit-circle point at all.
+bool IsDefinedPoint(const BiquadPoint &point) {
+    return std::isfinite(point.cosW) && std::isfinite(point.sinW) &&
+           std::isfinite(point.cos2W) && std::isfinite(point.sin2W) &&
+           (point.cosW != 0.0 || point.sinW != 0.0) &&
+           (point.cos2W != 0.0 || point.sin2W != 0.0);
+}
+
+// One grid's samples: every point the grid declares, evaluated. A point it left
+// undefined is rebuilt at the frequency the grid gave for that index, so a
+// recovered sample is the evaluation the planner itself would have made; a point
+// whose frequency was withheld too is a defect in the grid, and fails the run
+// rather than taking a neighbour's value.
+bool FillSamples(unsigned rateHz, const char *grid, double pointsPerOctave, size_t capacity,
+                 const DiracSignatureCoefficients &signature, std::vector<double> *samples) {
+    const double undefined = std::numeric_limits<double>::quiet_NaN();
+    std::vector<BiquadPoint> points(
+            capacity, BiquadPoint{undefined, undefined, undefined, undefined});
+    std::vector<double> hz(capacity, undefined);
+    const size_t count =
+            DiracBandGrid::Fill(rateHz, pointsPerOctave, capacity, points.data(), hz.data());
+    if (count < 2 || count > capacity) {
+        std::fprintf(stderr, "emit_signature_samples: invalid %s grid count at %u Hz\n", grid,
+                     rateHz);
+        return false;
+    }
+
+    samples->clear();
+    samples->reserve(count);
+    for (size_t index = 0; index < count; ++index) {
+        BiquadPoint point = points[index];
+        if (!IsDefinedPoint(point) && std::isfinite(hz[index]) && hz[index] > 0.0) {
+            point = Biquad::PointAt(rateHz, hz[index]);
+        }
+        if (!IsDefinedPoint(point)) {
+            std::fprintf(stderr, "emit_signature_samples: undefined %s point %zu at %u Hz\n",
+                         grid, index, rateHz);
+            return false;
+        }
+        // A zero magnitude is an evaluation like any other - a null in the
+        // signature - and is written as the zero it is.
+        const double value = DiracSignatureBank::MagnitudeAt(signature, point);
+        if (!std::isfinite(value)) {
+            std::fprintf(stderr, "emit_signature_samples: non-finite %s sample %zu at %u Hz\n",
+                         grid, index, rateHz);
+            return false;
+        }
+        samples->push_back(value);
+    }
+    return true;
+}
+
 bool FillRate(unsigned rateHz, Rate *rate) {
     DiracSignatureCoefficients signature;
     if (!DiracCurveDesign::Signature(rateHz, &signature)) {
         std::fprintf(stderr, "emit_signature_samples: no signature for %u Hz\n", rateHz);
         return false;
     }
-    rate->rateHz = rateHz;
-    rate->plan.resize(DiracBandPlanner::kMaxGridPoints);
-    rate->check.resize(DiracBandPlanner::kMaxCheckPoints);
-    std::vector<BiquadPoint> points;
-
-    // The plan grid, at the resolution the planner builds on.
-    points.resize(DiracBandPlanner::kMaxGridPoints);
-    rate->planCount = DiracBandGrid::Fill(rateHz, dirac_chain::kBendGridPerOctave,
-                                          DiracBandPlanner::kMaxGridPoints, points.data(), nullptr);
-    for (size_t index = 0; index < rate->planCount; ++index) {
-        rate->plan[index] = DiracSignatureBank::MagnitudeAt(signature, points[index]);
-    }
-
-    // The check grid, at the resolution the plan is verified and repaired on.
-    points.resize(DiracBandPlanner::kMaxCheckPoints);
-    rate->checkCount = DiracBandGrid::Fill(rateHz, dirac_chain::kBendCheckPerOctave,
-                                           DiracBandPlanner::kMaxCheckPoints, points.data(), nullptr);
-    for (size_t index = 0; index < rate->checkCount; ++index) {
-        rate->check[index] = DiracSignatureBank::MagnitudeAt(signature, points[index]);
-    }
-
-    // Emit exactly the samples that were filled: the vectors were grown to the
-    // grids' capacity, and an array declared at capacity would pad the artifact.
-    if (rate->planCount < 2 || rate->checkCount < 2) {
-        std::fprintf(stderr, "emit_signature_samples: %u Hz filled no grid\n", rateHz);
+    // The plan grid at the resolution the planner builds on, then the check grid
+    // at the finer one the plan is verified and repaired on.
+    if (!FillSamples(rateHz, "plan", dirac_chain::kBendGridPerOctave,
+                     DiracBandPlanner::kMaxGridPoints, signature, &rate->plan) ||
+        !FillSamples(rateHz, "check", dirac_chain::kBendCheckPerOctave,
+                     DiracBandPlanner::kMaxCheckPoints, signature, &rate->check)) {
         return false;
     }
-    rate->plan.resize(rate->planCount);
-    rate->check.resize(rate->checkCount);
-    for (const double value : rate->plan) {
-        if (!std::isfinite(value)) {
-            std::fprintf(stderr, "emit_signature_samples: non-finite sample at %u Hz\n", rateHz);
-            return false;
-        }
-    }
-    for (const double value : rate->check) {
-        if (!std::isfinite(value)) {
-            std::fprintf(stderr, "emit_signature_samples: non-finite sample at %u Hz\n", rateHz);
-            return false;
-        }
-    }
+    rate->rateHz = rateHz;
+    rate->planCount = rate->plan.size();
+    rate->checkCount = rate->check.size();
     return true;
 }
 
@@ -140,7 +165,19 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "emit_signature_samples: unknown option %s\n", argv[index]);
             return 2;
         } else {
-            rates.push_back(static_cast<unsigned>(std::strtoul(argv[index], nullptr, 10)));
+            const char *begin = argv[index];
+            const char *end = begin + std::strlen(begin);
+            unsigned rateHz = 0;
+            const std::from_chars_result parsed = std::from_chars(begin, end, rateHz);
+            // A rate whose band is empty has no grid to sample, so it is a
+            // mistaken argument rather than a rate to skip.
+            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                dirac_chain::kBendGridLowHz >= dirac_chain::kBendGridHighFactor * rateHz) {
+                std::fprintf(stderr, "emit_signature_samples: invalid band-grid rate '%s'\n",
+                             begin);
+                return 2;
+            }
+            rates.push_back(rateHz);
         }
     }
     if (outPath == nullptr || rates.empty()) {
@@ -150,12 +187,6 @@ int main(int argc, char **argv) {
     }
     std::sort(rates.begin(), rates.end());
     rates.erase(std::unique(rates.begin(), rates.end()), rates.end());
-    for (const unsigned rate : rates) {
-        if (rate == 0) {
-            std::fprintf(stderr, "emit_signature_samples: a rate of zero has no signature\n");
-            return 1;
-        }
-    }
 
     std::vector<Rate> filled;
     for (const unsigned rateHz : rates) {

@@ -22,7 +22,7 @@
 // input ../../DiracLimiter.h da33ecab72638e28f74ea680ef51e770bb806fd8dcb82aa78472fd53e113f21c
 // input ../../DiracSignatureBank.h 2834983eaaba9fe13b81f14817196746b4bfa0034c3dd7bd83449963c56725ea
 // input ../../DiracSignatureTable.h ee9cf0f1e62ed6ce36d753d399a925cfcaa8479105216d7c30c077789874e9c2
-// input emit_signature_samples.cpp 3330b8efd745910956e93e330f09012d5c76f5c5e5f02877da28ea606f130d5b
+// input emit_signature_samples.cpp 158ff80ef44888e777d1f934b26b0d60c35cfec302e1134896edeaa23f64b57d
 // input Makefile a4e761bf69134ae81d50495c8b9676bc2f2396fb609a2ada627d7a747328ead8
 // 44100 Hz: plan 371 points, check 1483 points
 // 48000 Hz: plan 374 points, check 1495 points
