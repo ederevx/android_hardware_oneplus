@@ -25,6 +25,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "FixedFitPlan.h"
+
 namespace diracfit {
 
 class SignatureRun {
@@ -52,6 +54,9 @@ class SignatureRun {
     std::filesystem::path staging_;
     nlohmann::json measurement_;
     std::string inputs_digest_;
+    // The owner's phase budget, read once from phase-plan.json beside the measurement and
+    // handed to both rates, so the two designs cannot run under different budgets.
+    fixed::PhasePlan phase_plan_;
     std::string inputs_sha256_;
 };
 

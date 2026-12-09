@@ -140,9 +140,9 @@ bool DiracBiquadFilter::Configure(unsigned sampleRateHz, unsigned channelCount,
     SetUserBands(gainsHalfDb, bands, 0);
     LatchIdentityBands(gainsHalfDb);
 
-    // The chain build does not depend on the plan: the law, the peak stage and
-    // the coefficients above are what the shaper runs, and the plan is built and
-    // offered afterwards.
+    // The chain build does not depend on the plan: the shaper's law, the peak
+    // stage after it and the coefficients above are what the chain runs, and the
+    // plan is built and offered afterwards.
     if (!bandShaper_.Configure(sampleRateHz, channelCount, dirac_chain::LevelStage()) ||
         !peakLimiter_.Configure(sampleRateHz, channelCount, dirac_chain::PeakStage())) {
         return false;

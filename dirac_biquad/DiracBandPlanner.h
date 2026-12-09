@@ -196,9 +196,9 @@ class DiracBandPlanner {
     size_t builtCount_ = 0;
     float lawFloorGain_ = 1.0f;
     float flatGain_ = 1.0f;
-    // The deepest cut a section may be designed at for the flat gain in force:
-    // floor/flat, so the flat gain and a section together reach the law's floor
-    // rather than stacking past it.
+    // The deepest cut a section may be designed at: the level law's floor, reached
+    // independently of the flat gain, because a deeper endpoint would lie past what
+    // the law's own gain can ask of that section.
     double deepestDepthDb_ = 0.0;
     unsigned sampleRateHz_ = 0;
     size_t residualIntervals_ = 0;

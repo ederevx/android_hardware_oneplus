@@ -114,6 +114,7 @@ Measured measured(const Json& inputs, int rate) {
 Grid make_grid(int rate, const std::vector<double>& taps, const std::vector<Complex>& hd,
                const std::string& which) {
     Grid g;
+    g.rate = rate;
     g.f.resize(kGridSize);
     g.q.resize(kGridSize);
     g.q2.resize(kGridSize);

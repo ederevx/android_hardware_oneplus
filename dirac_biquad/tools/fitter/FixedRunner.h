@@ -77,6 +77,11 @@ struct RunReport {
     double cap = 0.0;            // the pole cap this report's work ran at
     int cap_tightenings = 0;     // how many times the gate restarted this plan colder
     std::string record_path;     // the record this report carries, empty when none was written
+    // The phase lane's incumbent, the bounds it was admitted under and its own record. It is
+    // carried beside the magnitude winner, never in place of it, and a caller gates it again.
+    std::optional<Result> phase;
+    PayloadScore phase_limits{};
+    std::string phase_record_path;
 };
 
 class FixedRunner {
@@ -100,8 +105,26 @@ class FixedRunner {
     // A same-order seed must name its fixture and carry this order's coefficients.
     bool seed_allowed(FitRoute& route);
 
+  public:
+    // One phase polish at this rung's budget, from whichever of the rung's own candidate and the
+    // lane's incumbent ranks first, since a later rung starts where the angle is already best. A
+    // candidate is admissible only when both exported magnitude scores stay inside the pinned
+    // bounds and it ranks ahead of the incumbent on the phase key; it is written to its own
+    // record, never to the mirror, so a phase gain can never move the magnitude bar the ladder
+    // ranks on.
+    std::optional<Result> phase_attempt(const Result& seed, const Result& bound);
+
+  private:
+    // A candidate is eligible for the lane only inside both of the bounds the lane accepted.
+    bool phase_feasible(const Result& r) const;
+
     Options options_;
     const Grid& grid_;
+    // The model with the lowest chord loss that has cleared the pinned magnitude bounds; the
+    // first attempt files the rung's own candidate as both the bar to beat and the bounds.
+    std::optional<Result> phase_incumbent_;
+    std::optional<PayloadScore> phase_limits_;
+    std::string phase_record_path_;
 };
 
 }  // namespace diracfit

@@ -279,6 +279,103 @@ RunReport FixedRunner::run_once(FitRoute& route) {
     return report;
 }
 
+// A candidate is eligible for the lane only inside both bounds the lane accepted: the peak the
+// export would carry and the sigma the criterion measures it by.
+bool FixedRunner::phase_feasible(const Result& r) const {
+    if (!phase_limits_) return false;
+    return std::isfinite(r.phase.loss) && r.payload.peak <= phase_limits_->peak &&
+           r.payload.weighted_sigma <= phase_limits_->weighted_sigma;
+}
+
+std::optional<Result> FixedRunner::phase_attempt(const Result& seed, const Result& bound) {
+    // A magnitude plan runs no phase lane at all, so its bounds and incumbent stay empty and the
+    // report it produces carries no phase selection.
+    if (!options_.phase_enabled) return std::nullopt;
+    if (!phase_limits_) {
+        // The rung's own candidate fixes the two magnitude bounds for the whole ladder: a bound
+        // that moved with the rung would let a worse model pay for a better angle. A stated
+        // budget replaces the bound it belongs to, tighter or looser, because it is the owner's
+        // own number; a zero leaves that bound at the candidate's score.
+        const auto stated = [](double value, const char* what) {
+            if (!std::isfinite(value) || value < 0.0)
+                throw std::runtime_error(std::string("the plan states a negative or non-finite ") +
+                                         what);
+            return value;
+        };
+        phase_limits_ = bound.payload;
+        const double peak_db = stated(options_.phase_peak_db, "phase peak budget");
+        const double sigma_db = stated(options_.phase_sigma_db, "phase sigma budget");
+        if (peak_db > 0.0) phase_limits_->peak = peak_db;
+        if (sigma_db > 0.0) phase_limits_->weighted_sigma = sigma_db;
+        // A candidate the budget already refuses cannot be the bar every later rung is measured
+        // against: it is left out, and a rung that does fit becomes the incumbent instead.
+        if (!phase_feasible(seed)) return std::nullopt;
+        phase_incumbent_ = seed;
+        return std::nullopt;
+    }
+    // A rung's own candidate is eligible only under the same budget, and the search starts from
+    // whichever of the two the key ranks first. A re-polish can only report an improvement,
+    // since the incumbent's own standing is the bar its search starts from.
+    const bool seed_eligible = phase_feasible(seed);
+    const bool seed_leads = seed_eligible && (!phase_incumbent_ ||
+                             phase_key(seed.phase, seed.payload) <
+                                 phase_key(phase_incumbent_->phase, phase_incumbent_->payload));
+    if (!seed_leads && !phase_incumbent_) return std::nullopt;
+    const Result& start = seed_leads ? seed : *phase_incumbent_;
+    Options o = options_;
+    o.route = "phase";
+    o.out = options_.out + ".phase.json";
+    Eigen::VectorXd p;
+    try {
+        p = start.params.empty() ? params_from_payload(start.bytes, o.k, o.cap)
+                                 : Eigen::Map<const Eigen::VectorXd>(start.params.data(),
+                                                                    long(start.params.size()));
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "phase: %s\n", e.what());
+        return std::nullopt;
+    }
+    const int workers = host_workers();
+    Workspace w(o.k, size_t(kGridSize));
+    std::unique_ptr<RowPool> pool;
+    if (workers > 1) pool = std::make_unique<RowPool>(workers, size_t(4 * o.k + 1));
+    Result accepted = start;
+    const PolishStats stats =
+        phase_polish(p, o.k, o.cap, o, grid_, w, *phase_limits_, accepted, pool.get(), "phase");
+    const double base_loss = start.phase.loss;
+    const bool admitted = !phase_incumbent_ ||
+                          phase_key(accepted.phase, accepted.payload) <
+                              phase_key(phase_incumbent_->phase, phase_incumbent_->payload);
+    std::printf("  phase: loss %.9f against %.9f  peak %.6f (limit %.6f) sigma %.6f (limit %.6f)"
+                " stop=%s -> %s\n",
+                accepted.phase.loss, base_loss, accepted.payload.peak, phase_limits_->peak,
+                accepted.payload.weighted_sigma, phase_limits_->weighted_sigma, stats.stop,
+                admitted ? "admitted" : "refused");
+    if (!admitted) return std::nullopt;
+    accepted.seed = "phase";
+    accepted.trials = stats.trials;
+    accepted.stop = stats.stop;
+    // The record's own model-side score and reload diagnostic belong to the accepted point, not to
+    // the seed the search started from: the sweep moves the parameters, so both are re-measured
+    // here, against the payload those parameters actually export.
+    try {
+        accepted.score =
+            residual(p, o.k, o.cap, grid_, w, false, nullptr, pool.get(), &o.criterion.weights())
+                .score;
+        accepted.payload =
+            score_payload(accepted.bytes, grid_, &w.r, &o.criterion.weights());
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "phase: %s\n", e.what());
+        return std::nullopt;
+    }
+    if (!write_result(o, accepted)) {
+        std::fprintf(stderr, "phase: cannot write %s\n", o.out.c_str());
+        return std::nullopt;
+    }
+    phase_record_path_ = o.out;
+    phase_incumbent_ = accepted;
+    return accepted;
+}
+
 // Stage 0 is the request's own run; each further stage is seeded from the record this
 // ladder last accepted, so a descent is one command instead of a shell loop.
 RunReport FixedRunner::run_ladder_once(FitRoute& route) {
@@ -331,6 +428,9 @@ RunReport FixedRunner::run_ladder_once(FitRoute& route) {
     int stages_run = 1;
     // The record a stage is seeded from: only a stage that was mirrored becomes this.
     std::string accepted_record = options_.out;
+    // The rung's own candidate opens the phase lane; every later rung starts its polish from
+    // whichever model the ladder currently publishes.
+    phase_attempt(*best.best, *best.best);
     // Auto-max 2 keeps each rung at the budget it last escalated to: a stalled rung escalates
     // iters, a stalled iters escalation moves on to rounds, and a stalled rounds escalation
     // ends the ladder. Rounds is the outer axis and is always written first.
@@ -395,6 +495,9 @@ RunReport FixedRunner::run_ladder_once(FitRoute& route) {
             std::printf("ladder stage %d: %.6f dB did not replace stage %d's %.6f dB; record kept\n",
                         stage, now, published_stage, previous);
         }
+        // The phase polish runs on every rung the plan actually attempts, before the stopping
+        // decision, so a rung that only improves the angle is still a rung that ran.
+        phase_attempt(*best.best, *best.best);
         // An unpublished apparent gain is treated as a tie for the stopping test.
         const double measured = !promoted && now < previous ? previous : now;
         if (!ladder.note_stage(previous, measured)) {
@@ -430,6 +533,11 @@ RunReport FixedRunner::run_with_export_retry(FitRoute& route,
     for (int tightened = 0;; ++tightened) {
         FixedRunner runner(plan, grid_);
         RunReport report = (runner.*attempt)(route);
+        // The lane's state lives on the runner that ran, not on the report the ladder happens to
+        // return, because a later stage promotion replaces that report wholesale.
+        report.phase = runner.phase_incumbent_;
+        report.phase_limits = runner.phase_limits_.value_or(PayloadScore{});
+        report.phase_record_path = runner.phase_record_path_;
         report.cap = plan.cap;
         report.cap_tightenings = tightened;
         if (!report.export_failed) return report;
