@@ -17,6 +17,16 @@
 
 #include "DiracBandPlanner.h"
 
+#include "DiracBandGrid.h"
+
+// The sampled signature is enabled only for a target that has proved its samples
+// equal the computed ones. The samples are generated on a host, and a target
+// whose libm rounds differently would carry slightly different magnitudes, so an
+// unqualified target evaluates the signature as before.
+#if defined(DIRAC_USE_VERIFIED_GRID_SIGNATURE_TABLE)
+#include "DiracBandGridSignatureTable.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 
@@ -86,6 +96,24 @@ constexpr unsigned kFlatAttempts = 5;
 // that carry other instruments are left alone.
 constexpr unsigned kShelfOrder = 4;
 
+#if defined(DIRAC_USE_VERIFIED_GRID_SIGNATURE_TABLE)
+// The signature samples the rate carries, or null when it carries none and the
+// signature is evaluated as before. The rate and both grids' point counts must
+// match, so a table built against a different grid cannot be indexed by these
+// points.
+const dirac_band_grid_signature::Row *FindSignatureSamples(unsigned sampleRateHz,
+                                                          size_t planCount,
+                                                          size_t checkCount) {
+    for (const dirac_band_grid_signature::Row &row : dirac_band_grid_signature::kRows) {
+        if (row.rateHz == sampleRateHz && row.planCount == planCount &&
+            row.checkCount == checkCount) {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+#endif
+
 }  // namespace
 
 void DiracBandPlanner::Build(unsigned sampleRateHz,
@@ -105,11 +133,6 @@ void DiracBandPlanner::Build(unsigned sampleRateHz,
     // the filter builds its sections from - so the plan is read from what the
     // chain will actually do, at the plan's own resolution and at the finer one
     // it is verified and repaired on.
-    const double lowOmega =
-            std::tan(M_PI * dirac_chain::kBendGridLowHz / static_cast<double>(sampleRateHz));
-    const double highOmega = std::tan(M_PI * dirac_chain::kBendGridHighFactor);
-    const double rateOverPi = static_cast<double>(sampleRateHz) / M_PI;
-
     DiracSignatureCoefficients signature;
     if (!DiracCurveDesign::Signature(sampleRateHz, &signature)) {
         return;
@@ -117,12 +140,22 @@ void DiracBandPlanner::Build(unsigned sampleRateHz,
     Biquad bands[DiracCurveDesign::kBandCount];
     DiracCurveDesign::UserBands(sampleRateHz, gainsHalfDb, bands);
 
-    gridPoints_ = FillGrid(points_, gridMagnitude_, gridHz_, kMaxGridPoints,
-                           dirac_chain::kBendGridPerOctave, lowOmega, highOmega, rateOverPi,
-                           signature, bands);
-    checkPointCount_ = FillGrid(checkPoints_, checkMagnitude_, nullptr, kMaxCheckPoints,
-                                dirac_chain::kBendCheckPerOctave, lowOmega, highOmega,
-                                rateOverPi, signature, bands);
+    gridPoints_ = DiracBandGrid::Fill(sampleRateHz, dirac_chain::kBendGridPerOctave,
+                                      kMaxGridPoints, points_, gridHz_);
+    checkPointCount_ = DiracBandGrid::Fill(sampleRateHz, dirac_chain::kBendCheckPerOctave,
+                                           kMaxCheckPoints, checkPoints_, nullptr);
+    const double *planSamples = nullptr;
+    const double *checkSamples = nullptr;
+#if defined(DIRAC_USE_VERIFIED_GRID_SIGNATURE_TABLE)
+    const dirac_band_grid_signature::Row *samples =
+            FindSignatureSamples(sampleRateHz, gridPoints_, checkPointCount_);
+    if (samples != nullptr) {
+        planSamples = samples->plan;
+        checkSamples = samples->check;
+    }
+#endif
+    FillMagnitudes(points_, gridMagnitude_, gridPoints_, planSamples, signature, bands);
+    FillMagnitudes(checkPoints_, checkMagnitude_, checkPointCount_, checkSamples, signature, bands);
 
     // The plan is built against a target a little below the limit: the grid
     // samples the response, and the continuous response between two grid points
@@ -239,44 +272,26 @@ void DiracBandPlanner::Build(unsigned sampleRateHz,
     }
 }
 
-size_t DiracBandPlanner::FillGrid(BiquadPoint *points, double *magnitude, double *hz,
-                                  size_t capacity, double pointsPerOctave, double lowOmega,
-                                  double highOmega, double rateOverPi,
-                                  const DiracSignatureCoefficients &signature,
-                                  const Biquad *bands) {
-    // The grid is uniform in Omega and reported in Hz, so its own resolution is
-    // the same at every frequency and at every rate.
-    size_t pointsCount =
-            static_cast<size_t>(std::log2(highOmega / lowOmega) * pointsPerOctave) + 1;
-    if (pointsCount > capacity) {
-        pointsCount = capacity;
-    }
-    if (pointsCount < 2) {
-        pointsCount = 2;
-    }
-
+void DiracBandPlanner::FillMagnitudes(const BiquadPoint *points, double *magnitude, size_t count,
+                                      const double *signatureSamples,
+                                      const DiracSignatureCoefficients &signature,
+                                      const Biquad *bands) {
     // The response is the signature's own response at the point times every
     // band's, evaluated on the terms and coefficients the chain runs, so the plan
     // is read from what the chain will actually do rather than from a curve it
-    // hopes for. The unit-circle point is computed once per frequency.
-    for (size_t index = 0; index < pointsCount; ++index) {
-        const double fraction =
-                static_cast<double>(index) / static_cast<double>(pointsCount - 1);
-        const double omega = lowOmega * std::pow(highOmega / lowOmega, fraction);
-        const double frequency = rateOverPi * std::atan(omega);
-        const BiquadPoint point = Biquad::PointAt(sampleRateHz_, frequency);
-        double value = DiracSignatureBank::MagnitudeAt(signature, point);
+    // hopes for. A rate the signature samples were generated for reads them
+    // instead of evaluating the signature again; the band responses are the
+    // gains' own and are always evaluated.
+    for (size_t index = 0; index < count; ++index) {
+        double value = signatureSamples != nullptr
+                               ? signatureSamples[index]
+                               : DiracSignatureBank::MagnitudeAt(signature, points[index]);
         for (size_t band = 0; band < DiracCurveDesign::kBandCount; ++band) {
-            const BiquadResponse response = bands[band].ResponseAt(point);
+            const BiquadResponse response = bands[band].ResponseAt(points[index]);
             value *= std::hypot(response.real, response.imaginary);
         }
-        if (hz != nullptr) {
-            hz[index] = frequency;
-        }
-        points[index] = point;
         magnitude[index] = value;
     }
-    return pointsCount;
 }
 
 void DiracBandPlanner::BuildPlan(double target) {
