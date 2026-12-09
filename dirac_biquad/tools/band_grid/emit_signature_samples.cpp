@@ -79,10 +79,14 @@ bool FillRate(unsigned rateHz, Rate *rate) {
         rate->check[index] = DiracSignatureBank::MagnitudeAt(signature, points[index]);
     }
 
+    // Emit exactly the samples that were filled: the vectors were grown to the
+    // grids' capacity, and an array declared at capacity would pad the artifact.
     if (rate->planCount < 2 || rate->checkCount < 2) {
         std::fprintf(stderr, "emit_signature_samples: %u Hz filled no grid\n", rateHz);
         return false;
     }
+    rate->plan.resize(rate->planCount);
+    rate->check.resize(rate->checkCount);
     for (const double value : rate->plan) {
         if (!std::isfinite(value)) {
             std::fprintf(stderr, "emit_signature_samples: non-finite sample at %u Hz\n", rateHz);
@@ -114,11 +118,17 @@ void EmitArray(FILE *out, const char *name, const std::vector<double> &samples) 
 
 int main(int argc, char **argv) {
     const char *outPath = nullptr;
+    const char *toolchain = nullptr;
+    const char *flags = nullptr;
     std::vector<unsigned> rates;
     std::vector<Digest> digests;
     for (int index = 1; index < argc; ++index) {
         if (std::strcmp(argv[index], "--out") == 0 && index + 1 < argc) {
             outPath = argv[++index];
+        } else if (std::strcmp(argv[index], "--toolchain") == 0 && index + 1 < argc) {
+            toolchain = argv[++index];
+        } else if (std::strcmp(argv[index], "--flags") == 0 && index + 1 < argc) {
+            flags = argv[++index];
         } else if (std::strcmp(argv[index], "--digest") == 0 && index + 1 < argc) {
             const char *pair = argv[++index];
             const char *equals = std::strchr(pair, '=');
@@ -169,7 +179,7 @@ int main(int argc, char **argv) {
     for (size_t index = 0; index < rates.size(); ++index) {
         std::fprintf(out, "%s%u", index ? " " : "", rates[index]);
     }
-    std::fprintf(out, "' OUT=DiracBandGridSignatureTable.h\n");
+    std::fprintf(out, "' OUT=../../DiracBandGridSignatureTable.h\n");
     std::fprintf(out, "//\n");
     std::fprintf(out, "// The Dirac signature's magnitude at the band grid's own points, one pair of\n");
     std::fprintf(out, "// arrays per rate: the plan builder multiplies the seven user bands into these\n");
@@ -177,6 +187,12 @@ int main(int argc, char **argv) {
     std::fprintf(out, "// is DiracBandGrid's, so the samples are indexed by the points the builder reads;\n");
     std::fprintf(out, "// a rate no row carries evaluates the signature as before.\n");
     std::fprintf(out, "//\n");
+    if (toolchain != nullptr) {
+        std::fprintf(out, "// toolchain %s\n", toolchain);
+    }
+    if (flags != nullptr) {
+        std::fprintf(out, "// flags %s\n", flags);
+    }
     for (const Digest &digest : digests) {
         std::fprintf(out, "// input %s %s\n", digest.name.c_str(), digest.value.c_str());
     }

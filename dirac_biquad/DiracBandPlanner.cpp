@@ -18,7 +18,14 @@
 #include "DiracBandPlanner.h"
 
 #include "DiracBandGrid.h"
+
+// The sampled signature is enabled only for a target that has proved its samples
+// equal the computed ones. The samples are generated on a host, and a target
+// whose libm rounds differently would carry slightly different magnitudes, so an
+// unqualified target evaluates the signature as before.
+#if defined(DIRAC_USE_VERIFIED_GRID_SIGNATURE_TABLE)
 #include "DiracBandGridSignatureTable.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -89,6 +96,7 @@ constexpr unsigned kFlatAttempts = 5;
 // that carry other instruments are left alone.
 constexpr unsigned kShelfOrder = 4;
 
+#if defined(DIRAC_USE_VERIFIED_GRID_SIGNATURE_TABLE)
 // The signature samples the rate carries, or null when it carries none and the
 // signature is evaluated as before. The rate and both grids' point counts must
 // match, so a table built against a different grid cannot be indexed by these
@@ -104,6 +112,7 @@ const dirac_band_grid_signature::Row *FindSignatureSamples(unsigned sampleRateHz
     }
     return nullptr;
 }
+#endif
 
 }  // namespace
 
@@ -135,12 +144,18 @@ void DiracBandPlanner::Build(unsigned sampleRateHz,
                                       kMaxGridPoints, points_, gridHz_);
     checkPointCount_ = DiracBandGrid::Fill(sampleRateHz, dirac_chain::kBendCheckPerOctave,
                                            kMaxCheckPoints, checkPoints_, nullptr);
+    const double *planSamples = nullptr;
+    const double *checkSamples = nullptr;
+#if defined(DIRAC_USE_VERIFIED_GRID_SIGNATURE_TABLE)
     const dirac_band_grid_signature::Row *samples =
             FindSignatureSamples(sampleRateHz, gridPoints_, checkPointCount_);
-    FillMagnitudes(points_, gridMagnitude_, gridPoints_,
-                   samples != nullptr ? samples->plan : nullptr, signature, bands);
-    FillMagnitudes(checkPoints_, checkMagnitude_, checkPointCount_,
-                   samples != nullptr ? samples->check : nullptr, signature, bands);
+    if (samples != nullptr) {
+        planSamples = samples->plan;
+        checkSamples = samples->check;
+    }
+#endif
+    FillMagnitudes(points_, gridMagnitude_, gridPoints_, planSamples, signature, bands);
+    FillMagnitudes(checkPoints_, checkMagnitude_, checkPointCount_, checkSamples, signature, bands);
 
     // The plan is built against a target a little below the limit: the grid
     // samples the response, and the continuous response between two grid points

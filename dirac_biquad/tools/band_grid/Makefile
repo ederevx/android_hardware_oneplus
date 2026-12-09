@@ -21,11 +21,13 @@ OBJECTS := $(BIN).o Biquad.o DiracBandGrid.o DiracCurveDesign.o DiracSignatureBa
 SOURCES := $(MOD)/Biquad.cpp $(MOD)/DiracBandGrid.cpp $(MOD)/DiracCurveDesign.cpp \
            $(MOD)/DiracSignatureBank.cpp
 HEADERS := $(MOD)/Biquad.h $(MOD)/DiracBandGrid.h $(MOD)/DiracCurveDesign.h \
-           $(MOD)/DiracBandPlan.h $(MOD)/DiracChainStages.h $(MOD)/DiracSignatureBank.h \
-           $(MOD)/DiracSignatureTable.h
-INPUTS := $(SOURCES) $(HEADERS) $(BIN).cpp
+           $(MOD)/DiracBandPlanner.h $(MOD)/DiracBandPlan.h $(MOD)/DiracChainStages.h \
+           $(MOD)/DiracLimiter.h $(MOD)/DiracSignatureBank.h $(MOD)/DiracSignatureTable.h
+INPUTS := $(SOURCES) $(HEADERS) $(BIN).cpp Makefile
+NTOOLCHAIN := $(shell $(CXX) --version | head -1)
 
 DIGEST_ARGS := $(foreach file,$(INPUTS),--digest $(file)=$(shell sha256sum $(file) | cut -d' ' -f1))
+PROVENANCE := --toolchain "$(NTOOLCHAIN)" --flags "$(CXXFLAGS)"
 
 all: build
 
@@ -43,8 +45,10 @@ $(BIN).o: $(BIN).cpp
 
 # A failed run leaves the checked-in header untouched: the emitter writes a
 # scratch file that only replaces OUT once it has finished.
-generate: $(BIN)
-	./$(BIN) --out $(OUT).tmp $(DIGEST_ARGS) $(RATES)
+# Clean-first: the digests stamped into the header describe a fresh build of the
+# sources in this tree, never objects left from an earlier run.
+generate: build
+	./$(BIN) --out $(OUT).tmp $(PROVENANCE) $(DIGEST_ARGS) $(RATES)
 	mv $(OUT).tmp $(OUT)
 
 clean:
