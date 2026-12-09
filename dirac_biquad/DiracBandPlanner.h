@@ -94,10 +94,9 @@ class DiracBandPlanner {
         double overcutDb = 0.0;  // the worst cut beyond what a point's own excess asks for
     };
 
-    // Fills one grid's magnitudes, and the flat gain's own response with it, from
-    // the designed response. `signatureSamples` is the signature's magnitude at
-    // the grid's own points when the rate carries generated samples, and null when
-    // it does not.
+    // Fills one grid's magnitudes from the designed response. `signatureSamples` is
+    // the signature's magnitude at the grid's own points where the rate carries
+    // generated samples, and null where it does not.
     static void FillMagnitudes(const BiquadPoint *points, double *magnitude, size_t count,
                                const double *signatureSamples,
                                const DiracSignatureCoefficients &signature, const Biquad *bands);
