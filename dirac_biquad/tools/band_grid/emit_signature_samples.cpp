@@ -106,10 +106,8 @@ void EmitArray(FILE *out, const char *name, const std::vector<double> &samples) 
     std::fprintf(out, "inline constexpr double %s[%zu] = {\n", name, samples.size());
     for (size_t index = 0; index < samples.size(); ++index) {
         // Hexadecimal so the reader runs the generated doubles bit for bit.
-        std::fprintf(out, "        %a,%s", samples[index], (index % 4 == 3) ? "\n" : " ");
-    }
-    if (samples.size() % 4 != 0) {
-        std::fprintf(out, "\n");
+        const bool endOfLine = index % 4 == 3 || index + 1 == samples.size();
+        std::fprintf(out, "        %a,%s", samples[index], endOfLine ? "\n" : " ");
     }
     std::fprintf(out, "};\n\n");
 }

@@ -22,7 +22,7 @@
 // input ../../DiracLimiter.h da33ecab72638e28f74ea680ef51e770bb806fd8dcb82aa78472fd53e113f21c
 // input ../../DiracSignatureBank.h 2834983eaaba9fe13b81f14817196746b4bfa0034c3dd7bd83449963c56725ea
 // input ../../DiracSignatureTable.h ee9cf0f1e62ed6ce36d753d399a925cfcaa8479105216d7c30c077789874e9c2
-// input emit_signature_samples.cpp b92e401a0a8b43da367d2e60d390289435f9083e4f6a951a07abe92d24f56c8c
+// input emit_signature_samples.cpp 3330b8efd745910956e93e330f09012d5c76f5c5e5f02877da28ea606f130d5b
 // input Makefile a4e761bf69134ae81d50495c8b9676bc2f2396fb609a2ada627d7a747328ead8
 // 44100 Hz: plan 371 points, check 1483 points
 // 48000 Hz: plan 374 points, check 1495 points
@@ -136,7 +136,7 @@ inline constexpr double kPlan44100[371] = {
         0x1.c26f967d3ecfap+0,         0x1.c278d638ac562p+0,         0x1.c2822edffb877p+0,         0x1.c28ba93e0a43p+0,
         0x1.c2954e1c5a7f4p+0,         0x1.c29f264c58b0cp+0,         0x1.c2a93ab05e2p+0,         0x1.c2b3944476c75p+0,
         0x1.c2be3c26f6746p+0,         0x1.c2c93ba0e2a7dp+0,         0x1.c2d49c2e3a91dp+0,         0x1.c2e0678623867p+0,
-        0x1.c2eca7a2ffd42p+0,         0x1.c2f966ca7635cp+0,         0x1.c306af956c66ap+0, 
+        0x1.c2eca7a2ffd42p+0,         0x1.c2f966ca7635cp+0,         0x1.c306af956c66ap+0,
 };
 
 inline constexpr double kCheck44100[1483] = {
@@ -510,7 +510,7 @@ inline constexpr double kCheck44100[1483] = {
         0x1.c2da82259ed9ap+0,         0x1.c2dd77805e5bbp+0,         0x1.c2e073fa820d6p+0,         0x1.c2e377bc3448fp+0,
         0x1.c2e682edea92dp+0,         0x1.c2e995b86717p+0,         0x1.c2ecb044bae0bp+0,         0x1.c2efd2bc47f37p+0,
         0x1.c2f2fd48c2f46p+0,         0x1.c2f630143586dp+0,         0x1.c2f96b490017cp+0,         0x1.c2fcaf11dbbdep+0,
-        0x1.c2fffb99dc1a7p+0,         0x1.c303510c71f66p+0,         0x1.c306af956c66ap+0, 
+        0x1.c2fffb99dc1a7p+0,         0x1.c303510c71f66p+0,         0x1.c306af956c66ap+0,
 };
 
 inline constexpr double kPlan48000[374] = {
@@ -607,7 +607,7 @@ inline constexpr double kPlan48000[374] = {
         0x1.ea363ea31943ap-1,         0x1.e83f49dd3e51ap-1,         0x1.e663aeec82a4ep-1,         0x1.e4a1feebc4b07p-1,
         0x1.e2f8dc844c998p-1,         0x1.e166fb4d8e072p-1,         0x1.dfeb1f2ab0ca6p-1,         0x1.de841ba76c37ep-1,
         0x1.dd30d3557b168p-1,         0x1.dbf0372bb1c8bp-1,         0x1.dac145e78cc96p-1,         0x1.d9a30b71e4fa6p-1,
-        0x1.d894a0474f9d4p-1,         0x1.d79528e4936fdp-1, 
+        0x1.d894a0474f9d4p-1,         0x1.d79528e4936fdp-1,
 };
 
 inline constexpr double kCheck48000[1495] = {
@@ -984,7 +984,7 @@ inline constexpr double kCheck48000[1495] = {
         0x1.db552d75bf06bp-1,         0x1.db0a1b3099bb8p-1,         0x1.dac0173b2d4fcp-1,         0x1.da771ddc93f87p-1,
         0x1.da2f2b68691fcp-1,         0x1.d9e83c3ea45fp-1,         0x1.d9a24ccb74fp-1,         0x1.d95d59871ce13p-1,
         0x1.d9195ef5ccf21p-1,         0x1.d8d659a780ba5p-1,         0x1.d8944637dac14p-1,         0x1.d853214e013fp-1,
-        0x1.d812e79c7ad14p-1,         0x1.d7d395e10bba3p-1,         0x1.d79528e4936fdp-1, 
+        0x1.d812e79c7ad14p-1,         0x1.d7d395e10bba3p-1,         0x1.d79528e4936fdp-1,
 };
 
 inline constexpr double kPlan88200[395] = {
@@ -1086,7 +1086,7 @@ inline constexpr double kPlan88200[395] = {
         0x1.d1f20999b59c7p-1,         0x1.d150d2d9714e1p-1,         0x1.d0b896580605dp-1,         0x1.d028d550582a8p-1,
         0x1.cfa117d8932fp-1,         0x1.cf20ec8733912p-1,         0x1.cea7e81c4fa8dp-1,         0x1.ce35a52efb444p-1,
         0x1.cdc9c3dea1c91p-1,         0x1.cd63e9883173fp-1,         0x1.cd03c07ef2554p-1,         0x1.cca8f7c8e3bbcp-1,
-        0x1.cc5342de7b1b4p-1,         0x1.cc02596d9fbe8p-1,         0x1.cbb5f71fbfbcfp-1, 
+        0x1.cc5342de7b1b4p-1,         0x1.cc02596d9fbe8p-1,         0x1.cbb5f71fbfbcfp-1,
 };
 
 inline constexpr double kCheck88200[1579] = {
@@ -1484,7 +1484,7 @@ inline constexpr double kCheck88200[1579] = {
         0x1.ccd54dea6ff14p-1,         0x1.ccbeced9cbf8ep-1,         0x1.cca8a1f1d2d6fp-1,         0x1.cc92c60822e2fp-1,
         0x1.cc7d39f689bbp-1,         0x1.cc67fc9af59a7p-1,         0x1.cc530cd766e44p-1,         0x1.cc3e6991e1d4ep-1,
         0x1.cc2a11b460763p-1,         0x1.cc16042cc49f4p-1,         0x1.cc023fecca4f7p-1,         0x1.cbeec3e9fa0f2p-1,
-        0x1.cbdb8f1d9b975p-1,         0x1.cbc8a084a89aep-1,         0x1.cbb5f71fbfbcfp-1, 
+        0x1.cbdb8f1d9b975p-1,         0x1.cbc8a084a89aep-1,         0x1.cbb5f71fbfbcfp-1,
 };
 
 inline constexpr double kPlan96000[398] = {
@@ -1587,7 +1587,7 @@ inline constexpr double kPlan96000[398] = {
         0x1.cfa9e67176ddep-1,         0x1.cf29431771499p-1,         0x1.ceafccf65a05ep-1,         0x1.ce3d1e51c18e8p-1,
         0x1.cdd0d6f9b0ec5p-1,         0x1.cd6a9bffa5bbcp-1,         0x1.cd0a176f3b9dbp-1,         0x1.ccaef80a5d707p-1,
         0x1.cc58f108d9aeap-1,         0x1.cc07b9db351dcp-1,         0x1.cbbb0df09850ap-1,         0x1.cb72ac7fb4896p-1,
-        0x1.cb2e58527e347p-1,         0x1.caedd7949b6fap-1, 
+        0x1.cb2e58527e347p-1,         0x1.caedd7949b6fap-1,
 };
 
 inline constexpr double kCheck96000[1591] = {
@@ -1988,7 +1988,7 @@ inline constexpr double kCheck96000[1591] = {
         0x1.cbe0803c7934ap-1,         0x1.cbcd80655d1c2p-1,         0x1.cbbac5fe027c1p-1,         0x1.cba85009d401bp-1,
         0x1.cb961d8fca6f2p-1,         0x1.cb842d9a60029p-1,         0x1.cb727f3784179p-1,         0x1.cb6111788ef0cp-1,
         0x1.cb4fe37235999p-1,         0x1.cb3ef43c7e181p-1,         0x1.cb2e42f2b394ep-1,         0x1.cb1dceb35ad46p-1,
-        0x1.cb0d96a026bb8p-1,         0x1.cafd99dded18p-1,         0x1.caedd7949b6fap-1, 
+        0x1.cb0d96a026bb8p-1,         0x1.cafd99dded18p-1,         0x1.caedd7949b6fap-1,
 };
 
 inline constexpr Row kRows[] = {
