@@ -94,11 +94,12 @@ class DiracBandPlanner {
         double overcutDb = 0.0;  // the worst cut beyond what a point's own excess asks for
     };
 
-    // Fills one grid's points and magnitudes from the designed response, and
-    // returns its point count clamped to `capacity`.
-    size_t FillGrid(BiquadPoint *points, double *magnitude, double *hz, size_t capacity,
-                    double pointsPerOctave, double lowOmega, double highOmega, double rateOverPi,
-                    const DiracSignatureCoefficients &signature, const Biquad *bands);
+    // Fills one grid's magnitudes from the designed response. `signatureSamples` is
+    // the signature's magnitude at the grid's own points where the rate carries
+    // generated samples, and null where it does not.
+    static void FillMagnitudes(const BiquadPoint *points, double *magnitude, size_t count,
+                               const double *signatureSamples,
+                               const DiracSignatureCoefficients &signature, const Biquad *bands);
 
     // The residual excess of the running composite at one plan grid point, and at
     // one check grid point, in dB above the target.
