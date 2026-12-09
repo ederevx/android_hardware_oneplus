@@ -33,6 +33,20 @@ namespace diracfit::fixed {
 inline constexpr int kRates[] = {44100, 48000};
 
 // The fitted order the plan runs at; the exported peak ceiling decides whether it holds.
+// The phase lane's budget is the owner's, stated in phase-plan.json beside the measurement:
+// nothing here derives it, and the plan refuses to run without a valid file.
+struct PhasePlan {
+    // Which lane the run publishes: the ladder's magnitude winner, or the phase lane's model when
+    // one qualifies. The name travels in the plan file so a gate can require the lane it got.
+    enum class Selection { kMagnitude, kPhase };
+    Selection selection = Selection::kMagnitude;
+    double peak_db = 0.0;   // the exported peak the lane may spend, in dB
+    double sigma_db = 0.0;  // the ISO-weighted spread it may spend, zero meaning "pinned"
+    int sweep = 0;          // halvings of one phase step the plan pays for
+};
+
+PhasePlan read_phase_plan(const std::string& path);
+
 inline constexpr int kSections = 24;
 
 // The pole radius the export gate admits; the fit runs at the cap it will be published at.
@@ -81,6 +95,6 @@ inline constexpr char kInputsSha256[] =
 
 // A record this tool writes for one rate. The caller supplies the path and the
 // measurement digest; everything else is the plan above.
-Options options_for(int rate, std::string out, std::string inputs_digest);
+Options options_for(int rate, std::string out, std::string inputs_digest, const PhasePlan& phase);
 
 }  // namespace diracfit::fixed

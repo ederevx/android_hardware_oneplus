@@ -120,9 +120,22 @@ bool SignatureRun::FitRate(int rate, nlohmann::json& design) {
     double winning_pole_max = 0.0;
     int winning_stage = 0;
     int winning_stages_run = 0;
+    // The phase lane's admissible record for the winning offset, if it had one.
+    std::optional<nlohmann::json> winning_phase_record;
+    std::string winning_phase_bytes;
+    double winning_phase_peak = 0.0;
+    double winning_phase_sigma = 0.0;
+    double winning_phase_loss = 0.0;
+    double winning_phase_baseline = 0.0;
+    double winning_phase_peak_limit = 0.0;
+    double winning_phase_sigma_limit = 0.0;
+    double winning_phase_at = 0.0;
+    double winning_phase_pole_max = 0.0;
+    int winning_phase_stage = 0;
     for (int index = 0; index < fixed::kLadderStarts; ++index) {
         const std::string name = label + "-" + fixed::kRoute + "-" + std::to_string(index) + ".json";
-        Options options = fixed::options_for(rate, (staging_ / name).string(), inputs_digest_);
+        Options options =
+            fixed::options_for(rate, (staging_ / name).string(), inputs_digest_, phase_plan_);
         options.start_offset = fixed::kStartOffset + index;
         RkfitRoute route;
         FixedRunner runner(options, grid);
@@ -181,10 +194,104 @@ bool SignatureRun::FitRate(int rate, nlohmann::json& design) {
             winning_stages_run = report.stages_run;
             winning_record = std::move(record);
             winning_bytes = std::move(bytes);
+            // The lane's result is gated again here, under the output ceiling as well as the
+            // budget it was admitted to: a phase model ships only when it satisfies both and
+            // ranks ahead of the magnitude winner on the angle itself.
+            winning_phase_record.reset();
+            winning_phase_bytes.clear();
+            const std::optional<Result>& lane = report.phase;
+            const PayloadScore& lane_limits = report.phase_limits;
+            const std::string& lane_path = report.phase_record_path;
+            if (lane && !lane_path.empty()) {
+                std::string phase_bytes;
+                nlohmann::json phase_record;
+                bool readable = ReadBytes(lane_path, phase_bytes);
+                if (readable) {
+                    try {
+                        phase_record = nlohmann::json::parse(phase_bytes);
+                    } catch (const std::exception&) {
+                        readable = false;
+                    }
+                }
+                // The gate grades the coefficients that would ship, read back from the record, not
+                // the result the run happens to hold in memory. The decode checks every bit against
+                // the payload the lane admitted.
+                const bool carries = readable && phase_record.contains("payload") &&
+                                     phase_record["payload"].contains("terms") &&
+                                     phase_record["payload"]["terms"].size() ==
+                                         size_t(fixed::kSections);
+                Payload decoded;
+                PayloadScore judged;
+                PhaseScore judged_phase;
+                int judged_stage = 0;
+                bool judged_ok = false;
+                if (carries) {
+                    try {
+                        decoded = decode_export(phase_record["payload"], lane->bytes);
+                        const Criterion weighted = options.criterion.with_weights(grid.f);
+                        judged = score_payload(decoded, grid, nullptr, &weighted.weights());
+                        judged_phase = phase_score(decoded, grid);
+                        // Read from the record inside the guarded readback, and validated there:
+                        // a fractional, negative or out-of-range stage is a record this run does
+                        // not accept, not a stage to name.
+                        const auto& stage = phase_record.at("stage");
+                        if (!stage.is_number_unsigned())
+                            throw std::runtime_error("invalid phase record stage");
+                        // The range is checked on the value as recorded, before it narrows: a JSON
+                        // integer wider than int would otherwise truncate into a valid rung.
+                        const auto stage_value = stage.get<std::uint64_t>();
+                        if (stage_value > std::uint64_t(options.ladder_stages))
+                            throw std::runtime_error("invalid phase record stage");
+                        judged_stage = int(stage_value);
+                        judged_ok = true;
+                    } catch (const std::exception&) {
+                        judged_ok = false;
+                    }
+                }
+                const bool held = judged_ok &&
+                                  judged.peak <= std::min(lane_limits.peak, fixed::kPeakCeiling) &&
+                                  judged.weighted_sigma <= lane_limits.weighted_sigma &&
+                                  std::isfinite(judged_phase.loss) &&
+                                  judged_phase.loss < report.best->phase.loss;
+                std::printf("     phase candidate: loss %.9f against %.9f  peak %.6f sigma %.6f -> %s\n",
+                            judged_phase.loss, report.best->phase.loss, judged.peak,
+                            judged.weighted_sigma, held ? "qualifies" : "not published");
+                if (held) {
+                    winning_phase_record = std::move(phase_record);
+                    winning_phase_bytes = std::move(phase_bytes);
+                    winning_phase_peak = judged.peak;
+                    winning_phase_sigma = judged.weighted_sigma;
+                    winning_phase_loss = judged_phase.loss;
+                    winning_phase_baseline = report.best->phase.loss;
+                    winning_phase_at = judged.at;
+                    winning_phase_pole_max = judged.pole_max;
+                    winning_phase_stage = judged_stage;
+                    winning_phase_peak_limit = lane_limits.peak;
+                    winning_phase_sigma_limit = lane_limits.weighted_sigma;
+                }
+            }
         }
     }
     // The selected record is staged with this invocation's own files: it reaches the public
     // directory only once both rates qualify, under a name its digest fixes.
+    // A phase model replaces the magnitude winner only here, where both budgets are applied to a
+    // decoded record, and the design names which of the two shipped so a later run can tell them
+    // apart.
+    // A plan that asks for the phase lane publishes that lane's model or nothing: falling back to
+    // the magnitude winner would stage a signature the plan did not select.
+    if (phase_plan_.selection == fixed::PhasePlan::Selection::kPhase && !winning_phase_record) {
+        std::fprintf(stderr, "%s: the plan selects the phase lane and it qualified no record\n",
+                     label.c_str());
+        return false;
+    }
+    const bool ship_phase = winning_phase_record.has_value();
+    const std::string& shipped_bytes = ship_phase ? winning_phase_bytes : winning_bytes;
+    const nlohmann::json& shipped_record = ship_phase ? *winning_phase_record : winning_record;
+    const double shipped_peak = ship_phase ? winning_phase_peak : winning_peak;
+    const double shipped_sigma = ship_phase ? winning_phase_sigma : winning_ranked;
+    const double shipped_at = ship_phase ? winning_phase_at : winning_at;
+    const double shipped_pole_max = ship_phase ? winning_phase_pole_max : winning_pole_max;
+    const int shipped_stage = ship_phase ? winning_phase_stage : winning_stage;
     const std::filesystem::path kept = staging_ / (label + "-qualified.json");
     {
         std::ofstream file(kept, std::ios::binary);
@@ -192,31 +299,44 @@ bool SignatureRun::FitRate(int rate, nlohmann::json& design) {
             std::fprintf(stderr, "%s: cannot write %s\n", label.c_str(), kept.c_str());
             return false;
         }
-        file << winning_bytes;
+        file << shipped_bytes;
         file.close();
         if (!file) {
             std::fprintf(stderr, "%s: cannot write %s\n", label.c_str(), kept.c_str());
             return false;
         }
     }
-    design = {{"record_sha256", sha256_hex(winning_bytes)},
-              {"stage", winning_stage},
+    design = {{"record_sha256", sha256_hex(shipped_bytes)},
+              {"stage", shipped_stage},
               {"stages_run", winning_stages_run},
               {"winning_offset", winning_offset},
-              {"payload", winning_record["payload"]},
-              {"payload_score", winning_record["payload_score"]},
+              {"selected", ship_phase ? "phase" : "magnitude"},
+              {"payload", shipped_record["payload"]},
+              {"payload_score", shipped_record["payload_score"]},
               {"criterion", winning_criterion},
-              {"peak", winning_peak},
-              {"ranked", winning_ranked},
-              {"at", winning_at},
-              {"pole_max", winning_pole_max}};
-    std::printf("== %s Hz: offset %d  %.9f dB  stage %d  %s\n", label.c_str(), winning_offset,
-                winning_peak, winning_stage, kept.c_str());
+              {"peak", shipped_peak},
+              {"ranked", shipped_sigma},
+              {"at", shipped_at},
+              {"pole_max", shipped_pole_max}};
+    if (ship_phase) {
+        design["phase"] = {{"loss", winning_phase_loss},
+                           {"baseline_loss", winning_phase_baseline},
+                           {"peak_limit", winning_phase_peak_limit},
+                           {"sigma_limit", winning_phase_sigma_limit}};
+    }
+    std::printf("== %s Hz: offset %d  %.9f dB  stage %d  %s  %s\n", label.c_str(), winning_offset,
+                shipped_peak, shipped_stage, ship_phase ? "phase" : "magnitude", kept.c_str());
     return true;
 }
 
 bool SignatureRun::Run() {
     if (!ReadMeasurement()) return false;
+    try {
+        phase_plan_ = fixed::read_phase_plan((home_ / "phase-plan.json").string());
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return false;
+    }
     const std::filesystem::path out = home_ / "out";
     std::error_code ec;
     std::filesystem::create_directories(out, ec);
@@ -236,6 +356,11 @@ bool SignatureRun::Run() {
                             {"inputs_sha256", inputs_sha256_},
                             {"sections", fixed::kSections},
                             {"cap", fixed::kPoleCap},
+                            {"peak_ceiling", fixed::kPeakCeiling},
+                            {"phase_budget",
+                             {{"peak_db", phase_plan_.peak_db},
+                              {"sigma_db", phase_plan_.sigma_db},
+                              {"sweep", phase_plan_.sweep}}},
                             {"ladder_starts", fixed::kLadderStarts},
                             {"start_offset", fixed::kStartOffset},
                             {"designs", nlohmann::json::object()}};

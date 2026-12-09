@@ -38,9 +38,8 @@ namespace dirac_chain {
 // and where it finds nothing to bend it applies nothing; with no plan in force
 // the stage is the law's own output, bit for bit.
 //
-// -12.5 dBFS / 9.0 dB are the recovered 941 values; their field roles are
-// INFERRED (the blob proves the values and the 9.0-then--12.5 order, not which
-// is which).
+// The DAR's 941 record stores max attenuation (9.0 dB) in key 1
+// and threshold (-12.5 dBFS) in key 2.
 inline constexpr DiracLimiter::Params kLevelStage = {
         -12.5f, 9.0f, 1.0f, 1.0e-4f, 64, true, 2000.0f, 0.0f,
         1000.0f, 1000.0f, true, 0.0f, false, 0u, 0u};
