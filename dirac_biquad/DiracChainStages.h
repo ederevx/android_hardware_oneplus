@@ -45,8 +45,10 @@ inline constexpr DiracLimiter::Params kLevelStage = {
         1000.0f, 1000.0f, true, 0.0f, false, 0u, 0u};
 
 // The peak stage: the recovered pslimiter and the bound the chain ends in --
-// per-sample peak, 10 ms hold, 25 ms release pole, instant attack, 6 ms attack
-// pole, 8 ms look-ahead; -0.5 dBFS / 50 dB are the recovered 503 values. The
+// per-sample peak, 20 ms detector memory, 10 ms hold, 25 ms release pole,
+// instant attack, 6 ms attack pole, 8 ms look-ahead; -0.5 dBFS / 50 dB are the
+// recovered 503 values and the memory is the module's field 11, the detector
+// smoothing the DSP reads at 0x2a498. The
 // ceiling a hardBound stage applies caps the output sample peak at the ceiling
 // that threshold computes, for any input below threshold + maxAttenuation, read
 // from the largest input inside the look-ahead so the sample leaving the delay
@@ -72,7 +74,7 @@ inline constexpr DiracLimiter::Params kLevelStage = {
 // allows, and a shorter truncated-sinc kernel over-reads near Nyquist (at
 // 0 dBFS over 13-20 kHz: 0.29 dB at 12 taps, 0.79 at 8, 1.52 at 6, 1.30 at 4).
 inline constexpr DiracLimiter::Params kPeakStage = {
-        -0.5f, 50.0f, 1.0f, 1.0e-4f, 1, false, 0.0f, 10.0f,
+        -0.5f, 50.0f, 1.0f, 1.0e-4f, 1, false, 20.0f, 10.0f,
         25.0f, 6.0f, true, 8.0f, true, 16u, 8u};
 
 inline const DiracLimiter::Params &LevelStage() {
