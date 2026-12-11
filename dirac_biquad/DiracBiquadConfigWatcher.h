@@ -26,6 +26,7 @@
 
 #include "Biquad.h"
 #include "DiracBandPlan.h"
+#include "DiracBandShaper.h"
 #include "DiracBiquadConfig.h"
 #include "DiracGuardedValue.h"
 
@@ -39,10 +40,11 @@ struct DiracBiquadConfigSnapshot {
     bool fallback = false;
     double volumeDb = DiracBiquadConfig::kUnknownVolumeDb;
     // The bend plan for exactly `gainsHalfDb` at the rate the watcher was last
-    // told. It is built before the snapshot is published, so a snapshot always
-    // carries a plan for its own gains; the audio side adopts it only when its
-    // key matches the state it has applied.
-    DiracBandPlan plan;
+    // told, with the analysis coefficients its detectors read. Both are built
+    // before the snapshot is published, so a snapshot always carries a plan for
+    // its own gains and the audio side only installs it; it adopts it only when
+    // its key matches the state it has applied.
+    DiracBandShaper::PreparedPlan preparedPlan;
     // The seven user-EQ sections for `gainsHalfDb` at `bandsRateHz`, designed by
     // the helper so a live gain change on the audio path only loads them. A
     // snapshot whose bands were designed at another rate must not be applied to
@@ -128,7 +130,7 @@ class DiracBiquadConfigWatcher {
     void Publish(const DiracBiquadConfigSnapshot &snapshot);
     // Writer thread only.
     DiracBiquadConfigSnapshot MakeSnapshot(unsigned sampleRateHz, const Biquad *designed,
-                                           const DiracBandPlan &plan);
+                                           const DiracBandShaper::PreparedPlan &prepared);
 
     pthread_t thread_{};
     // True from a successful spawn until Stop() has joined the helper.
@@ -147,15 +149,16 @@ class DiracBiquadConfigWatcher {
     // One writer (the helper), try-readers on the audio path.
     DiracGuardedValue<DiracBiquadConfigSnapshot> published_;
 
-    // The plan last built. `lastPlan_` has exactly one owner, this helper thread,
-    // and is rebuilt whenever the rate or the gains it covers move; `plannedRate_`
-    // is the rate last considered, including a build that produced no plan, so a
+    // The plan last built, with the analysis coefficients its detectors read.
+    // `lastPreparedPlan_` has exactly one owner, this helper thread, and is
+    // rebuilt whenever the rate or the gains it covers move; `plannedRate_` is
+    // the rate last considered, including a build that produced no plan, so a
     // rate that moved while a build ran is seen and replanned. The planner itself
     // is not a member: its
     // grid scratch is about 125 KiB, a build is a function of the rate and the
     // gains alone, and the effect is created per session, so PublishOnce allocates
     // it for the build and a session that keeps the seeded plan never pays for it.
-    DiracBandPlan lastPlan_;
+    DiracBandShaper::PreparedPlan lastPreparedPlan_;
     unsigned plannedRate_ = 0;
 
     // Writer-only state, touched by the helper thread alone.

@@ -240,8 +240,8 @@ void DiracBiquadEffect::PassThrough(const audio_buffer_t *inBuffer,
     }
 }
 
-void DiracBiquadEffect::AdoptPlanOrClear(const DiracBandPlan &plan) {
-    if (filter_.AdoptBendPlan(plan)) {
+void DiracBiquadEffect::AdoptPlanOrClear(const DiracBandShaper::PreparedPlan &prepared) {
+    if (filter_.AdoptBendPlan(prepared)) {
         return;
     }
     // Counted, not logged: this runs on the audio path, where a logd write is an
@@ -302,16 +302,17 @@ void DiracBiquadEffect::ApplySnapshot(bool force, bool fromSetConfig) {
     // The filter's AdoptBendPlan re-checks the rate and gains; this decides
     // whether the pair can be applied together at all.
     const bool planMatches =
-            haveSnapshot && snapshot.plan.valid && snapshot.plan.sampleRateHz == sampleRateHz &&
-            memcmp(snapshot.plan.gainsHalfDb, snapshot.gainsHalfDb,
+            haveSnapshot && snapshot.preparedPlan.plan.valid &&
+            snapshot.preparedPlan.plan.sampleRateHz == sampleRateHz &&
+            memcmp(snapshot.preparedPlan.plan.gainsHalfDb, snapshot.gainsHalfDb,
                    sizeof(snapshot.gainsHalfDb)) == 0;
 
-    // A stream change rebuilds the whole chain: coefficients, signature and both
-    // limiter stages, with no plan (the shaper starts in fallback). Every other
-    // apply may rebuild only the user EQ sections, which leaves the limiter's
-    // ring, write index, true-peak history, bound maxima, envelope and gain in
-    // place, so a live curve update does not flush the look-ahead ring and cut an
-    // ~8 ms hole in the stream.
+    // A stream change rebuilds the whole chain: coefficients, signature, the
+    // shaper's two laws and the ceiling, with no plan (the shaper starts in
+    // fallback). Every other apply may rebuild only the user EQ sections, which
+    // leaves the shaper's detector state and the ceiling's ring and block maxima
+    // in place, so a live curve update does not flush the look-ahead ring and cut
+    // an ~8 ms hole in the stream.
     // A non-identical SET_CONFIG forces the rebuild; the filter's own configured
     // state only clears when it refuses the input.
     if (fromSetConfig) {
@@ -321,7 +322,7 @@ void DiracBiquadEffect::ApplySnapshot(bool force, bool fromSetConfig) {
             }
             haveAppliedGains_ = true;
             if (planMatches) {
-                AdoptPlanOrClear(snapshot.plan);
+                AdoptPlanOrClear(snapshot.preparedPlan);
             }
         }
     } else if (gainsChanged && snapshot.bandsRateHz == sampleRateHz) {
@@ -336,7 +337,7 @@ void DiracBiquadEffect::ApplySnapshot(bool force, bool fromSetConfig) {
             memcpy(gainsHalfDb_, targetGains, sizeof(gainsHalfDb_));
             haveAppliedGains_ = true;
             if (planMatches) {
-                AdoptPlanOrClear(snapshot.plan);
+                AdoptPlanOrClear(snapshot.preparedPlan);
             } else {
                 filter_.ClearBendPlan();
             }
@@ -345,7 +346,7 @@ void DiracBiquadEffect::ApplySnapshot(bool force, bool fromSetConfig) {
         // The chain is built but has no plan yet - the window after a configure
         // or a rate change - so adopt the matching plan without touching the
         // curve.
-        AdoptPlanOrClear(snapshot.plan);
+        AdoptPlanOrClear(snapshot.preparedPlan);
     }
 }
 
@@ -359,15 +360,16 @@ void DiracBiquadEffect::Dump(int fd) const {
             filter_.BendRetiringSections());
     dprintf(fd, "Dirac Biquad Filter: state %u enabled %d dirac %d fallback %d"
             " device %#x dsp %d volume_db=%.1f gains=%d;%d;%d;%d;%d;%d;%d"
-            " level_stage_db %.1f/%.1f peak_stage_db %.1f/%.1f\n",
+            " level_stage_db %.1f/%.1f detector_db %.1f/%.1f ceiling_db %.1f\n",
             state_, enabled_, diracEnabled_, fallback_, device_,
             dirac_route::IsDspOutput(device_), volumeDb_, gainsHalfDb_[0], gainsHalfDb_[1],
             gainsHalfDb_[2], gainsHalfDb_[3], gainsHalfDb_[4], gainsHalfDb_[5],
             gainsHalfDb_[6],
             static_cast<double>(DiracBiquadFilter::LevelStage().thresholdDb),
             static_cast<double>(DiracBiquadFilter::LevelStage().maxAttenuationDb),
-            static_cast<double>(DiracBiquadFilter::PeakStage().thresholdDb),
-            static_cast<double>(DiracBiquadFilter::PeakStage().maxAttenuationDb));
+            static_cast<double>(DiracBiquadFilter::BandDetectorStage().thresholdDb),
+            static_cast<double>(DiracBiquadFilter::BandDetectorStage().maxAttenuationDb),
+            static_cast<double>(CeilingStage::kCeilingDb));
     dprintf(fd, "Dirac Biquad Filter: accessMode %d chainRunning %d"
             " buffersBeforeEngage %u planRefusals %u cascadeRecoveries %u"
             " unhandledCommands %u fade %s %u\n",

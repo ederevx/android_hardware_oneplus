@@ -33,6 +33,7 @@ cc_library_shared {
 
     srcs: [
         "Biquad.cpp",
+        "CeilingStage.cpp",
         "DiracBandGrid.cpp",
         "DiracBandPlanner.cpp",
         "DiracBandShaper.cpp",

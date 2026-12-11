@@ -82,13 +82,13 @@ DiracBiquadConfigWatcher::DiracBiquadConfigWatcher() {
         lastGoodEnabled_ = seed.diracEnabled;
         lastGoodFallback_ = seed.fallback;
         lastGoodVolumeDb_ = seed.volumeDb;
-        lastPlan_ = seed.plan;
-        plannedRate_ = seed.plan.sampleRateHz;
-        if (seed.plan.valid) {
-            sampleRateHz_.store(seed.plan.sampleRateHz);
+        lastPreparedPlan_ = seed.preparedPlan;
+        plannedRate_ = seed.preparedPlan.plan.sampleRateHz;
+        if (seed.preparedPlan.plan.valid) {
+            sampleRateHz_.store(seed.preparedPlan.plan.sampleRateHz);
         }
     } else {
-        lastPlan_ = DiracBandPlan{};
+        lastPreparedPlan_ = DiracBandShaper::PreparedPlan{};
         plannedRate_ = 0;
     }
     // Seed the published snapshot with the state the effect applies in Init, so
@@ -100,7 +100,7 @@ DiracBiquadConfigWatcher::DiracBiquadConfigWatcher() {
     published.diracEnabled = lastGoodEnabled_;
     published.fallback = lastGoodFallback_;
     published.volumeDb = lastGoodVolumeDb_;
-    published.plan = seed.plan;
+    published.preparedPlan = seed.preparedPlan;
     published.bandsRateHz = haveSeed ? seed.bandsRateHz : 0;
     memcpy(published.userBands, seed.userBands, sizeof(published.userBands));
     published_.Write(published);
@@ -304,8 +304,10 @@ void DiracBiquadConfigWatcher::PublishOnce(bool force) {
     for (size_t band = 0; band < DiracBiquadConfig::kBandCount; ++band) {
         gains32[band] = static_cast<int32_t>(lastGoodGainsHalfDb_[band]);
     }
-    const bool samePlanKey = lastPlan_.valid && lastPlan_.sampleRateHz == rate &&
-                             memcmp(lastPlan_.gainsHalfDb, gains32, sizeof(gains32)) == 0;
+    const bool samePlanKey = lastPreparedPlan_.plan.valid &&
+                             lastPreparedPlan_.plan.sampleRateHz == rate &&
+                             memcmp(lastPreparedPlan_.plan.gainsHalfDb, gains32,
+                                    sizeof(gains32)) == 0;
     if (!samePlanKey) {
         if (generation_ == 0) {
             // The first publication hands the curve over before the plan is
@@ -313,44 +315,49 @@ void DiracBiquadConfigWatcher::PublishOnce(bool force) {
             // milliseconds. The plan follows in the second publication, and the
             // audio side's own branches apply curve and plan separately.
             const DiracBiquadConfigSnapshot curveOnly =
-                    MakeSnapshot(rate, designed, DiracBandPlan{});
+                    MakeSnapshot(rate, designed, DiracBandShaper::PreparedPlan{});
             Publish(curveOnly);
             publishedGeneration_.store(curveOnly.generation, std::memory_order_release);
         }
-        // `lastPlan_` is both the destination and the source of the key, and the
-        // key was read above, before the build overwrites it. The planner is
-        // allocated here, on the helper, for this build alone: never in
-        // create_effect, never on the audio path.
+        // The key was read above, before the build overwrites the cached plan.
+        // The planner is allocated here, on the helper, for this build alone:
+        // never in create_effect, never on the audio path. The analysis
+        // coefficients are prepared here too, so the audio path only installs
+        // them.
+        DiracBandPlan plan{};
         std::unique_ptr<DiracBandPlanner> planner(new (std::nothrow) DiracBandPlanner);
         if (planner == nullptr) {
-            lastPlan_ = DiracBandPlan{};
             ALOGW("%s: cannot allocate the bend planner; publishing no plan", __func__);
         } else {
-            planner->Build(rate, gains32, &lastPlan_);
-            if (!lastPlan_.valid) {
-                lastPlan_ = DiracBandPlan{};
+            planner->Build(rate, gains32, &plan);
+            if (!plan.valid) {
                 ALOGW("%s: cannot build the bend plan; publishing no plan", __func__);
-            } else if (!lastPlan_.holdsLimit) {
+            } else if (!plan.holdsLimit) {
                 // The plan is applied anyway: it is the best the section budget
-                // can do, its output is still bounded by the peak stage, and
+                // can do, its output is still bounded by the ceiling, and
                 // reporting the shortfall is what keeps it from being silent.
                 ALOGW("%s: bend plan does not hold the limit: residual %u, flat %.4f, %u"
                       " sections",
-                      __func__, lastPlan_.residualIntervals,
-                      static_cast<double>(lastPlan_.flatGain), lastPlan_.sectionCount);
+                      __func__, plan.residualIntervals, static_cast<double>(plan.flatGain),
+                      plan.sectionCount);
             }
         }
-        if (!lastPlan_.valid) {
+        lastPreparedPlan_ = DiracBandShaper::PreparedPlan{};
+        if (plan.valid && !DiracBandShaper::PreparePlan(plan, &lastPreparedPlan_)) {
+            lastPreparedPlan_ = DiracBandShaper::PreparedPlan{};
+            ALOGW("%s: cannot prepare the bend plan's detectors; publishing no plan", __func__);
+        }
+        if (!lastPreparedPlan_.plan.valid) {
             // Keyed to this rate: a plan with rate 0 would read as a rate change on
             // every slice and turn the wait into a reload loop. The invalid plan
             // fails the key, so the next file change or forced reload retries it.
-            lastPlan_.sampleRateHz = rate;
+            lastPreparedPlan_.plan.sampleRateHz = rate;
         }
     }
     // A rate change during the build is detected against the attempted rate.
     plannedRate_ = rate;
 
-    const DiracBiquadConfigSnapshot snapshot = MakeSnapshot(rate, designed, lastPlan_);
+    const DiracBiquadConfigSnapshot snapshot = MakeSnapshot(rate, designed, lastPreparedPlan_);
     Publish(snapshot);
     // The generation a reader gates on is published only after the snapshot it
     // belongs to, so a reader that sees a new generation always finds the new
@@ -363,16 +370,16 @@ void DiracBiquadConfigWatcher::PublishOnce(bool force) {
     }
 }
 
-DiracBiquadConfigSnapshot DiracBiquadConfigWatcher::MakeSnapshot(unsigned sampleRateHz,
-                                                                 const Biquad *designed,
-                                                                 const DiracBandPlan &plan) {
+DiracBiquadConfigSnapshot DiracBiquadConfigWatcher::MakeSnapshot(
+        unsigned sampleRateHz, const Biquad *designed,
+        const DiracBandShaper::PreparedPlan &prepared) {
     DiracBiquadConfigSnapshot snapshot;
     snapshot.generation = ++generation_;
     memcpy(snapshot.gainsHalfDb, lastGoodGainsHalfDb_, sizeof(snapshot.gainsHalfDb));
     snapshot.diracEnabled = lastGoodEnabled_;
     snapshot.fallback = lastGoodFallback_;
     snapshot.volumeDb = lastGoodVolumeDb_;
-    snapshot.plan = plan;
+    snapshot.preparedPlan = prepared;
     snapshot.bandsRateHz = sampleRateHz;
     for (size_t band = 0; band < DiracBiquadConfig::kBandCount; ++band) {
         snapshot.userBands[band] = designed[band].Coefficients();

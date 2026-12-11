@@ -44,53 +44,32 @@ inline constexpr DiracLimiter::Params kLevelStage = {
         -12.5f, 9.0f, 1.0f, 1.0e-4f, 64, true, 2000.0f, 0.0f,
         1000.0f, 1000.0f, true, 0.0f, false, 0u, 0u};
 
-// The peak stage: the recovered pslimiter and the bound the chain ends in --
-// per-sample peak, 20 ms detector memory, 10 ms hold, 25 ms release pole,
-// instant attack, 6 ms attack pole, 8 ms look-ahead; -0.5 dBFS / 50 dB are the
-// recovered 503 values and the memory is the module's field 11, the detector
-// smoothing the DSP reads at 0x2a498. The
-// ceiling a hardBound stage applies caps the output sample peak at the ceiling
-// that threshold computes, for any input below threshold + maxAttenuation, read
-// from the largest input inside the look-ahead so the sample leaving the delay
-// line is always covered.
-//
-// The ceiling evaluates a true-peak estimate of the input, from a polyphase
-// windowed-sinc detector (wide-Hann half-width 64, 16 taps per phase, 32-tap
-// kernel, unit DC), because a converter reconstructs an overshoot between
-// samples on broadband material. What the hard bound holds exactly, independent
-// of any reconstruction kernel, is the sample-peak cap: on the 1440-record
-// broadband stress it measured at worst 0.944066 under the ceiling. The true
-// (inter-sample) peak is kernel-dependent, about 0.964-1.046 at 16x, so none is
-// claimed. This detector departs from the blob, whose safelimiter/pslimiter
-// carries no true-peak evaluation; the -0.5 dBFS ceiling is the owner
-// requirement.
-//
-// The interpolator carries about half its kernel length of group delay, so the
-// effective look-ahead margin is below the full 8 ms; that bounds the kernel
-// length as much as CPU does. The kernel is evaluated folded: a phase and its
-// mirror are two half-kernel dot products over the sample sums and differences,
-// so 16 taps cost 112 multiply-accumulates per sample per channel instead of
-// 224, with the same values. Sixteen taps is the longest the 8 ms look-ahead
-// allows, and a shorter truncated-sinc kernel over-reads near Nyquist (at
-// 0 dBFS over 13-20 kHz: 0.29 dB at 12 taps, 0.79 at 8, 1.52 at 6, 1.30 at 4).
-inline constexpr DiracLimiter::Params kPeakStage = {
-        -0.5f, 50.0f, 1.0f, 1.0e-4f, 1, false, 20.0f, 10.0f,
-        25.0f, 6.0f, true, 8.0f, true, 16u, 8u};
+// The band detector: the recovered pslimiter's peak detector as each planned
+// section runs it on its own band -- per-sample peak, 10 ms hold, 25 ms release
+// pole, instant attack, 6 ms attack pole, and the -0.5 dBFS threshold the 503
+// record carries. It only asks for a section's crossfade, so it carries neither
+// look-ahead nor output bound, and its attenuation cap is the level law's own
+// depth so a band can never ask for more than the chain may apply. The final
+// ceiling owns the look-ahead, the reconstruction and the sample-peak bound, and
+// the band-ask comparison found the module's 20 ms detector memory weakens the
+// ask enough to credit no burst transfer.
+inline constexpr DiracLimiter::Params kBandDetectorStage = {
+        -0.5f, 50.0f, 1.0f, 1.0e-4f, 1, false, 0.0f, 10.0f,
+        25.0f, 6.0f, true, 0.0f, false, 0u, 0u};
 
 inline const DiracLimiter::Params &LevelStage() {
     return kLevelStage;
 }
 
-inline const DiracLimiter::Params &PeakStage() {
-    return kPeakStage;
+inline const DiracLimiter::Params &BandDetectorStage() {
+    return kBandDetectorStage;
 }
 
 // No static headroom margin sits in front of the stages. The shaper bends only
 // the bands in which the configured response violates the magnitude limit, and
-// the peak stage is configured to bound its own output, so nothing the signature
-// and the curve ask for can carry the chain past that stage's threshold; a fixed
-// attenuation here would only take level away from a chain that is already
-// bounded.
+// the final ceiling bounds its own output, so nothing the signature and the
+// curve ask for can carry the chain past that ceiling; a fixed attenuation here
+// would only take level away from a chain that is already bounded.
 //
 // The limit the response may not exceed: digital full scale, so with the shaper
 // fully engaged no frequency it bends has a composite gain above unity.

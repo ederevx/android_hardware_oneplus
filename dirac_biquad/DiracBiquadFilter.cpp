@@ -85,8 +85,8 @@ const DiracLimiter::Params &DiracBiquadFilter::LevelStage() {
     return dirac_chain::LevelStage();
 }
 
-const DiracLimiter::Params &DiracBiquadFilter::PeakStage() {
-    return dirac_chain::PeakStage();
+const DiracLimiter::Params &DiracBiquadFilter::BandDetectorStage() {
+    return dirac_chain::BandDetectorStage();
 }
 
 bool DiracBiquadFilter::Configure(unsigned sampleRateHz, unsigned channelCount,
@@ -140,11 +140,12 @@ bool DiracBiquadFilter::Configure(unsigned sampleRateHz, unsigned channelCount,
     SetUserBands(gainsHalfDb, bands, 0);
     LatchIdentityBands(gainsHalfDb);
 
-    // The chain build does not depend on the plan: the shaper's law, the peak
-    // stage after it and the coefficients above are what the chain runs, and the
-    // plan is built and offered afterwards.
-    if (!bandShaper_.Configure(sampleRateHz, channelCount, dirac_chain::LevelStage()) ||
-        !peakLimiter_.Configure(sampleRateHz, channelCount, dirac_chain::PeakStage())) {
+    // The chain build does not depend on the plan: the shaper's law, the band
+    // detectors a plan installs, the ceiling after them and the coefficients above
+    // are what the chain runs, and the plan is built and offered afterwards.
+    if (!bandShaper_.Configure(sampleRateHz, channelCount, dirac_chain::LevelStage(),
+                               dirac_chain::BandDetectorStage()) ||
+        !ceiling_.Configure(sampleRateHz, channelCount)) {
         return false;
     }
 
@@ -241,16 +242,16 @@ bool DiracBiquadFilter::UpdateGains(const int gainsHalfDb[kBandCount],
     return true;
 }
 
-bool DiracBiquadFilter::AdoptBendPlan(const DiracBandPlan &plan) {
-    if (!configured_ || !plan.valid || plan.sampleRateHz != sampleRateHz_) {
+bool DiracBiquadFilter::AdoptBendPlan(const DiracBandShaper::PreparedPlan &prepared) {
+    if (!configured_ || !prepared.plan.valid || prepared.plan.sampleRateHz != sampleRateHz_) {
         return false;
     }
     for (size_t band = 0; band < kBandCount; ++band) {
-        if (plan.gainsHalfDb[band] != appliedGainsHalfDb_[band]) {
+        if (prepared.plan.gainsHalfDb[band] != appliedGainsHalfDb_[band]) {
             return false;
         }
     }
-    return bandShaper_.AdoptPlan(plan);
+    return bandShaper_.AdoptPlan(prepared);
 }
 
 void DiracBiquadFilter::Invalidate() {
@@ -266,13 +267,13 @@ void DiracBiquadFilter::Reset() {
         ResetBiquads(ch);
     }
     bandShaper_.Reset();
-    peakLimiter_.Reset();
+    ceiling_.Reset();
     // A reset is also a re-engagement: the next processed buffer must not splice
     // the live stream against a chain whose look-ahead ring is cold and whose
     // filters start from rest. Configure calls this after setting rampSamples_
-    // and configuring both stages, so the hold is the peak stage's own latency;
+    // and configuring both stages, so the hold is the ceiling's own latency;
     // a chain that was never configured holds nothing.
-    engageDelay_ = peakLimiter_.LatencySamples();
+    engageDelay_ = ceiling_.LatencySamples();
     fadePosition_ = 0;
     fadeIn_ = true;
 }
@@ -375,7 +376,7 @@ void DiracBiquadFilter::ProcessFrames(const typename F::Sample *in, typename F::
         bandShaper_.BeginFrame();
         bandShaper_.ProcessFrame(staged, channelCount);
         for (unsigned ch = 0; ch < channelCount; ++ch) {
-            const float y = peakLimiter_.ProcessSample(staged[ch], ch);
+            const float y = ceiling_.ProcessSample(staged[ch], ch);
             const float d = dry[ch];
             F::Store(&out[base + ch], wet >= 1.0f ? y : d + wet * (y - d), accumulate);
         }
