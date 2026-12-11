@@ -59,6 +59,15 @@
 // shape the planner designs is bounded real (|C| <= 1 at every frequency), so
 // |1 - alpha + alpha C| <= 1.
 //
+// A section is engaged by the minimum of the requests made of its band. The
+// level law's linked gain is one of them and reaches every band, so a settled
+// plan still lands on the endpoint the planner certifies; the section's own
+// request is the other, from a detector on its band, so the transient that
+// section is there for deepens its own crossfade and no other. Requests reduce by
+// minimum, so the deepest attenuation asked of a band is the one it applies. A
+// band with no request stays transparent: the request is a gain, and at exactly
+// one the crossfade below multiplies the difference by zero.
+//
 // The flat gain the plan carries in front of the sections is the part of the
 // excess the whole scanned band shares, and it is faded into place twice over:
 // the plan as a whole has a weight that moves by one slew step per frame, so
@@ -95,20 +104,36 @@ class DiracBandShaper {
     static constexpr size_t kMaxSections = 2 * kMaxPlanSections;
     static constexpr unsigned kMaxStages = DiracBandPlan::kMaxStages;
 
-    // Builds the law and the engagement slew and leaves the stage with no plan:
-    // the recovered level stage, applied broadband. Returns false when the law
-    // cannot be configured for this stream, leaving the stage unconfigured.
-    // Allocates nothing.
-    bool Configure(unsigned sampleRateHz, unsigned channelCount, const DiracLimiter::Params &law);
+    // Builds the law, the band detectors' constants and the engagement slew and
+    // leaves the stage with no plan: the recovered level stage, applied broadband.
+    // Returns false when the law cannot be configured for this stream, leaving the
+    // stage unconfigured. Allocates nothing.
+    bool Configure(unsigned sampleRateHz, unsigned channelCount, const DiracLimiter::Params &law,
+                   const DiracLimiter::Params &detector);
 
-    // Adopts a plan built for this stage's rate. Returns false and changes
-    // nothing on a rate mismatch, an invalid plan, a non-finite coefficient, or a
-    // flat gain or designed depth outside (0, 1]. Every plan slot is matched to
-    // the slot already carrying its shape, which keeps that slot's filters, state
-    // and engagement; a slot left over fades out through its own slew. Sets the
-    // flat gain and plan weight targets, which then fade in over the slew. No
-    // allocation, no transcendental, no syscall.
-    bool AdoptPlan(const DiracBandPlan &plan);
+    // A plan together with the analysis coefficients its detectors read, built
+    // once on the side that builds the plan so the sample path never computes a
+    // transcendental.
+    struct PreparedPlan {
+        DiracBandPlan plan;
+        BiquadCoefficients analyzer[kMaxPlanSections];
+    };
+
+    // Builds a prepared plan from a plan: a unity-peak band-pass at a peaking
+    // cut's corner and Q, and a Butterworth low- or high-pass at a shelf's
+    // corner, so a sine at the anchor reads unity whichever shape the section
+    // is. Returns false on a corner outside the open audio band, a non-positive
+    // Q, a non-finite coefficient, or a shape that has no analyzer.
+    static bool PreparePlan(const DiracBandPlan &plan, PreparedPlan *out);
+
+    // Adopts a plan with the detectors it was prepared with. Returns false and
+    // changes nothing on a rate mismatch, an invalid plan, a non-finite
+    // coefficient, or a flat gain or designed depth outside (0, 1]. Every plan
+    // slot is matched to the slot already carrying its shape, which keeps that
+    // slot's filters, state, detector and engagement; a slot left over fades out
+    // through its own slew. Sets the flat gain and plan weight targets, which
+    // then fade in over the slew. No allocation, no transcendental, no syscall.
+    bool AdoptPlan(const PreparedPlan &prepared);
 
     // Drops the adopted plan and returns the stage to the recovered level stage
     // applied broadband: the plan's weight fades to zero, the sections fade out
@@ -126,10 +151,13 @@ class DiracBandShaper {
     // One frame of `channels` interleaved samples, in place. The caller must call
     // BeginFrame() first: the flat gain and the sections' engagement are advanced
     // there, so without it no section ever engages. DiracBiquadFilter::Process
-    // does this; a direct caller must too. Every channel's law runs before any
+    // does this; a direct caller must too. Every channel's laws run before any
     // section does, because the sections' engagement is taken from the deepest
-    // attenuation the whole frame asks for. No allocation, no syscall; the law's
-    // own log2 and exp sit at its detector-window boundaries, not on every sample.
+    // attenuation the whole frame asks for; the level law advances on its window
+    // and the peak ask on every sample, and the ask advances even with no plan so
+    // a later adoption does not start it cold. No allocation, no syscall; the
+    // level law's own log2 and exp sit at its detector-window boundaries, not on
+    // every sample.
     void ProcessFrame(float *frame, unsigned channels);
 
     // Starts one frame: advances the flat gain and every section's engagement by
@@ -142,8 +170,8 @@ class DiracBandShaper {
     // could not carry, and whether its own verification pass found a grid point
     // it does not hold at the limit with everything engaged. Zero and false with
     // no plan. A plan that does not hold its limit is still applied, on purpose:
-    // it is the best the section budget can do, and the peak stage still bounds
-    // the sample peak. The watcher logs it, and the dump reports it.
+    // it is the best the section budget can do, and the final ceiling still
+    // bounds the sample peak. The watcher logs it, and the dump reports it.
     size_t ResidualIntervals() const {
         return adopted_.valid ? static_cast<size_t>(adopted_.residualIntervals) : 0;
     }
@@ -199,6 +227,16 @@ class DiracBandShaper {
         // Whether the adopted plan still names this slot, which is what the
         // diagnostics report as engaged rather than retiring.
         bool inPlan = false;
+        // The band's own detector: one analysis filter per channel on the
+        // pre-level sample, and the envelope its largest magnitude advances. The
+        // request is the gain that envelope asks for, one when idle, and it is
+        // frozen once the slot retires so the fading engagement has no new ask.
+        Biquad analyzer[kMaxChannels];
+        bool hasAnalyzer = false;
+        float heldDepth = 0.0f;
+        unsigned holdLeft = 0;
+        float smoothedDepth = 0.0f;
+        float request = 1.0f;
     };
 
     // Whether a slot carries this plan section's shape: same type, corner, Q and
@@ -209,13 +247,31 @@ class DiracBandShaper {
     // Loads a plan section's shape into a slot. Keeps the filters and the
     // engagement and ramps the coefficients to their new values rather than
     // swapping them under the running state; the caller has already established
-    // SameShape.
-    void LoadDepth(Section &section, const DiracBandPlan::Section &next, unsigned stages);
+    // SameShape. A slot that ran this shape with a detector keeps it; every other
+    // case installs a cold one, because a slot that was retired holds no history
+    // of the samples this plan will analyze.
+    void LoadDepth(Section &section, const DiracBandPlan::Section &next, unsigned stages,
+                   const BiquadCoefficients &analyzer, bool wasInPlan);
 
     // Loads a plan section's shape into a slot from scratch: coefficients loaded,
-    // every channel's filters cleared and its running flag dropped, and the
-    // engagement restarted transparent.
-    void LoadShape(Section &section, const DiracBandPlan::Section &next, unsigned stages);
+    // every channel's filters cleared and its running flag dropped, the
+    // engagement restarted transparent, and the detector loaded cold with it.
+    void LoadShape(Section &section, const DiracBandPlan::Section &next, unsigned stages,
+                   const BiquadCoefficients &analyzer);
+
+    // Clears one slot's detector history - its filters, its envelope and its
+    // request - and keeps the detector installed, so a reset of the stream leaves
+    // an adopted plan asking about its bands.
+    static void ResetDetector(Section &section);
+
+    // Whether a second-order set is finite and inside the strict stability
+    // triangle, checked before a monitor or a cut can run it.
+    static bool StableSecondOrder(const BiquadCoefficients &coefficients);
+
+    // One frame of one band's request: the analyzer on the pre-level sample, the
+    // largest magnitude across channels, and the envelope that turns it into a
+    // gain. Returns the request, one when idle.
+    float AdvanceBandRequest(Section &section, const float *samples, unsigned count);
 
     Section sections_[kMaxSections];
     DiracLimiter law_;
@@ -230,4 +286,12 @@ class DiracBandShaper {
     unsigned channelCount_ = 0;
     size_t sectionCount_ = 0;
     bool configured_ = false;
+    // The band request law, read from the stage constants: the band detector's
+    // threshold and timing, and the level stage's attenuation cap. Derived once
+    // at configuration, so the detector adds no transcendental per frame.
+    float requestThreshold_ = 1.0f;
+    float requestMaxDepth_ = 0.0f;
+    unsigned requestHoldFrames_ = 0;
+    float requestRelease_ = 0.0f;
+    float requestAttack_ = 0.0f;
 };

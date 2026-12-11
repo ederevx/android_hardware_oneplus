@@ -71,7 +71,7 @@ class DiracBiquadEffect {
 
     // Drops a plan that cannot be adopted, so the shaper never bends a stale
     // response.
-    void AdoptPlanOrClear(const DiracBandPlan &plan);
+    void AdoptPlanOrClear(const DiracBandShaper::PreparedPlan &prepared);
 
     void PassThrough(const audio_buffer_t *inBuffer, audio_buffer_t *outBuffer) const;
 

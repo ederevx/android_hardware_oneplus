@@ -19,14 +19,12 @@
 
 #include <memory>
 
-// One limiter stage of the host chain; the class is instantiated twice.
-//
-// The fixed signature and the user curve together can ask for more than full
-// scale, so the chain ends in two stages of the same kind: a level stage that
-// holds the mean level down without tracking the waveform, and a peak stage that
-// bounds the transients the level stage is too slow to see. Neither adds gain;
-// each applies at most the attenuation its configuration caps. The per-channel
-// law is detect, hold, smooth, convert, shape, smooth, apply.
+// One limiter law of the host chain, instantiated twice: the level law the band
+// shaper applies through its bend plan, and the peak law it runs beside it as a
+// pre-section ask, whose gain only deepens a section's crossfade and never
+// reaches the output as a broadband gain. Neither adds gain; each applies at
+// most the attenuation its configuration caps. The per-channel law is detect,
+// hold, smooth, convert, shape, smooth, apply.
 //
 // A stage configured to bound its output adds a ceiling on the gain it applies,
 // read from the larger of the current and the previous detector blocks, so a

@@ -24,6 +24,7 @@
 #include "Biquad.h"
 #include "DiracBandPlan.h"
 #include "DiracBandShaper.h"
+#include "CeilingStage.h"
 #include "DiracCurveDesign.h"
 #include "DiracLimiter.h"
 #include "DiracSignatureBank.h"
@@ -47,26 +48,26 @@
 // the module's dynamics are not modelled.
 //
 // The chain ends in two stages, neither adding gain: the band shaper runs the
-// recovered level law on the low band alone, so the attenuation bends only the
-// band that violates the magnitude limit, and a broadband peak stage bounds what
-// the shaper is too slow to see. The peak stage's hard bound caps its output
-// sample peak at the ceiling its threshold computes, within one float rounding
-// (measured 0.944066346 against a 0.9440662861 ceiling); the true (inter-sample)
-// peak is kernel-dependent (about 0.97 at 16x) and none is claimed. The
-// level-stage plan is built by DiracBandPlanner on the watcher thread; this
-// filter adopts a published plan when its key matches the rate and gains applied
-// here.
+// recovered level law and, beside it, the recovered peak law as a pre-section
+// ask, so the attenuation bends only the band that violates the magnitude limit
+// while a transient the level law is too slow to see still engages that band; the
+// final ceiling then bounds the fully wet output to the owner's -0.5 dBFS
+// requirement on every native sample, within one float rounding, and claims
+// nothing about the reconstructed inter-sample peak. The level-stage plan is
+// built by DiracBandPlanner on the watcher thread and carries its detectors'
+// analysis coefficients; this filter adopts a published one when its key matches
+// the rate and gains applied here.
 class DiracBiquadFilter {
   public:
     static constexpr size_t kBandCount = 7;
 
     static constexpr unsigned kMaxChannels = 8;
 
-    // The law the band shaper runs and the peak stage the chain ends in, so a
-    // diagnostic can name what bounds the output without restating the
+    // The law the band shaper runs and the peak ask it runs beside it, so a
+    // diagnostic can name what the sections respond to without restating the
     // configuration.
     static const DiracLimiter::Params &LevelStage();
-    static const DiracLimiter::Params &PeakStage();
+    static const DiracLimiter::Params &BandDetectorStage();
 
     // Diagnostics for the bend plan the shaper has adopted: how many violating
     // intervals it could not carry, and whether its own verification pass found a
@@ -78,8 +79,9 @@ class DiracBiquadFilter {
     // Adopts a bend plan, but only when it was built for the rate and the gains
     // this filter has actually applied: the filter is the owner of that state and
     // refuses a mismatch, so an adopted plan can never disagree with it. Copies
-    // the plan on success, changes nothing and returns false otherwise.
-    bool AdoptBendPlan(const DiracBandPlan &plan);
+    // the plan and its detectors on success, changes nothing and returns false
+    // otherwise.
+    bool AdoptBendPlan(const DiracBandShaper::PreparedPlan &prepared);
     bool HasBendPlan() const { return bandShaper_.HasPlan(); }
 
     // Drops the adopted plan: the chain returns to the recovered level stage
@@ -116,10 +118,10 @@ class DiracBiquadFilter {
 
     // Rebuilds only the seven user EQ sections for the configured stream from
     // coefficients designed on the watcher thread, so a live curve change keeps
-    // the signature and both limiter stages (and all of their state) untouched,
-    // and ramps the changed bands to their new coefficients over 50 ms instead
-    // of swapping them under live filter state. Returns false when the chain is
-    // not configured. Allocates nothing.
+    // the signature, the shaper's detector state and the ceiling's ring and block
+    // maxima untouched, and ramps the changed bands to their new coefficients
+    // over 50 ms instead of swapping them under live filter state. Returns false
+    // when the chain is not configured. Allocates nothing.
     bool UpdateGains(const int gainsHalfDb[kBandCount],
                      const BiquadCoefficients bands[kBandCount]);
 
@@ -205,7 +207,7 @@ class DiracBiquadFilter {
     // fade the shaper's engagement uses.
     unsigned rampSamples_ = 0;
     // The engage crossfade: after a Reset the chain re-enters a stream that was
-    // going out unprocessed, so the output stays dry while the peak stage's
+    // going out unprocessed, so the output stays dry while the ceiling's
     // look-ahead fills and then ramps to the chain's own output over
     // rampSamples_. A fade can also be reversed by Disengage, so the position is
     // kept and moved in whichever direction is in force. Both are zero before
@@ -224,7 +226,7 @@ class DiracBiquadFilter {
     // bend plan is adopted against.
     int appliedGainsHalfDb_[kBandCount] = {};
     DiracBandShaper bandShaper_;
-    DiracLimiter peakLimiter_;
+    CeilingStage ceiling_;
     unsigned channelCount_ = 0;
     bool configured_ = false;
 };

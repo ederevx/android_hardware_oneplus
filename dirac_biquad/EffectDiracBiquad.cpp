@@ -33,14 +33,14 @@
 // read failure keeps the last good state rather than bypassing the effect; see
 // DiracBiquadConfig. Parity covers the seven user-EQ gains and the enable flag
 // only: the fixed filter bank and the rumble high-passes are not reproduced,
-// and the two limiter stages at the end of the chain are modelled rather than
-// the module's own dynamics, so a host output cannot sound identical to the
-// wired route.
+// and the level law, the pre-section peak ask and the final ceiling are modelled
+// rather than the module's own dynamics, so a host output cannot sound identical
+// to the wired route.
 //
 // The level law reaches the signal through the bend plan, and a plan that cannot
 // hold the chain's magnitude limit within its section budget is applied anyway,
-// as the best that budget can do: the peak stage still bounds the sample peak,
-// and the watcher logs the shortfall.
+// as the best that budget can do: the ceiling still bounds the sample peak, and
+// the watcher logs the shortfall.
 //
 // Effect order: AudioFlinger applies the stream volume per track before the
 // output effect chain's process_l(), so this effect's input is already
