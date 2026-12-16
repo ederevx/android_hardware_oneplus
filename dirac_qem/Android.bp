@@ -25,8 +25,9 @@ android_app {
     system_ext_specific: true,
     privileged: true,
 
-    // This app owns the on-device Dirac equalizer, so it replaces AudioFX.
-    overrides: ["AudioFX"],
+    // This app owns the on-device Dirac equalizer, so it replaces both the
+    // LineageOS AudioFX and the AOSP MusicFX control panels.
+    overrides: ["AudioFX", "MusicFX"],
 
     // Only the widgets and the theme the screen uses.
     static_libs: [

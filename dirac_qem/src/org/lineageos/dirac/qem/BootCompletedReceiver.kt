@@ -20,14 +20,18 @@ package org.lineageos.dirac.qem
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.media.audiofx.AudioEffect
 
 class BootCompletedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             // Before unlock the effect can be driven directly, and after unlock
-            // the route needs the process that hears the jack event.
+            // the route needs the process that hears the jack event; a player
+            // opening an effect session needs that same process for what it
+            // plays. The effect is global, so a session close needs nothing.
             Intent.ACTION_LOCKED_BOOT_COMPLETED -> DiracQemEffect.apply(context)
-            Intent.ACTION_BOOT_COMPLETED -> DiracRouteService.start(context)
+            Intent.ACTION_BOOT_COMPLETED,
+            AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> DiracRouteService.start(context)
         }
     }
 }
