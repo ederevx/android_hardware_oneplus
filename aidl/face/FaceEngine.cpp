@@ -8,6 +8,8 @@
 #include "FaceEngine.h"
 
 #include <android-base/logging.h>
+#include <android-base/parseint.h>
+#include <android-base/strings.h>
 #include <android-base/unique_fd.h>
 #include <dlfcn.h>
 #include <sys/mman.h>
@@ -17,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 namespace aidl::android::hardware::biometrics::face {
 
@@ -50,6 +53,34 @@ constexpr cv_quality_filter_t kQualityFilters[] = {
 
 constexpr int kOrientations[] = {CV_FACE_RIGHT, CV_FACE_LEFT, CV_FACE_UP, CV_FACE_DOWN};
 
+struct Model {
+    const char* name;    // model the engine was tuned against
+    const char* family;  // prefix shared by every version of it
+};
+
+constexpr Model kDetectModel = {"res/raw/st_detect_9_2_0.model", "res/raw/st_detect_"};
+constexpr Model kAlignModel = {"res/raw/st_align_occlusion_1_6_4.model",
+                               "res/raw/st_align_occlusion_"};
+constexpr Model kOcularModel = {"res/raw/st_ocular_2_9_2.model", "res/raw/st_ocular_"};
+constexpr Model kVerifyModel = {"res/raw/st_verify_snpe_3_100_4.model",
+                                "res/raw/st_verify_snpe_"};
+constexpr Model kLivenessModel = {"res/raw/st_liveness_snpe_7_93_0.model",
+                                  "res/raw/st_liveness_snpe_"};
+constexpr std::string_view kModelSuffix = ".model";
+
+// Parses "9_2_0" out of st_detect_9_2_0.model.
+bool parseVersion(std::string_view s, std::vector<uint32_t>* out) {
+    out->clear();
+    const std::vector<std::string> parts = ::android::base::Split(std::string(s), "_");
+    out->reserve(parts.size());
+    for (const std::string& part : parts) {
+        uint32_t v;
+        if (!::android::base::ParseUint(part, &v)) return false;
+        out->push_back(v);
+    }
+    return !out->empty();
+}
+
 // The SDK only takes model paths, so models are copied out of the archive into memfds.
 class Models {
   public:
@@ -78,13 +109,36 @@ class Models {
                                out->size()) == 0;
     }
 
-    std::string path(const char* name) {
+    // Older SDK drops ship the same models at other versions, so fall back to the newest
+    // version of the model when the expected one is absent.
+    std::string resolve(const Model& model) {
         ZipEntry64 entry;
-        if (FindEntry(mArchive, name, &entry) != 0) {
-            LOG(ERROR) << "Missing " << name;
-            return {};
+        if (FindEntry(mArchive, model.name, &entry) == 0) return model.name;
+
+        void* cookie;
+        if (StartIteration(mArchive, &cookie, model.family, kModelSuffix) != 0) return {};
+        const size_t prefix = strlen(model.family);
+        std::string best, name;
+        std::vector<uint32_t> bestVersion, version;
+        while (Next(cookie, &entry, &name) == 0) {
+            std::string_view v(name);
+            v = v.substr(prefix, v.size() - prefix - kModelSuffix.size());
+            if (parseVersion(v, &version) && (best.empty() || version > bestVersion)) {
+                best = name;
+                bestVersion = version;
+            }
         }
-        ::android::base::unique_fd fd(memfd_create(name, MFD_CLOEXEC));
+        EndIteration(cookie);
+        if (best.empty()) LOG(ERROR) << "Missing " << model.name;
+        else LOG(INFO) << "Using " << best << " in place of " << model.name;
+        return best;
+    }
+
+    std::string path(const Model& model) {
+        std::string name = resolve(model);
+        ZipEntry64 entry;
+        if (name.empty() || FindEntry(mArchive, name, &entry) != 0) return {};
+        ::android::base::unique_fd fd(memfd_create(name.c_str(), MFD_CLOEXEC));
         if (fd < 0 || ExtractEntryToFile(mArchive, &entry, fd.get()) != 0) {
             LOG(ERROR) << "Failed to extract " << name;
             return {};
@@ -215,11 +269,11 @@ bool FaceEngine::initLocked() {
         return false;
     }
 
-    std::string detect = models.path("res/raw/st_detect_9_2_0.model");
-    std::string align = models.path("res/raw/st_align_occlusion_1_6_4.model");
-    std::string ocular = models.path("res/raw/st_ocular_2_9_2.model");
-    std::string verify = models.path("res/raw/st_verify_snpe_3_100_4.model");
-    std::string liveness = models.path("res/raw/st_liveness_snpe_7_93_0.model");
+    std::string detect = models.path(kDetectModel);
+    std::string align = models.path(kAlignModel);
+    std::string ocular = models.path(kOcularModel);
+    std::string verify = models.path(kVerifyModel);
+    std::string liveness = models.path(kLivenessModel);
     if (detect.empty() || align.empty() || ocular.empty() || verify.empty() || liveness.empty()) {
         return false;
     }
