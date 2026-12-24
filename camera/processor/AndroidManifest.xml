@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Copyright (C) 2026 The LineageOS Project
+  Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.lineageos.opcamera.processor">
+
+    <permission
+        android:name="org.lineageos.opcamera.processor.permission.BIND_PROCESSOR"
+        android:protectionLevel="normal" />
+
+    <application
+        android:name=".OpCameraProcessorApplication"
+        android:allowBackup="false"
+        android:extractNativeLibs="false"
+        android:hasCode="true"
+        android:label="OnePlus Camera Processor">
+
+        <service
+            android:name=".OpCameraProcessorService"
+            android:exported="true"
+            android:permission="org.lineageos.opcamera.processor.permission.BIND_PROCESSOR">
+
+            <intent-filter>
+                <action android:name="org.lineageos.opcamera.processor.action.BIND" />
+            </intent-filter>
+        </service>
+
+    </application>
+</manifest>

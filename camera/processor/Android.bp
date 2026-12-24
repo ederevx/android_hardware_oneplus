@@ -1,0 +1,55 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+java_library {
+    name: "opcamera-processor-aidl",
+    srcs: ["aidl/**/*.aidl"],
+    aidl: {
+        local_include_dirs: ["aidl"],
+    },
+    sdk_version: "current",
+    installable: false,
+}
+
+cc_library_shared {
+    name: "libopcamera_processor_jni",
+    owner: "oneplus",
+    vendor: true,
+    compile_multilib: "32",
+
+    srcs: ["jni/opcamera_processor_jni.cpp"],
+
+    header_libs: ["jni_headers"],
+    shared_libs: [
+        "libdl",
+        "liblog",
+    ],
+
+    stl: "none",
+
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
+
+android_app {
+    name: "OpCameraProcessor",
+    vendor: true,
+    compile_multilib: "32",
+
+    manifest: "AndroidManifest.xml",
+    srcs: ["src/**/*.java"],
+
+    sdk_version: "current",
+    min_sdk_version: "30",
+
+    static_libs: ["opcamera-processor-aidl"],
+    jni_libs: ["libopcamera_processor_jni"],
+    use_embedded_native_libs: true,
+
+    optimize: {
+        enabled: false,
+    },
+}
