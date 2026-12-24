@@ -34,7 +34,10 @@ cc_library_shared {
     vendor: true,
     compile_multilib: "32",
 
-    srcs: ["jni/opcamera_processor_jni.cpp"],
+    srcs: [
+        "jni/opcamera_loader.cpp",
+        "jni/opcamera_processor_jni.cpp",
+    ],
 
     header_libs: ["jni_headers"],
     shared_libs: [
