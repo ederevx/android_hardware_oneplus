@@ -1,0 +1,24 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+java_library {
+    name: "androidx.camera.extensions.impl.oneplus",
+    vendor: true,
+    installable: true,
+
+    srcs: ["src/java/**/*.java"],
+    sdk_version: "current",
+
+    static_libs: [
+        "opcamera-processor-client",
+    ],
+}
+
+prebuilt_etc {
+    name: "oneplus_camera_extensions.xml",
+    vendor: true,
+    src: "oneplus_camera_extensions.xml",
+    filename_from_src: true,
+    sub_dir: "permissions",
+}
