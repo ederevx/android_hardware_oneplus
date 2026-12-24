@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Copyright (C) 2026 The LineageOS Project
+  Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+-->
+<permissions>
+    <library name="androidx.camera.extensions.impl"
+            file="/vendor/framework/androidx.camera.extensions.impl.oneplus.jar"/>
+</permissions>
