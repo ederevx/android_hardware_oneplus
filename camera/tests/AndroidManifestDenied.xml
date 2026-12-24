@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Copyright (C) 2026 The LineageOS Project
+  Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+  SPDX-License-Identifier: Apache-2.0
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.lineageos.opcamera.test.denied">
+
+    <queries>
+        <package android:name="org.lineageos.opcamera.processor" />
+    </queries>
+
+    <application android:label="OpCameraProcessorTestClientDenied">
+        <activity
+            android:name="org.lineageos.opcamera.test.ProbeActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
