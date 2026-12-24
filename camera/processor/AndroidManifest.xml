@@ -4,23 +4,28 @@
   Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.lineageos.camera.opcamera"
-    android:versionCode="1"
-    android:versionName="1.0">
+    package="org.lineageos.opcamera.processor">
 
     <permission
-        android:name="org.lineageos.permission.OP_CAMERA_PROCESSOR"
+        android:name="org.lineageos.opcamera.processor.permission.BIND_PROCESSOR"
         android:protectionLevel="normal" />
 
     <application
-        android:label="OpCameraProcessor"
-        android:defaultToDeviceProtectedStorage="true"
-        android:directBootAware="true">
+        android:name=".OpCameraProcessorApplication"
+        android:allowBackup="false"
+        android:extractNativeLibs="false"
+        android:hasCode="true"
+        android:label="OnePlus Camera Processor">
 
         <service
             android:name=".OpCameraProcessorService"
-            android:enabled="true"
             android:exported="true"
-            android:permission="org.lineageos.permission.OP_CAMERA_PROCESSOR" />
+            android:permission="org.lineageos.opcamera.processor.permission.BIND_PROCESSOR">
+
+            <intent-filter>
+                <action android:name="org.lineageos.opcamera.processor.action.BIND" />
+            </intent-filter>
+        </service>
+
     </application>
 </manifest>

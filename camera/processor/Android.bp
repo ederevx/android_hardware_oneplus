@@ -1,38 +1,32 @@
-/*
- * Copyright (C) 2026 The LineageOS Project
- * Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *      http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+java_library {
+    name: "opcamera-processor-aidl",
+    srcs: ["aidl/**/*.aidl"],
+    aidl: {
+        local_include_dirs: ["aidl"],
+    },
+    sdk_version: "current",
+    installable: false,
+}
 
 cc_library_shared {
     name: "libopcamera_processor_jni",
-
+    owner: "oneplus",
     vendor: true,
     compile_multilib: "32",
 
-    srcs: [
-        "jni/opcamera_processor_jni.cpp",
-    ],
+    srcs: ["jni/opcamera_processor_jni.cpp"],
 
+    header_libs: ["jni_headers"],
     shared_libs: [
         "libdl",
         "liblog",
     ],
 
-    header_libs: [
-        "jni_headers",
-    ],
+    stl: "none",
 
     cflags: [
         "-Wall",
@@ -40,34 +34,22 @@ cc_library_shared {
     ],
 }
 
-java_library {
-    name: "opcamera_processor_aidl",
-
-    vendor: true,
-    sdk_version: "current",
-
-    srcs: [
-        "aidl/**/*.aidl",
-    ],
-}
-
 android_app {
     name: "OpCameraProcessor",
-
     vendor: true,
     compile_multilib: "32",
-    sdk_version: "system_current",
 
     manifest: "AndroidManifest.xml",
     srcs: ["src/**/*.java"],
 
-    static_libs: [
-        "opcamera_processor_aidl",
-    ],
+    sdk_version: "current",
+    min_sdk_version: "30",
 
-    jni_libs: [
-        "libopcamera_processor_jni",
-    ],
-
+    static_libs: ["opcamera-processor-aidl"],
+    jni_libs: ["libopcamera_processor_jni"],
     use_embedded_native_libs: true,
+
+    optimize: {
+        enabled: false,
+    },
 }

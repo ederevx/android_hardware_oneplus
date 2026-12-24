@@ -4,6 +4,7 @@
   Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
 -->
 <permissions>
-    <library name="androidx.camera.extensions.impl"
-            file="/vendor/framework/androidx.camera.extensions.impl.oneplus.jar"/>
+    <library
+        name="androidx.camera.extensions.impl"
+        file="/vendor/framework/androidx.camera.extensions.impl.oneplus.jar" />
 </permissions>

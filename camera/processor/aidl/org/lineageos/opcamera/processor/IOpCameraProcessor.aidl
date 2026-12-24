@@ -15,9 +15,18 @@
  * limitations under the License.
  */
 
-package org.lineageos.camera.opcamera;
+package org.lineageos.opcamera.processor;
 
 interface IOpCameraProcessor {
-    String getVersion();
-    String getLoaderStatus();
+    const int API_VERSION = 1;
+
+    const int STATUS_READY = 0;
+    const int STATUS_PENDING = 1;
+    const int STATUS_LIBRARY_FAILED = 2;
+    const int STATUS_SYMBOL_FAILED = 3;
+    const int STATUS_JNI_FAILED = 4;
+    const int STATUS_WRONG_ABI = 5;
+
+    int getApiVersion();
+    int getLoaderStatus();
 }

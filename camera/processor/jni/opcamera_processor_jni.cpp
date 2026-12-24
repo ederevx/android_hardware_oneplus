@@ -19,14 +19,13 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <limits.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
 namespace {
 
-constexpr const char *kLogTag = "OpCameraProcessor";
+constexpr const char *kLogTag = "OpCameraLoader";
 constexpr const char *kCoreLibrary = "libopcamera_native_modules.so";
 constexpr const char *kWatermarkLibrary = "lib_oneplus_watermark.so";
 
@@ -89,72 +88,41 @@ constexpr const char *kHardcodedPaths[] = {
 };
 
 constexpr const char *kMapFilters[] = {
+    "libbinder",
+    "libutils",
+    "libcutils",
+    "libc++",
+    "liblog",
     "libopcamera_native_modules.so",
     "lib_oneplus_watermark.so",
 };
 
-class StatusBuilder {
+class Probe {
   public:
-    StatusBuilder(char *buffer, size_t capacity)
-        : buffer_(buffer), capacity_(capacity), length_(0) {
-        buffer_[0] = '\0';
-    }
-
-    void Append(const char *format, ...) {
-        if (length_ >= capacity_ - 1) {
-            return;
-        }
-        va_list args;
-        va_start(args, format);
-        const int written =
-                vsnprintf(buffer_ + length_, capacity_ - length_, format, args);
-        va_end(args);
-        if (written < 0) {
-            return;
-        }
-        if (static_cast<size_t>(written) >= capacity_ - length_) {
-            length_ = capacity_ - 1;
-        } else {
-            length_ += written;
-        }
-    }
-
-    const char *c_str() const {
-        return buffer_;
-    }
+    int Run();
 
   private:
-    char *buffer_;
-    size_t capacity_;
-    size_t length_;
-};
+    bool ReportEnvironment();
+    void LoadDependencies();
+    void *LoadCoreLibrary();
+    bool ResolveSymbol(void *handle, const char *name, const char *expected_source);
+    void CheckCoreSymbols(void *core);
+    void CheckWatermarkSymbols();
+    void CheckExpectedAbsent(void *core, const char *name);
+    void CheckPaths();
+    void ReportMaps();
 
-class BlobLoader {
-  public:
-    void Run(StatusBuilder &status);
-
-  private:
-    void ReportEnvironment(StatusBuilder &status);
-    void LoadDependencies(StatusBuilder &status);
-    void *LoadCoreLibrary(StatusBuilder &status);
-    void CheckCoreSymbols(StatusBuilder &status, void *core);
-    void CheckWatermarkSymbols(StatusBuilder &status);
-    void CheckPaths(StatusBuilder &status);
-    void ReportMaps(StatusBuilder &status);
-    bool ResolveSymbol(StatusBuilder &status, void *handle, const char *name,
-                       const char *expected_source);
-    void CheckExpectedAbsent(StatusBuilder &status, void *core, const char *name);
-
-    void *watermark_handle_ = nullptr;
     bool library_failed_ = false;
     bool symbol_failed_ = false;
-    bool pointer_failed_ = false;
+    void *watermark_handle_ = nullptr;
 
     static const char *BaseName(const char *path);
     static void StripNewline(char *line);
 };
 
-const char *BlobLoader::BaseName(const char *path) {
+static_assert(sizeof(void *) == 4, "OpCameraProcessor requires ARM32");
+
+const char *Probe::BaseName(const char *path) {
     if (path == nullptr) {
         return "unknown";
     }
@@ -162,25 +130,26 @@ const char *BlobLoader::BaseName(const char *path) {
     return slash == nullptr ? path : slash + 1;
 }
 
-void BlobLoader::StripNewline(char *line) {
+void Probe::StripNewline(char *line) {
     const size_t length = strlen(line);
     if (length > 0 && line[length - 1] == '\n') {
         line[length - 1] = '\0';
     }
 }
 
-void BlobLoader::ReportEnvironment(StatusBuilder &status) {
+bool Probe::ReportEnvironment() {
     const size_t pointer_size = sizeof(void *);
-    status.Append("PTR_SIZE %zu\n", pointer_size);
-    pointer_failed_ = pointer_size != 4;
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "PTR_SIZE %zu", pointer_size);
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "PID %d", getpid());
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "UID %d", getuid());
 
     char executable[PATH_MAX];
     const ssize_t length = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
     if (length > 0) {
         executable[length] = '\0';
-        status.Append("EXE %s\n", executable);
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "EXE %s", executable);
     } else {
-        status.Append("EXE UNKNOWN\n");
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "EXE UNKNOWN");
     }
 
     char context[256] = "UNKNOWN";
@@ -191,123 +160,131 @@ void BlobLoader::ReportEnvironment(StatusBuilder &status) {
         }
         fclose(context_file);
     }
-    status.Append("SELINUX %s\n", context);
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "SELINUX %s", context);
+
+    return pointer_size == 4;
 }
 
-void BlobLoader::LoadDependencies(StatusBuilder &status) {
+void Probe::LoadDependencies() {
     for (const char *name : kDependencies) {
         void *handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
         if (handle == nullptr) {
             const char *error = dlerror();
-            status.Append("LIB %s FAIL\n", name);
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag, "LIB %s FAIL", name);
             if (error != nullptr) {
-                status.Append("DETAIL %s: %s\n", name, error);
-                __android_log_print(ANDROID_LOG_WARN, kLogTag, "LIB %s FAIL: %s", name, error);
+                __android_log_print(ANDROID_LOG_ERROR, kLogTag, "DETAIL %s: %s", name, error);
             }
             library_failed_ = true;
             continue;
         }
-        status.Append("LIB %s OK\n", name);
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "LIB %s OK", name);
         if (strcmp(name, kWatermarkLibrary) == 0) {
             watermark_handle_ = handle;
         }
     }
 }
 
-void *BlobLoader::LoadCoreLibrary(StatusBuilder &status) {
+void *Probe::LoadCoreLibrary() {
     void *core = dlopen(kCoreLibrary, RTLD_NOW);
     if (core == nullptr) {
         const char *error = dlerror();
-        status.Append("LIB %s FAIL\n", kCoreLibrary);
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "LIB %s FAIL", kCoreLibrary);
         if (error != nullptr) {
-            status.Append("DETAIL %s: %s\n", kCoreLibrary, error);
-            __android_log_print(ANDROID_LOG_WARN, kLogTag, "LIB %s FAIL: %s", kCoreLibrary, error);
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag, "DETAIL %s: %s", kCoreLibrary, error);
         }
         library_failed_ = true;
         return nullptr;
     }
-    status.Append("LIB %s OK\n", kCoreLibrary);
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "LIB %s OK", kCoreLibrary);
     return core;
 }
 
-bool BlobLoader::ResolveSymbol(StatusBuilder &status, void *handle, const char *name,
-                               const char *expected_source) {
+bool Probe::ResolveSymbol(void *handle, const char *name, const char *expected_source) {
     if (handle == nullptr) {
         return false;
     }
+
+    dlerror();
     void *symbol = dlsym(handle, name);
-    if (symbol == nullptr) {
+    const char *error = dlerror();
+
+    if (error != nullptr || symbol == nullptr) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "SYM %s MISSING %s", name,
+                            error != nullptr ? error : "null");
         return false;
     }
-    Dl_info info;
+
+    Dl_info info{};
     if (dladdr(symbol, &info) == 0 || info.dli_fname == nullptr) {
         return false;
     }
+
     const char *source = BaseName(info.dli_fname);
     if (strcmp(source, expected_source) != 0) {
-        status.Append("WARN %s resolved from %s expected %s\n", name, source, expected_source);
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "SYM %s WRONG_SOURCE %s", name, source);
         return false;
     }
-    status.Append("SYM %s OK %s\n", name, source);
+
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "SYM %s OK %s", name, source);
     return true;
 }
 
-void BlobLoader::CheckExpectedAbsent(StatusBuilder &status, void *core, const char *name) {
+void Probe::CheckExpectedAbsent(void *core, const char *name) {
     void *symbol = core == nullptr ? nullptr : dlsym(core, name);
     if (symbol == nullptr) {
-        status.Append("SYM %s ABSENT expected\n", name);
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "SYM %s ABSENT expected", name);
         return;
     }
-    Dl_info info;
+    Dl_info info{};
     const char *source = "unknown";
     if (dladdr(symbol, &info) != 0 && info.dli_fname != nullptr) {
         source = BaseName(info.dli_fname);
     }
-    status.Append("SYM %s PRESENT unexpected %s\n", name, source);
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "SYM %s PRESENT unexpected %s", name, source);
 }
 
-void BlobLoader::CheckCoreSymbols(StatusBuilder &status, void *core) {
+void Probe::CheckCoreSymbols(void *core) {
     for (const char *name : kRequiredSymbols) {
-        if (!ResolveSymbol(status, core, name, kCoreLibrary)) {
-            status.Append("SYM %s MISSING\n", name);
+        if (!ResolveSymbol(core, name, kCoreLibrary)) {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag, "SYM %s MISSING", name);
             symbol_failed_ = true;
         }
     }
     for (const char *name : kInformationalSymbols) {
-        if (!ResolveSymbol(status, core, name, kCoreLibrary)) {
-            status.Append("SYM %s MISSING\n", name);
+        if (!ResolveSymbol(core, name, kCoreLibrary)) {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag, "SYM %s MISSING", name);
         }
     }
-    CheckExpectedAbsent(status, core, "do_watermark");
+    CheckExpectedAbsent(core, "do_watermark");
 }
 
-void BlobLoader::CheckWatermarkSymbols(StatusBuilder &status) {
+void Probe::CheckWatermarkSymbols() {
     for (const char *name : kWatermarkSymbols) {
-        if (!ResolveSymbol(status, watermark_handle_, name, kWatermarkLibrary)) {
-            status.Append("SYM %s MISSING\n", name);
+        if (!ResolveSymbol(watermark_handle_, name, kWatermarkLibrary)) {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag, "SYM %s MISSING", name);
         }
     }
 }
 
-void BlobLoader::CheckPaths(StatusBuilder &status) {
+void Probe::CheckPaths() {
     for (const char *path : kHardcodedPaths) {
         void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (handle == nullptr) {
             const char *error = dlerror();
-            status.Append("PATH %s FAIL\n", path);
+            __android_log_print(ANDROID_LOG_INFO, kLogTag, "PATH %s FAIL", path);
             if (error != nullptr) {
-                status.Append("DETAIL %s: %s\n", path, error);
+                __android_log_print(ANDROID_LOG_INFO, kLogTag, "DETAIL %s: %s", path, error);
             }
             continue;
         }
-        status.Append("PATH %s OK\n", path);
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "PATH %s OK", path);
     }
 }
 
-void BlobLoader::ReportMaps(StatusBuilder &status) {
+void Probe::ReportMaps() {
     FILE *maps = fopen("/proc/self/maps", "r");
     if (maps == nullptr) {
-        status.Append("MAPS UNREADABLE\n");
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "MAPS UNREADABLE");
         return;
     }
     bool found = false;
@@ -316,7 +293,7 @@ void BlobLoader::ReportMaps(StatusBuilder &status) {
         StripNewline(line);
         for (const char *filter : kMapFilters) {
             if (strstr(line, filter) != nullptr) {
-                status.Append("MAPS %s\n", line);
+                __android_log_print(ANDROID_LOG_INFO, kLogTag, "MAPS %s", line);
                 found = true;
                 break;
             }
@@ -324,40 +301,32 @@ void BlobLoader::ReportMaps(StatusBuilder &status) {
     }
     fclose(maps);
     if (!found) {
-        status.Append("MAPS none\n");
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "MAPS none");
     }
 }
 
-void BlobLoader::Run(StatusBuilder &status) {
-    status.Append("== OpCameraProcessor loader ==\n");
-    ReportEnvironment(status);
-    if (pointer_failed_) {
-        status.Append("RESULT FAIL EXIT=2\n");
-        return;
+int Probe::Run() {
+    if (!ReportEnvironment()) {
+        return 5;
     }
 
-    LoadDependencies(status);
-    void *core = LoadCoreLibrary(status);
-    CheckCoreSymbols(status, core);
-    CheckWatermarkSymbols(status);
-    CheckPaths(status);
-    ReportMaps(status);
+    LoadDependencies();
+    void *core = LoadCoreLibrary();
+    CheckCoreSymbols(core);
+    CheckWatermarkSymbols();
+    CheckPaths();
+    ReportMaps();
 
-    const int exit_code = library_failed_ ? 2 : (symbol_failed_ ? 3 : 0);
-    status.Append("RESULT %s EXIT=%d\n", exit_code == 0 ? "PASS" : "FAIL", exit_code);
+    const int result = library_failed_ ? 2 : symbol_failed_ ? 3 : 0;
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "RESULT %s EXIT=%d",
+                        result == 0 ? "PASS" : "FAIL", result);
+    return result;
 }
 
 }  // namespace
 
-extern "C" JNIEXPORT jstring JNICALL
-Java_org_lineageos_camera_opcamera_OpCameraNative_loaderStatus(JNIEnv *env, jclass /*clazz*/) {
-    static char cached_status[16384];
-    static bool loaded = false;
-    if (!loaded) {
-        StatusBuilder status(cached_status, sizeof(cached_status));
-        BlobLoader loader;
-        loader.Run(status);
-        loaded = true;
-    }
-    return env->NewStringUTF(cached_status);
+extern "C" JNIEXPORT jint JNICALL
+Java_org_lineageos_opcamera_processor_NativeLoader_nativeProbe(JNIEnv *, jclass) {
+    Probe probe;
+    return probe.Run();
 }

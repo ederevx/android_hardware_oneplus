@@ -15,15 +15,14 @@
  * limitations under the License.
  */
 
-package org.lineageos.camera.opcamera;
+package org.lineageos.opcamera.processor;
 
-final class OpCameraNative {
-    static {
-        System.loadLibrary("opcamera_processor_jni");
+import android.app.Application;
+
+public final class OpCameraProcessorApplication extends Application {
+    private final NativeLoader loader = new NativeLoader();
+
+    NativeLoader getLoader() {
+        return loader;
     }
-
-    private OpCameraNative() {
-    }
-
-    static synchronized native String loaderStatus();
 }

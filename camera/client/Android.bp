@@ -1,0 +1,11 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+java_library {
+    name: "opcamera-processor-client",
+    srcs: ["src/**/*.java"],
+    sdk_version: "current",
+    static_libs: ["opcamera-processor-aidl"],
+    installable: false,
+}
