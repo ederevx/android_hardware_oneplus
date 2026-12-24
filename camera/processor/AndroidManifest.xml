@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Copyright (C) 2026 The LineageOS Project
+  Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.lineageos.camera.opcamera"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <permission
+        android:name="org.lineageos.permission.OP_CAMERA_PROCESSOR"
+        android:protectionLevel="normal" />
+
+    <application
+        android:label="OpCameraProcessor"
+        android:defaultToDeviceProtectedStorage="true"
+        android:directBootAware="true">
+
+        <service
+            android:name=".OpCameraProcessorService"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="org.lineageos.permission.OP_CAMERA_PROCESSOR" />
+    </application>
+</manifest>
