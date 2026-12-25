@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 TOP := $(abspath ../../../../..)
-OUT ?= $(HOME)/.tmp/opcamera-client-test
+override TEST_OUT := $(HOME)/.tmp/opcamera-client-test
 JAVA_HOME := $(TOP)/prebuilts/jdk/jdk21/linux-x86
 KOTLINC := $(TOP)/external/kotlinc/bin/kotlinc
 CLIENT := ../src/org/lineageos/opcamera/client/ProcessorConnection.kt
@@ -15,9 +15,9 @@ export JAVA_HOME
 all: test
 
 test: clean
-	mkdir -p "$(OUT)"
-	"$(KOTLINC)" $(CLIENT) $(STUBS) ProcessorConnectionTest.kt -include-runtime -d "$(OUT)/client-test.jar"
-	"$(JAVA_HOME)/bin/java" -jar "$(OUT)/client-test.jar"
+	mkdir -p "$(TEST_OUT)"
+	"$(KOTLINC)" $(CLIENT) $(STUBS) ProcessorConnectionTest.kt -include-runtime -d "$(TEST_OUT)/client-test.jar"
+	"$(JAVA_HOME)/bin/java" -jar "$(TEST_OUT)/client-test.jar"
 
 clean:
-	rm -rf -- "$(OUT)"
+	rm -rf -- "$(TEST_OUT)"
