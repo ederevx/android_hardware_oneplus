@@ -1,0 +1,2 @@
+# Keep the extension library's bundled Kotlin runtime private to the library.
+rule kotlin.** org.lineageos.opcamera.internal.kotlin.@1
