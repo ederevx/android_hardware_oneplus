@@ -76,6 +76,17 @@ class ProcessorConnection(
     private val lock = Any()
     private val closed = AtomicBoolean()
 
+    // Framework callbacks can arrive after unbind or while bind is returning.
+    private val connectionExecutor = Executor { command ->
+        try {
+            workerExecutor.execute(command)
+        } catch (e: RejectedExecutionException) {
+            if (!workerExecutor.isShutdown) {
+                throw e
+            }
+        }
+    }
+
     private var callback: Callback? = null
     private var started = false
     private var registration = Registration.NONE
@@ -178,7 +189,7 @@ class ProcessorConnection(
             accepted = context.bindService(
                 createIntent(),
                 Context.BIND_AUTO_CREATE,
-                workerExecutor,
+                connectionExecutor,
                 connection
             )
         } catch (e: SecurityException) {
