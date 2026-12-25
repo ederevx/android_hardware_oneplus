@@ -29,6 +29,8 @@ java_library {
     ],
     sdk_version: "current",
 
+    jarjar_rules: "jarjar-rules.txt",
+
     static_libs: [
         "opcamera-processor-client",
     ],
