@@ -75,7 +75,14 @@ internal class ProcessorReadinessCoordinator(
             apiVersion = null
             loaderStatus = null
             failure = null
-            probe = probeFactory(bindContext)
+            probe = try {
+                probeFactory(bindContext)
+            } catch (_: RuntimeException) {
+                state = State.FAILED
+                failure = "PROBE_ERROR"
+                activeProbe = null
+                return
+            }
             activeProbe = probe
         }
 
@@ -190,14 +197,16 @@ object ProcessorReadiness {
     internal fun snapshot(): ProcessorReadinessCoordinator.Snapshot = coordinator.snapshot()
 }
 
-private class AndroidReadinessProbe(context: Context) : ReadinessProbe {
-    private val context = context.applicationContext ?: context
-    private var connection: ProcessorConnection? = null
+internal class AndroidReadinessProbe(
+    context: Context
+) : ReadinessProbe {
+    private val connection = ProcessorConnection(
+        context,
+        context.mainExecutor
+    )
 
     override fun probe(callback: ReadinessProbe.Callback) {
-        val target = ProcessorConnection(context, context.mainExecutor)
-        connection = target
-        target.probe(object : ProcessorConnection.Callback {
+        connection.probe(object : ProcessorConnection.Callback {
             override fun onResult(apiVersion: Int, loaderStatus: Int) {
                 callback.onResult(apiVersion, loaderStatus)
             }
@@ -209,7 +218,6 @@ private class AndroidReadinessProbe(context: Context) : ReadinessProbe {
     }
 
     override fun close() {
-        connection?.close()
-        connection = null
+        connection.close()
     }
 }
