@@ -22,36 +22,9 @@ import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.util.Pair
-import org.lineageos.opcamera.client.ProcessorConnection
 
 @SuppressLint("UnknownNullness")
 class OnePlusSessionProcessor : SessionProcessorImpl {
-    companion object {
-        @JvmStatic
-        fun probeProcessor(
-            context: Context,
-            callback: ProcessorConnection.Callback
-        ) {
-            val bindContext = context.applicationContext ?: context
-            val connection = ProcessorConnection(
-                bindContext,
-                bindContext.mainExecutor
-            )
-
-            connection.probe(object : ProcessorConnection.Callback {
-                override fun onResult(apiVersion: Int, loaderStatus: Int) {
-                    connection.close()
-                    callback.onResult(apiVersion, loaderStatus)
-                }
-
-                override fun onFailure(reason: String) {
-                    connection.close()
-                    callback.onFailure(reason)
-                }
-            })
-        }
-    }
-
     override fun initSession(
         cameraId: String?,
         cameraCharacteristicsMap: Map<String, CameraCharacteristics>?,
