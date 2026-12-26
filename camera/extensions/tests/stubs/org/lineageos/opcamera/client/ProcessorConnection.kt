@@ -26,9 +26,32 @@ class ProcessorConnection(context: Context, executor: Executor) {
         fun onFailure(reason: String)
     }
 
+    var closed: Boolean = false
+        private set
+
+    var bindCount: Int = 0
+        private set
+
+    init {
+        instances.add(this)
+    }
+
     fun probe(callback: Callback?) {
+        if (closed) {
+            return
+        }
+        bindCount += 1
     }
 
     fun close() {
+        closed = true
+    }
+
+    companion object {
+        val instances = mutableListOf<ProcessorConnection>()
+
+        fun reset() {
+            instances.clear()
+        }
     }
 }

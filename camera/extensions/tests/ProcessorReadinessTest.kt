@@ -18,6 +18,7 @@
 package androidx.camera.extensions.impl
 
 import android.content.Context
+import org.lineageos.opcamera.client.ProcessorConnection
 import org.lineageos.opcamera.processor.IOpCameraProcessor
 
 private const val PROXY_PACKAGE = "com.android.cameraextensions"
@@ -205,6 +206,39 @@ private fun testProbeExceptionFailsClosed() {
     check(factory.probes.single().closeCount == 1)
 }
 
+private fun testProbeFactoryExceptionFailsClosed() {
+    val coordinator = ProcessorReadinessCoordinator {
+        throw IllegalStateException("factory failed")
+    }
+
+    coordinator.start(proxyContext())
+
+    val snapshot = coordinator.snapshot()
+    check(snapshot.state == ProcessorReadinessCoordinator.State.FAILED)
+    check(snapshot.failure == "PROBE_ERROR")
+    check(snapshot.apiVersion == null)
+    check(snapshot.loaderStatus == null)
+
+    coordinator.stop()
+    check(coordinator.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+}
+
+private fun testAndroidProbeCloseBeforeProbeDoesNotBind() {
+    ProcessorConnection.reset()
+    val probe = AndroidReadinessProbe(proxyContext())
+    probe.close()
+    probe.probe(object : ReadinessProbe.Callback {
+        override fun onResult(apiVersion: Int, loaderStatus: Int) {
+        }
+
+        override fun onFailure(reason: String) {
+        }
+    })
+    val connection = ProcessorConnection.instances.single()
+    check(connection.closed)
+    check(connection.bindCount == 0)
+}
+
 private fun runCase(name: String, block: () -> Unit): Boolean {
     return try {
         block()
@@ -227,7 +261,9 @@ fun main() {
         "staleCallbackAfterStopIsIgnored" to ::testStaleCallbackAfterStopIsIgnored,
         "reinitializationAndStaleGeneration" to ::testReinitializationAndStaleGeneration,
         "lateCallbackAfterCompletionIsIgnored" to ::testLateCallbackAfterCompletionIsIgnored,
-        "probeExceptionFailsClosed" to ::testProbeExceptionFailsClosed
+        "probeExceptionFailsClosed" to ::testProbeExceptionFailsClosed,
+        "probeFactoryExceptionFailsClosed" to ::testProbeFactoryExceptionFailsClosed,
+        "androidProbeCloseBeforeProbeDoesNotBind" to ::testAndroidProbeCloseBeforeProbeDoesNotBind
     )
     var passed = 0
     var failed = 0
