@@ -25,9 +25,13 @@ import android.os.Process
 import android.util.Log
 
 class OpCameraProcessorService : Service() {
+    private val authorizer by lazy {
+        ProxyCallerAuthorizer(applicationContext)
+    }
+
     private val binder = object : IOpCameraProcessor.Stub() {
         override fun getApiVersion(): Int {
-            enforceCallingPermission(PERMISSION, "getApiVersion")
+            authorizer.enforce("getApiVersion")
             Log.i(
                 TAG,
                 "callerUid=${Binder.getCallingUid()} " +
@@ -37,18 +41,22 @@ class OpCameraProcessorService : Service() {
         }
 
         override fun getLoaderStatus(): Int {
-            enforceCallingPermission(PERMISSION, "getLoaderStatus")
-            return loader().status
+            authorizer.enforce("getLoaderStatus")
+            val nativeLoader = loader()
+            nativeLoader.start()
+            return nativeLoader.status
         }
     }
 
-    override fun onBind(intent: Intent): IBinder {
+    override fun onBind(intent: Intent): IBinder? {
+        if (intent.action != ACTION_BIND) {
+            return null
+        }
         Log.i(
             TAG,
             "bind pid=${Process.myPid()} uid=${Process.myUid()} " +
                 "is64Bit=${Process.is64Bit()} source=${applicationInfo.sourceDir}"
         )
-        loader().start()
         return binder
     }
 
@@ -57,7 +65,7 @@ class OpCameraProcessorService : Service() {
 
     private companion object {
         const val TAG = "OpCameraProcessor"
-        const val PERMISSION =
-            "org.lineageos.opcamera.processor.permission.BIND_PROCESSOR"
+        const val ACTION_BIND =
+            "org.lineageos.opcamera.processor.action.BIND"
     }
 }

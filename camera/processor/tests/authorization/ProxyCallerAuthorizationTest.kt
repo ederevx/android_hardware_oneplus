@@ -1,0 +1,292 @@
+/*
+ * Copyright (C) 2026 The LineageOS Project
+ * Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.lineageos.opcamera.processor
+
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.os.Binder
+import android.os.Process
+
+private const val PROXY_UID = 10100
+private const val PROXY_PACKAGE = "com.android.cameraextensions"
+private const val ACTION_BIND = "org.lineageos.opcamera.processor.action.BIND"
+private const val ACTION_VENDOR = "androidx.camera.extensions.action.VENDOR_ACTION"
+
+private class FakePackageManager(
+    private val proxyInfo: ApplicationInfo = ApplicationInfo().apply {
+        uid = PROXY_UID
+        flags = ApplicationInfo.FLAG_SYSTEM
+    },
+    private val packages: Array<String>? = arrayOf(PROXY_PACKAGE),
+    private val signatureResult: Int = PackageManager.SIGNATURE_MATCH,
+    private val lookupFailure: Throwable? = null
+) : PackageManager() {
+    override fun getApplicationInfo(packageName: String, flags: Int): ApplicationInfo {
+        lookupFailure?.let { throw it }
+        return proxyInfo
+    }
+
+    override fun getPackagesForUid(uid: Int): Array<String>? =
+        if (uid == proxyInfo.uid) packages else null
+
+    override fun checkSignatures(packageName: String, otherPackageName: String): Int =
+        signatureResult
+}
+
+private fun resetBinder(callingUid: Int) {
+    Binder.currentUid = callingUid
+    Binder.identityCleared = false
+    Binder.clearCount = 0
+    Binder.restoreCount = 0
+}
+
+private fun resetProcess() {
+    Process.bitness64 = true
+    Process.bitnessQueries = 0
+}
+
+private fun newService(pm: FakePackageManager): OpCameraProcessorService {
+    val app = OpCameraProcessorApplication()
+    app.packageManager = pm
+    val service = OpCameraProcessorService()
+    service.application = app
+    return service
+}
+
+private fun bindService(service: OpCameraProcessorService): IOpCameraProcessor {
+    val binder = service.onBind(Intent(ACTION_BIND))
+    check(binder != null) { "BIND action returned null binder" }
+    return binder as IOpCameraProcessor
+}
+
+private fun expectDenied(block: () -> Unit) {
+    try {
+        block()
+    } catch (_: SecurityException) {
+        return
+    }
+    error("operation was not denied")
+}
+
+private fun waitForLoaderStatus(loader: NativeLoader) {
+    val deadline = System.nanoTime() + 5_000_000_000L
+    while (loader.status == IOpCameraProcessor.STATUS_PENDING &&
+        System.nanoTime() < deadline
+    ) {
+        Thread.sleep(10)
+    }
+    check(loader.status != IOpCameraProcessor.STATUS_PENDING) {
+        "loader did not settle"
+    }
+}
+
+private fun testPolicyAllowsExactProxy() {
+    check(
+        ProxyCallerPolicy.allows(
+            callingUid = PROXY_UID,
+            expectedUid = PROXY_UID,
+            packages = arrayOf(PROXY_PACKAGE),
+            systemApplication = true,
+            platformSigned = true
+        )
+    )
+}
+
+private fun testPolicyRejectsOtherCallers() {
+    val denied = listOf(
+        Triple(10001, PROXY_UID, arrayOf(PROXY_PACKAGE)),
+        Triple(10002, PROXY_UID, arrayOf(PROXY_PACKAGE)),
+        Triple(2000, PROXY_UID, arrayOf(PROXY_PACKAGE)),
+        Triple(1000, PROXY_UID, arrayOf(PROXY_PACKAGE)),
+        Triple(PROXY_UID + 1, PROXY_UID, arrayOf(PROXY_PACKAGE)),
+        Triple(PROXY_UID, PROXY_UID, arrayOf("org.lineageos.aperture")),
+        Triple(PROXY_UID, PROXY_UID, arrayOf(PROXY_PACKAGE, "org.lineageos.aperture")),
+        Triple(PROXY_UID, PROXY_UID, emptyArray()),
+        Triple(-1, PROXY_UID, arrayOf(PROXY_PACKAGE))
+    )
+    for ((callingUid, expectedUid, packages) in denied) {
+        check(
+            !ProxyCallerPolicy.allows(
+                callingUid = callingUid,
+                expectedUid = expectedUid,
+                packages = packages,
+                systemApplication = true,
+                platformSigned = true
+            )
+        ) { "unexpected allow for $callingUid/$expectedUid/${packages?.toList()}" }
+    }
+    check(
+        !ProxyCallerPolicy.allows(
+            callingUid = PROXY_UID,
+            expectedUid = PROXY_UID,
+            packages = null,
+            systemApplication = true,
+            platformSigned = true
+        )
+    )
+    check(
+        !ProxyCallerPolicy.allows(
+            callingUid = PROXY_UID,
+            expectedUid = PROXY_UID,
+            packages = arrayOf(PROXY_PACKAGE),
+            systemApplication = false,
+            platformSigned = true
+        )
+    )
+    check(
+        !ProxyCallerPolicy.allows(
+            callingUid = PROXY_UID,
+            expectedUid = PROXY_UID,
+            packages = arrayOf(PROXY_PACKAGE),
+            systemApplication = true,
+            platformSigned = false
+        )
+    )
+}
+
+private fun testAuthorizerAllowsProxyAndRestoresIdentity() {
+    resetBinder(PROXY_UID)
+    val service = newService(FakePackageManager())
+    val binder = bindService(service)
+    check(binder.getApiVersion() == IOpCameraProcessor.API_VERSION)
+    check(Binder.clearCount == 1)
+    check(Binder.restoreCount == 1)
+    check(!Binder.identityCleared)
+}
+
+private fun testAuthorizerDeniesUnauthorizedAndRestoresIdentity() {
+    resetProcess()
+    resetBinder(10001)
+    val service = newService(FakePackageManager())
+    val binder = bindService(service)
+    Process.bitnessQueries = 0
+    expectDenied { binder.getApiVersion() }
+    check(Binder.clearCount == 1)
+    check(Binder.restoreCount == 1)
+    check(!Binder.identityCleared)
+    expectDenied { binder.getLoaderStatus() }
+    check(Process.bitnessQueries == 0)
+}
+
+private fun testAuthorizerFailuresAreClosed() {
+    resetBinder(PROXY_UID)
+    val failingLookup = newService(
+        FakePackageManager(lookupFailure = PackageManager.NameNotFoundException())
+    )
+    expectDenied { bindService(failingLookup).getApiVersion() }
+    check(Binder.restoreCount == 1)
+
+    resetBinder(PROXY_UID)
+    val wrongSignature = newService(FakePackageManager(signatureResult = -1))
+    expectDenied { bindService(wrongSignature).getApiVersion() }
+    check(Binder.restoreCount == 1)
+
+    resetBinder(PROXY_UID)
+    val wrongPackages = newService(
+        FakePackageManager(packages = arrayOf(PROXY_PACKAGE, "org.lineageos.aperture"))
+    )
+    expectDenied { bindService(wrongPackages).getApiVersion() }
+    check(Binder.restoreCount == 1)
+}
+
+private fun testOnBindRequiresBindAction() {
+    resetProcess()
+    val service = newService(FakePackageManager())
+    val loader = (service.application as OpCameraProcessorApplication).loader
+    check(service.onBind(Intent(ACTION_VENDOR)) == null)
+    check(service.onBind(Intent(ACTION_BIND)) != null)
+    Thread.sleep(100)
+    check(loader.status == IOpCameraProcessor.STATUS_PENDING)
+    check(Process.bitnessQueries == 1)
+}
+
+private fun testUnauthorizedLoaderStatusStartsNothing() {
+    resetProcess()
+    resetBinder(10001)
+    val service = newService(FakePackageManager())
+    val binder = bindService(service)
+    Process.bitnessQueries = 0
+    expectDenied { binder.getLoaderStatus() }
+    check(Process.bitnessQueries == 0)
+}
+
+private fun testAuthorizedLoaderStatusStartsOnce() {
+    resetProcess()
+    resetBinder(PROXY_UID)
+    val service = newService(FakePackageManager())
+    val binder = bindService(service)
+    Process.bitnessQueries = 0
+    check(binder.getLoaderStatus() != IOpCameraProcessor.STATUS_READY)
+    val loader = (service.application as OpCameraProcessorApplication).loader
+    waitForLoaderStatus(loader)
+    check(binder.getLoaderStatus() == IOpCameraProcessor.STATUS_WRONG_ABI)
+    check(Process.bitnessQueries == 1)
+    check(loader.status == IOpCameraProcessor.STATUS_WRONG_ABI)
+}
+
+private fun testForwardedBinderRechecksCaller() {
+    resetProcess()
+    resetBinder(PROXY_UID)
+    val service = newService(FakePackageManager())
+    val binder = bindService(service)
+    Process.bitnessQueries = 0
+    check(binder.getApiVersion() == IOpCameraProcessor.API_VERSION)
+    Binder.currentUid = 10001
+    expectDenied { binder.getLoaderStatus() }
+    check(Process.bitnessQueries == 0)
+}
+
+private fun runCase(name: String, block: () -> Unit): Boolean {
+    return try {
+        block()
+        println("PASS $name")
+        true
+    } catch (error: Throwable) {
+        println("FAIL $name: ${error.javaClass.name}: ${error.message}")
+        false
+    }
+}
+
+fun main() {
+    val cases = listOf(
+        "policyAllowsExactProxy" to ::testPolicyAllowsExactProxy,
+        "policyRejectsOtherCallers" to ::testPolicyRejectsOtherCallers,
+        "authorizerAllowsProxyAndRestoresIdentity" to ::testAuthorizerAllowsProxyAndRestoresIdentity,
+        "authorizerDeniesUnauthorizedAndRestoresIdentity" to ::testAuthorizerDeniesUnauthorizedAndRestoresIdentity,
+        "authorizerFailuresAreClosed" to ::testAuthorizerFailuresAreClosed,
+        "onBindRequiresBindAction" to ::testOnBindRequiresBindAction,
+        "unauthorizedLoaderStatusStartsNothing" to ::testUnauthorizedLoaderStatusStartsNothing,
+        "authorizedLoaderStatusStartsOnce" to ::testAuthorizedLoaderStatusStartsOnce,
+        "forwardedBinderRechecksCaller" to ::testForwardedBinderRechecksCaller
+    )
+    var passed = 0
+    var failed = 0
+    for ((name, block) in cases) {
+        if (runCase(name, block)) {
+            passed += 1
+        } else {
+            failed += 1
+        }
+    }
+    if (failed != 0) {
+        println("$failed failed")
+        kotlin.system.exitProcess(1)
+    }
+    println("$passed passed")
+}
