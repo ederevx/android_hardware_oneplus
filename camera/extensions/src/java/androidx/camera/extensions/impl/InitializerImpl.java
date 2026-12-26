@@ -36,6 +36,11 @@ public final class InitializerImpl {
         Log.i(TAG, "init package=" + (context == null ? "null" : context.getPackageName())
                 + " uid=" + Process.myUid()
                 + " is64Bit=" + Process.is64Bit());
+        try {
+            ProcessorReadiness.start(context);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Processor readiness scheduling failed", e);
+        }
         Executor callbackExecutor = chooseExecutor(executor, context);
         callbackExecutor.execute(() -> {
             if (callback != null) {
@@ -45,6 +50,7 @@ public final class InitializerImpl {
     }
 
     public static void deinit(OnExtensionsDeinitializedCallback callback, Executor executor) {
+        ProcessorReadiness.stop();
         Executor callbackExecutor = chooseExecutor(executor, null);
         callbackExecutor.execute(() -> {
             if (callback != null) {

@@ -7,9 +7,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.lineageos.opcamera.processor">
 
-    <permission
-        android:name="org.lineageos.opcamera.processor.permission.BIND_PROCESSOR"
-        android:protectionLevel="normal" />
+    <queries>
+        <package android:name="com.android.cameraextensions" />
+    </queries>
 
     <application
         android:name=".OpCameraProcessorApplication"
@@ -20,11 +20,14 @@
 
         <service
             android:name=".OpCameraProcessorService"
-            android:exported="true"
-            android:permission="org.lineageos.opcamera.processor.permission.BIND_PROCESSOR">
+            android:exported="true">
 
             <intent-filter>
                 <action android:name="org.lineageos.opcamera.processor.action.BIND" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="androidx.camera.extensions.action.VENDOR_ACTION" />
             </intent-filter>
         </service>
 
