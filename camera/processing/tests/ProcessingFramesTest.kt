@@ -55,6 +55,24 @@ private fun frameAt(base: Int): FrameSpec = FrameSpec(
 private fun frameSetOf(count: Int): FrameSetSpec =
     FrameSetSpec((0 until count).map { frameAt(it * REGION_BYTES) })
 
+private fun superPhotoFrame(base: Int): FrameSpec {
+    val width = 640
+    val height = 480
+    val y = width * height
+    val chroma = y / 4
+
+    return FrameSpec(
+        width,
+        height,
+        FrameFormat.YUV420_PLANAR,
+        listOf(
+            PlaneSpec(base, width, y),
+            PlaneSpec(base + y, width / 2, chroma),
+            PlaneSpec(base + y + chroma, width / 2, chroma)
+        )
+    )
+}
+
 private fun requestWithMetadata(metadata: ProcessingMetadata): ProcessingRequest =
     ProcessingRequest(
         FrameSetSpec(listOf(validSpec())),
@@ -855,6 +873,73 @@ private fun testCheckRequestRejectsMalformedMetadata() {
     }
 }
 
+private fun testSuperPhotoSmokeRequestIsValid() {
+    val frameBytes = 640 * 480 * 3 / 2
+    val request = ProcessingRequest(
+        FrameSetSpec(
+            listOf(
+                superPhotoFrame(0),
+                superPhotoFrame(frameBytes)
+            )
+        ),
+        superPhotoFrame(0),
+        ProcessingMetadata.EMPTY
+    )
+
+    check(
+        ProcessingLimits.checkRequest(
+            request,
+            frameBytes * 2,
+            frameBytes
+        ) == ProcessingStatus.OK
+    )
+    check(
+        ProcessingLimits.checkRequest(
+            request,
+            frameBytes * 2,
+            frameBytes - 1
+        ) == ProcessingStatus.INVALID_FRAME
+    )
+
+    val inputMemory = ByteArray(frameBytes * 2)
+    val first = FrameBuffers.of(
+        request.inputs.frames[0],
+        ByteBuffer.wrap(inputMemory)
+    )
+    val second = FrameBuffers.of(
+        request.inputs.frames[1],
+        ByteBuffer.wrap(inputMemory)
+    )
+    val output = FrameBuffers.of(
+        request.output,
+        ByteBuffer.wrap(ByteArray(frameBytes))
+    )
+    try {
+        for (buffers in listOf(first, second, output)) {
+            val planes = buffers.spec.planes
+            for (index in planes.indices) {
+                val plane = buffers.plane(index)
+                check(plane.position() == 0)
+                check(plane.limit() == planes[index].length)
+                check(plane.capacity() == planes[index].length)
+            }
+            check(buffers.plane(0).capacity() == 640 * 480)
+            check(buffers.plane(1).capacity() == 320 * 240)
+            check(buffers.plane(2).capacity() == 320 * 240)
+        }
+        check(first.spec.planes[0].offset == 0)
+        check(first.spec.planes[2].offset +
+            first.spec.planes[2].length == frameBytes)
+        check(second.spec.planes[0].offset == frameBytes)
+        check(second.spec.planes[0].offset ==
+            first.spec.planes[0].offset + frameBytes)
+    } finally {
+        first.close()
+        second.close()
+        output.close()
+    }
+}
+
 private fun runCase(name: String, block: () -> Unit): Boolean {
     return try {
         block()
@@ -897,7 +982,9 @@ fun main() {
         "checkRequestRejectsLimitsAndEmptyInputs" to
             ::testCheckRequestRejectsLimitsAndEmptyInputs,
         "checkRequestRejectsMalformedMetadata" to
-            ::testCheckRequestRejectsMalformedMetadata
+            ::testCheckRequestRejectsMalformedMetadata,
+        "superPhotoSmokeRequestIsValid" to
+            ::testSuperPhotoSmokeRequestIsValid
     )
     var passed = 0
     var failed = 0
