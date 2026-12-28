@@ -17,6 +17,7 @@
 
 #include "../jni/opcamera_loader.h"
 
+#include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <map>
