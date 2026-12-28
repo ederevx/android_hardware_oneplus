@@ -23,6 +23,10 @@ package org.lineageos.opcamera.processing
  * must make [close] idempotent.
  */
 interface FrameProcessor {
-    fun process(input: FrameBuffers, output: FrameBuffers): ProcessingStatus
+    fun process(
+        metadata: ProcessingMetadata,
+        inputs: List<FrameBuffers>,
+        output: FrameBuffers
+    ): ProcessingStatus
     fun close()
 }

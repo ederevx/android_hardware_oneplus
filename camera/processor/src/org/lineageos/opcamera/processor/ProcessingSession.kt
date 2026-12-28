@@ -27,8 +27,11 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import org.lineageos.opcamera.processing.FrameBuffers
 import org.lineageos.opcamera.processing.FrameProcessor
+import org.lineageos.opcamera.processing.FrameSetSpec
 import org.lineageos.opcamera.processing.FrameSpec
 import org.lineageos.opcamera.processing.ProcessingLimits
+import org.lineageos.opcamera.processing.ProcessingMetadata
+import org.lineageos.opcamera.processing.ProcessingRequest
 import org.lineageos.opcamera.processing.ProcessingStatus
 
 internal class ProcessingSession(
@@ -37,8 +40,9 @@ internal class ProcessingSession(
 ) : IBinder.DeathRecipient {
     private class Opened(
         val backend: FrameProcessor,
-        val input: FrameBuffers,
+        val inputs: List<FrameBuffers>,
         val output: FrameBuffers,
+        val metadata: ProcessingMetadata,
         val token: IBinder,
         val recipient: IBinder.DeathRecipient
     )
@@ -58,6 +62,23 @@ internal class ProcessingSession(
         outputSpec: FrameSpec,
         outputMemory: SharedMemory,
         clientToken: IBinder
+    ): ProcessingStatus =
+        beginRequest(
+            ProcessingRequest(
+                FrameSetSpec(listOf(inputSpec)),
+                outputSpec,
+                ProcessingMetadata.EMPTY
+            ),
+            inputMemory,
+            outputMemory,
+            clientToken
+        )
+
+    fun beginRequest(
+        request: ProcessingRequest,
+        inputMemory: SharedMemory,
+        outputMemory: SharedMemory,
+        clientToken: IBinder
     ): ProcessingStatus {
         var status = ProcessingStatus.INVALID_FRAME
         var cleanup: (() -> Unit)? = null
@@ -74,16 +95,26 @@ internal class ProcessingSession(
                 return@withLock
             }
 
-            val inputStatus = checkMemory(inputSpec, inputMemory)
-            if (inputStatus != ProcessingStatus.OK) {
-                status = inputStatus
+            val inputRegionBytes = regionBytes(inputMemory)
+            if (inputRegionBytes == null) {
+                status = ProcessingStatus.INVALID_FRAME
+                cleanup = { closeHandles(inputMemory, outputMemory) }
+                return@withLock
+            }
+            val outputRegionBytes = regionBytes(outputMemory)
+            if (outputRegionBytes == null) {
+                status = ProcessingStatus.INVALID_FRAME
                 cleanup = { closeHandles(inputMemory, outputMemory) }
                 return@withLock
             }
 
-            val outputStatus = checkMemory(outputSpec, outputMemory)
-            if (outputStatus != ProcessingStatus.OK) {
-                status = outputStatus
+            val requestStatus = ProcessingLimits.checkRequest(
+                request,
+                inputRegionBytes,
+                outputRegionBytes
+            )
+            if (requestStatus != ProcessingStatus.OK) {
+                status = requestStatus
                 cleanup = { closeHandles(inputMemory, outputMemory) }
                 return@withLock
             }
@@ -102,29 +133,37 @@ internal class ProcessingSession(
                 return@withLock
             }
 
-            val input = try {
-                FrameBuffers.map(inputSpec, inputMemory)
-            } catch (error: RuntimeException) {
-                Log.w(TAG, "input mapping failed", error)
-                status = ProcessingStatus.INVALID_FRAME
-                cleanup = {
-                    try {
-                        outputMemory.close()
-                    } finally {
-                        backend.close()
+            val inputs = ArrayList<FrameBuffers>(request.inputs.frames.size)
+            for (frame in request.inputs.frames) {
+                val buffers = try {
+                    FrameBuffers.map(frame, inputMemory)
+                } catch (error: RuntimeException) {
+                    Log.w(TAG, "input mapping failed", error)
+                    status = ProcessingStatus.INVALID_FRAME
+                    cleanup = {
+                        try {
+                            closeInputs(inputs)
+                        } finally {
+                            try {
+                                outputMemory.close()
+                            } finally {
+                                backend.close()
+                            }
+                        }
                     }
+                    return@withLock
                 }
-                return@withLock
+                inputs.add(buffers)
             }
 
             val output = try {
-                FrameBuffers.map(outputSpec, outputMemory)
+                FrameBuffers.map(request.output, outputMemory)
             } catch (error: RuntimeException) {
                 Log.w(TAG, "output mapping failed", error)
                 status = ProcessingStatus.INVALID_FRAME
                 cleanup = {
                     try {
-                        input.close()
+                        closeInputs(inputs)
                     } finally {
                         backend.close()
                     }
@@ -136,16 +175,23 @@ internal class ProcessingSession(
                 clientToken.linkToDeath(this, 0)
             } catch (_: RemoteException) {
                 status = ProcessingStatus.NOT_OPEN
-                cleanup = { closeResources(input, output, backend) }
+                cleanup = { closeResources(inputs, output, backend) }
                 return@withLock
             } catch (error: RuntimeException) {
                 Log.w(TAG, "token link failed", error)
                 status = ProcessingStatus.NOT_OPEN
-                cleanup = { closeResources(input, output, backend) }
+                cleanup = { closeResources(inputs, output, backend) }
                 return@withLock
             }
 
-            opened = Opened(backend, input, output, clientToken, this)
+            opened = Opened(
+                backend,
+                inputs.toList(),
+                output,
+                request.metadata,
+                clientToken,
+                this
+            )
             status = ProcessingStatus.OK
         }
 
@@ -159,7 +205,7 @@ internal class ProcessingSession(
             return@withLock ProcessingStatus.NOT_OPEN
         }
         try {
-            current.backend.process(current.input, current.output)
+            current.backend.process(current.metadata, current.inputs, current.output)
         } catch (error: RuntimeException) {
             Log.w(TAG, "processor failure", error)
             ProcessingStatus.BACKEND_FAILURE
@@ -207,27 +253,39 @@ internal class ProcessingSession(
         Detached(current, transitioned)
     }
 
-    private fun checkMemory(
-        spec: FrameSpec,
-        memory: SharedMemory
-    ): ProcessingStatus {
-        val regionBytes = try {
+    private fun regionBytes(memory: SharedMemory): Int? {
+        return try {
             memory.size
         } catch (error: RuntimeException) {
             Log.w(TAG, "shared memory unavailable", error)
-            return ProcessingStatus.INVALID_FRAME
+            null
         }
-        return ProcessingLimits.check(spec, regionBytes)
+    }
+
+    private fun closeInputs(inputs: List<FrameBuffers>) {
+        var failure: Throwable? = null
+        for (input in inputs) {
+            try {
+                input.close()
+            } catch (error: Throwable) {
+                if (failure == null) {
+                    failure = error
+                } else {
+                    failure.addSuppressed(error)
+                }
+            }
+        }
+        failure?.let { throw it }
     }
 
     private fun closeResources(
-        input: FrameBuffers,
+        inputs: List<FrameBuffers>,
         output: FrameBuffers,
         backend: FrameProcessor
     ) {
         try {
             try {
-                input.close()
+                closeInputs(inputs)
             } finally {
                 output.close()
             }
@@ -238,7 +296,7 @@ internal class ProcessingSession(
 
     private fun recycle(current: Opened) {
         try {
-            closeResources(current.input, current.output, current.backend)
+            closeResources(current.inputs, current.output, current.backend)
         } finally {
             onClosed()
         }
@@ -247,11 +305,11 @@ internal class ProcessingSession(
     internal companion object {
         private const val TAG = "OpCameraProcessor"
 
-        fun closeHandles(input: SharedMemory, output: SharedMemory) {
+        fun closeHandles(inputMemory: SharedMemory, outputMemory: SharedMemory) {
             try {
-                input.close()
+                inputMemory.close()
             } finally {
-                output.close()
+                outputMemory.close()
             }
         }
     }
