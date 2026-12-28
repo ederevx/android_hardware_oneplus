@@ -1,0 +1,14 @@
+/*
+ * Copyright (C) 2026 The LineageOS Project
+ * Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package androidx.camera.extensions.impl.advanced
+
+import android.view.Surface
+
+interface SurfaceOutputConfigImpl : Camera2OutputConfigImpl {
+    fun getSurface(): Surface?
+}
