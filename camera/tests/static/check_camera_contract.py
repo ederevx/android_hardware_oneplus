@@ -139,6 +139,13 @@ def main() -> int:
         'authorizer.enforce("getApiVersion")' in api_version,
         "onBind cannot start the loader; every service transaction authorizes before loading",
     )
+    require(
+        re.search(r"\.start\s*\(", on_bind) is None and
+        re.search(r"\.start\s*\(", api_version) is None and
+        "NativeLoader" not in on_bind and
+        "NativeLoader" not in api_version,
+        "getApiVersion and onBind cannot start the native loader",
+    )
 
     aidl = (root / "hardware/oneplus/camera/processor/aidl/org/lineageos/opcamera/processor/IOpCameraProcessor.aidl").read_text(encoding="utf-8")
     methods = re.findall(r"^\s*(?:int|void|boolean|String)\s+(\w+)\s*\(", aidl, re.MULTILINE)
@@ -157,6 +164,42 @@ def main() -> int:
     require(
         "return false;" in available and "return true;" not in available,
         "extension availability remains hard-disabled",
+    )
+    require(
+        re.search(
+            r"ProcessorReadiness|probeProcessor|ProcessorConnection|"
+            r"IOpCameraProcessor|NativeLoader|\bprobe\w*\s*\(",
+            available,
+        ) is None,
+        "advanced extender availability performs no readiness probe",
+    )
+    advanced_dir = (
+        root / "hardware/oneplus/camera/extensions/src/java/androidx/camera/extensions/impl/advanced"
+    )
+    creator = (advanced_dir / "AdvancedExtenderCreator.java").read_text(encoding="utf-8")
+    availability_paths = (
+        ("EXTENSION_AUTOMATIC", "AutoAdvancedExtenderImpl"),
+        ("EXTENSION_FACE_RETOUCH", "BeautyAdvancedExtenderImpl"),
+        ("EXTENSION_BOKEH", "BokehAdvancedExtenderImpl"),
+        ("EXTENSION_HDR", "HdrAdvancedExtenderImpl"),
+        ("EXTENSION_NIGHT", "NightAdvancedExtenderImpl"),
+    )
+    availability_ok = True
+    for mode, name in availability_paths:
+        subclass_path = advanced_dir / f"{name}.java"
+        subclass = subclass_path.read_text(encoding="utf-8") if subclass_path.is_file() else ""
+        if (
+            re.search(
+                rf"case\s+CameraExtensionCharacteristics\.{mode}\s*->\s*new\s+{name}\s*\(\s*\)",
+                creator,
+            ) is None or
+            f"class {name} extends BaseAdvancedExtenderImpl" not in subclass or
+            "isExtensionAvailable" in subclass
+        ):
+            availability_ok = False
+    require(
+        availability_ok and "return false;" in available and "return true;" not in available,
+        "all five extension availability paths remain hard-false",
     )
 
     permissions = ET.parse(
@@ -219,11 +262,20 @@ def main() -> int:
     initializer = (root / "hardware/oneplus/camera/extensions/src/java/androidx/camera/extensions/impl/InitializerImpl.java").read_text(encoding="utf-8")
     session = (root / "hardware/oneplus/camera/extensions/src/java/androidx/camera/extensions/impl/advanced/OnePlusSessionProcessor.kt").read_text(encoding="utf-8")
     require(
-        "ProcessorReadiness.start(context)" in initializer and
+        "ProcessorReadiness.startForInitialization(context, finish)" in initializer and
         "ProcessorReadiness.stop()" in initializer and
         "probeProcessor" not in session and
         (root / "hardware/oneplus/camera/extensions/src/java/androidx/camera/extensions/impl/ProcessorReadiness.kt").is_file(),
         "readiness is owned by InitializerImpl and no duplicate session probe helper remains",
+    )
+    init_body = extract_block(initializer, "public static void init")
+    require(
+        re.search(
+            r"\.get\s*\(|\.join\s*\(|Thread\.sleep\s*\(|CountDownLatch|\.await\s*\(",
+            init_body,
+        ) is None and
+        "ProcessorReadiness.startForInitialization(context, finish)" in init_body,
+        "InitializerImpl.init has no synchronous wait and starts asynchronous readiness",
     )
 
     advanced_src = root / "hardware/oneplus/camera/extensions/src/java/androidx/camera/extensions/impl/advanced"
@@ -450,6 +502,11 @@ def main() -> int:
         ).hexdigest() ==
         "bb4c2ae2f4d00e27182471be4c651c4f3176c395a67cda307e9a40e192480923",
         "extension Android.bp and jarjar-rules.txt keep recorded G2b hashes",
+    )
+    jarjar_rules = (root / "hardware/oneplus/camera/extensions/jarjar-rules.txt").read_text(encoding="utf-8")
+    require(
+        "rule kotlin.** org.lineageos.opcamera.internal.kotlin.@1" in jarjar_rules,
+        "extension Kotlin runtime relocation rule is present",
     )
 
     extensions_root = root / "hardware/oneplus/camera/extensions"

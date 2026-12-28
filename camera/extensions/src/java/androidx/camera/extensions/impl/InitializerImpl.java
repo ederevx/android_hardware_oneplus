@@ -21,6 +21,7 @@ import android.os.Process;
 import android.util.Log;
 
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class InitializerImpl {
     private static final String TAG = "OpCameraExtensions";
@@ -36,17 +37,28 @@ public final class InitializerImpl {
         Log.i(TAG, "init package=" + (context == null ? "null" : context.getPackageName())
                 + " uid=" + Process.myUid()
                 + " is64Bit=" + Process.is64Bit());
+        Executor callbackExecutor = chooseExecutor(executor, context);
+        AtomicBoolean dispatched = new AtomicBoolean();
+        Runnable finish = () -> {
+            if (!dispatched.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                callbackExecutor.execute(() -> {
+                    if (callback != null) {
+                        callback.onSuccess();
+                    }
+                });
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Initialization callback dispatch failed", e);
+            }
+        };
         try {
-            ProcessorReadiness.start(context);
+            ProcessorReadiness.startForInitialization(context, finish);
         } catch (RuntimeException e) {
             Log.w(TAG, "Processor readiness scheduling failed", e);
+            finish.run();
         }
-        Executor callbackExecutor = chooseExecutor(executor, context);
-        callbackExecutor.execute(() -> {
-            if (callback != null) {
-                callback.onSuccess();
-            }
-        });
     }
 
     public static void deinit(OnExtensionsDeinitializedCallback callback, Executor executor) {

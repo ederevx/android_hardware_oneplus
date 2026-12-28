@@ -18,8 +18,13 @@
 package androidx.camera.extensions.impl
 
 import android.content.Context
+import android.util.Log
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import org.lineageos.opcamera.client.ProcessorConnection
 import org.lineageos.opcamera.processor.IOpCameraProcessor
+
+private const val TAG = "OpCameraExtensions"
 
 internal interface ReadinessProbe {
     interface Callback {
@@ -32,7 +37,7 @@ internal interface ReadinessProbe {
 }
 
 internal class ProcessorReadinessCoordinator(
-    private val probeFactory: (Context) -> ReadinessProbe
+    private val probeFactory: (Context) -> ReadinessProbe?
 ) {
     enum class State {
         IDLE,
@@ -40,6 +45,19 @@ internal class ProcessorReadinessCoordinator(
         READY,
         FAILED
     }
+
+    enum class Outcome {
+        READY,
+        FAILED,
+        CANCELLED,
+        SKIPPED,
+        DEADLINE
+    }
+
+    data class Attempt(
+        val generation: Long,
+        val completion: CompletableFuture<Outcome>
+    )
 
     data class Snapshot(
         val generation: Long,
@@ -56,21 +74,27 @@ internal class ProcessorReadinessCoordinator(
     private var loaderStatus: Int? = null
     private var failure: String? = null
     private var activeProbe: ReadinessProbe? = null
+    private var activeAttempt: Attempt? = null
 
-    fun start(context: Context?) {
-        if (context == null || context.packageName != PROXY_PACKAGE) {
-            return
-        }
-        val bindContext = context.applicationContext ?: context
-
-        val probe: ReadinessProbe
-        val startedGeneration: Long
-        synchronized(lock) {
-            if (state != State.IDLE) {
-                return
+    fun start(context: Context?): Attempt {
+        val bindContext = context
+            ?.takeIf { it.packageName == PROXY_PACKAGE }
+            ?.let { it.applicationContext ?: it }
+            ?: return synchronized(lock) {
+                Attempt(
+                    generation,
+                    CompletableFuture.completedFuture(Outcome.SKIPPED)
+                )
             }
+
+        var attempt: Attempt? = null
+        var probe: ReadinessProbe? = null
+        synchronized(lock) {
+            activeAttempt?.let { return it }
+            check(state == State.IDLE)
             generation += 1
-            startedGeneration = generation
+            attempt = Attempt(generation, CompletableFuture())
+            activeAttempt = attempt
             state = State.PROBING
             apiVersion = null
             loaderStatus = null
@@ -78,48 +102,79 @@ internal class ProcessorReadinessCoordinator(
             probe = try {
                 probeFactory(bindContext)
             } catch (_: RuntimeException) {
+                null
+            }
+            if (probe == null) {
                 state = State.FAILED
                 failure = "PROBE_ERROR"
                 activeProbe = null
-                return
+            } else {
+                activeProbe = probe
             }
-            activeProbe = probe
         }
 
+        val startedAttempt = checkNotNull(attempt)
+        if (probe == null) {
+            startedAttempt.completion.complete(Outcome.FAILED)
+            return startedAttempt
+        }
+
+        val startedProbe = checkNotNull(probe)
         try {
-            probe.probe(object : ReadinessProbe.Callback {
+            startedProbe.probe(object : ReadinessProbe.Callback {
                 override fun onResult(apiVersion: Int, loaderStatus: Int) {
-                    complete(startedGeneration, probe, apiVersion, loaderStatus)
+                    complete(startedAttempt.generation, startedProbe, apiVersion, loaderStatus)
                 }
 
                 override fun onFailure(reason: String) {
-                    fail(startedGeneration, probe, reason)
+                    fail(startedAttempt.generation, startedProbe, reason)
                 }
             })
         } catch (_: RuntimeException) {
-            fail(startedGeneration, probe, "PROBE_ERROR")
+            fail(startedAttempt.generation, startedProbe, "PROBE_ERROR")
         }
+        return startedAttempt
     }
 
     fun stop() {
-        val probe = synchronized(lock) {
+        var attempt: Attempt? = null
+        var probe: ReadinessProbe? = null
+        var stoppedGeneration = 0L
+        synchronized(lock) {
+            attempt = activeAttempt
+            probe = activeProbe
             generation += 1
+            stoppedGeneration = generation
+            activeAttempt = null
+            activeProbe = null
             state = State.IDLE
             apiVersion = null
             loaderStatus = null
             failure = null
-            val current = activeProbe
-            activeProbe = null
-            current
         }
         if (probe != null) {
             closeQuietly(probe)
         }
+        attempt?.completion?.complete(Outcome.CANCELLED)
+        Log.i(
+            TAG,
+            "ready-stop generation=$stoppedGeneration activeProbe=${probe != null}"
+        )
     }
 
     fun snapshot(): Snapshot = synchronized(lock) {
         Snapshot(generation, state, apiVersion, loaderStatus, failure)
     }
+
+    internal fun observeInitialization(
+        attempt: Attempt,
+        waitMillis: Long
+    ): CompletableFuture<Outcome> =
+        attempt.completion.thenApply { it }.completeOnTimeout(
+            Outcome.DEADLINE,
+            waitMillis,
+            TimeUnit.MILLISECONDS
+        )
 
     private fun complete(
         startedGeneration: Long,
@@ -127,10 +182,16 @@ internal class ProcessorReadinessCoordinator(
         apiVersion: Int,
         loaderStatus: Int
     ) {
+        var attempt: Attempt? = null
+        var outcome: Outcome? = null
         synchronized(lock) {
             if (generation != startedGeneration ||
                 activeProbe !== probe
             ) {
+                return
+            }
+            val currentAttempt = activeAttempt
+            if (currentAttempt == null || currentAttempt.generation != startedGeneration) {
                 return
             }
             activeProbe = null
@@ -139,12 +200,23 @@ internal class ProcessorReadinessCoordinator(
             if (loaderStatus == IOpCameraProcessor.STATUS_READY) {
                 state = State.READY
                 failure = null
+                outcome = Outcome.READY
             } else {
                 state = State.FAILED
                 failure = "LOADER_STATUS_$loaderStatus"
+                outcome = Outcome.FAILED
             }
+            attempt = currentAttempt
         }
         closeQuietly(probe)
+        val completedAttempt = checkNotNull(attempt)
+        val finalOutcome = checkNotNull(outcome)
+        Log.i(
+            TAG,
+            "ready-result generation=${completedAttempt.generation}" +
+                " apiVersion=$apiVersion loaderStatus=$loaderStatus outcome=$finalOutcome"
+        )
+        completedAttempt.completion.complete(finalOutcome)
     }
 
     private fun fail(
@@ -152,10 +224,15 @@ internal class ProcessorReadinessCoordinator(
         probe: ReadinessProbe,
         reason: String
     ) {
+        var attempt: Attempt? = null
         synchronized(lock) {
             if (generation != startedGeneration ||
                 activeProbe !== probe
             ) {
+                return
+            }
+            val currentAttempt = activeAttempt
+            if (currentAttempt == null || currentAttempt.generation != startedGeneration) {
                 return
             }
             activeProbe = null
@@ -163,8 +240,12 @@ internal class ProcessorReadinessCoordinator(
             apiVersion = null
             loaderStatus = null
             failure = reason
+            attempt = currentAttempt
         }
         closeQuietly(probe)
+        val failedAttempt = checkNotNull(attempt)
+        Log.i(TAG, "ready-failure generation=${failedAttempt.generation} reason=$reason")
+        failedAttempt.completion.complete(Outcome.FAILED)
     }
 
     private fun closeQuietly(probe: ReadinessProbe) {
@@ -180,6 +261,9 @@ internal class ProcessorReadinessCoordinator(
 }
 
 object ProcessorReadiness {
+    // Bounded wait below the framework's 1000 ms extension initialization timeout.
+    private const val INIT_WAIT_MILLIS = 500L
+
     private val coordinator = ProcessorReadinessCoordinator { context ->
         AndroidReadinessProbe(context)
     }
@@ -192,6 +276,21 @@ object ProcessorReadiness {
     @JvmStatic
     fun stop() {
         coordinator.stop()
+    }
+
+    @JvmStatic
+    fun startForInitialization(context: Context?, completion: Runnable) {
+        val attempt = coordinator.start(context)
+        Log.i(TAG, "ready-start generation=${attempt.generation}")
+        coordinator.observeInitialization(attempt, INIT_WAIT_MILLIS)
+            .whenComplete { outcome, exception ->
+                Log.i(
+                    TAG,
+                    "ready-init-release generation=${attempt.generation}" +
+                        " outcome=$outcome exception=$exception"
+                )
+                completion.run()
+            }
     }
 
     internal fun snapshot(): ProcessorReadinessCoordinator.Snapshot = coordinator.snapshot()
