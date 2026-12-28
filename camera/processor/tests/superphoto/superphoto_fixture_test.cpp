@@ -20,12 +20,13 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <initializer_list>
 #include <iostream>
 
 namespace {
 
-constexpr uint32_t kSyntheticInput0 = 0x10000000u;
-constexpr uint32_t kSyntheticInput1 = 0x20000000u;
+constexpr uint32_t kSyntheticWorking0 = 0x10000000u;
+constexpr uint32_t kSyntheticWorking1 = 0x20000000u;
 constexpr uint32_t kSyntheticOutput = 0x30000000u;
 constexpr uint32_t kSyntheticRecord0 = 0x40000000u;
 constexpr uint32_t kSyntheticRecord1 = 0x50000000u;
@@ -58,8 +59,8 @@ bool PrepareHostFixture(opcamera::SuperPhotoFixture &fixture) {
         return false;
     }
     return fixture.BuildAbi(
-            SyntheticPointer(kSyntheticInput0),
-            SyntheticPointer(kSyntheticInput1),
+            SyntheticPointer(kSyntheticWorking0),
+            SyntheticPointer(kSyntheticWorking1),
             SyntheticPointer(kSyntheticOutput),
             SyntheticPointer(kSyntheticRecord0),
             SyntheticPointer(kSyntheticRecord1));
@@ -112,7 +113,7 @@ int FakeSuperPhoto(void *context, void *descriptor,
 int RunFake(opcamera::SuperPhotoFixture &fixture,
             FakeCall &call) {
     call.output_data = fixture.OutputBuffer().Data();
-    call.input0_data = fixture.InputBuffer(0).Data();
+    call.input0_data = fixture.WorkingInputBuffer(0).Data();
     return FakeSuperPhoto(fixture.Context(),
                           fixture.Descriptor(),
                           fixture.Argument(), &call);
@@ -157,11 +158,11 @@ void BuildsInputFrameRecords() {
             record0 != record1 &&
             fixture.InputRecord(0).Size() == 0x10 &&
             fixture.InputRecord(1).Size() == 0x10 &&
-            ReadWord(record0, 0x0) == kSyntheticInput0 &&
+            ReadWord(record0, 0x0) == kSyntheticWorking0 &&
             ReadWord(record0, 0x4) == 0 &&
             ReadWord(record0, 0x8) == 640 &&
             ReadWord(record0, 0xc) == 480 &&
-            ReadWord(record1, 0x0) == kSyntheticInput1 &&
+            ReadWord(record1, 0x0) == kSyntheticWorking1 &&
             ReadWord(record1, 0x4) == 0 &&
             ReadWord(record1, 0x8) == 640 &&
             ReadWord(record1, 0xc) == 480;
@@ -262,8 +263,8 @@ void RejectsUnrepresentableAddress() {
 void RejectsInvalidFrameRecordAddresses() {
     opcamera::SuperPhotoFixture fixture;
     const bool prepared = fixture.PrepareBuffers();
-    const void *input0 = SyntheticPointer(kSyntheticInput0);
-    const void *input1 = SyntheticPointer(kSyntheticInput1);
+    const void *input0 = SyntheticPointer(kSyntheticWorking0);
+    const void *input1 = SyntheticPointer(kSyntheticWorking1);
     const void *output = SyntheticPointer(kSyntheticOutput);
     const void *record0 = SyntheticPointer(kSyntheticRecord0);
     const void *record1 = SyntheticPointer(kSyntheticRecord1);
@@ -307,6 +308,10 @@ void ProducesDeterministicPlanarFrames() {
     }
     const uint8_t *input0 = first.InputBuffer(0).Data();
     const uint8_t *input1 = first.InputBuffer(1).Data();
+    const uint8_t *working0 =
+            first.WorkingInputBuffer(0).Data();
+    const uint8_t *working1 =
+            first.WorkingInputBuffer(1).Data();
     const uint8_t *output = first.OutputBuffer().Data();
     bool outputFilled = true;
     for (size_t index = 0;
@@ -330,6 +335,17 @@ void ProducesDeterministicPlanarFrames() {
                     opcamera::SuperPhotoFixture::kFrameBytes &&
             first.InputBuffer(1).Size() ==
                     opcamera::SuperPhotoFixture::kFrameBytes &&
+            working0 != nullptr && working1 != nullptr &&
+            working0 != input0 && working1 != input1 &&
+            working0 != working1 &&
+            first.WorkingInputBuffer(0).Size() ==
+                    opcamera::SuperPhotoFixture::kFrameBytes &&
+            first.WorkingInputBuffer(1).Size() ==
+                    opcamera::SuperPhotoFixture::kFrameBytes &&
+            memcmp(working0, input0,
+                   opcamera::SuperPhotoFixture::kFrameBytes) == 0 &&
+            memcmp(working1, input1,
+                   opcamera::SuperPhotoFixture::kFrameBytes) == 0 &&
             input0[0] == 16 &&
             input0[1] == 17 &&
             input0[opcamera::SuperPhotoFixture::kWidth] == 17 &&
@@ -380,15 +396,24 @@ void DetectsUnchangedOutput() {
 }
 
 void DetectsInputMutation() {
-    opcamera::SuperPhotoFixture fixture;
-    const bool prepared = PrepareHostFixture(fixture);
-    FakeCall call;
-    call.output_write_bytes = 8;
-    call.input_mutate_offset = 0;
-    const int status = RunFake(fixture, call);
-    const int code = fixture.Report(status);
-    ExpectCase("DetectsInputMutation",
-               prepared && call.layout_ok && code == 12);
+    bool ok = true;
+    for (size_t frame = 0;
+         frame < opcamera::SuperPhotoFixture::kFrames;
+         ++frame) {
+        opcamera::SuperPhotoFixture fixture;
+        const bool prepared = PrepareHostFixture(fixture);
+        if (!prepared) {
+            ok = false;
+            continue;
+        }
+        FakeCall call;
+        call.output_write_bytes = 8;
+        const int status = RunFake(fixture, call);
+        fixture.InputBuffer(frame).Data()[0] ^= 0x01u;
+        const int code = fixture.Report(status);
+        ok = ok && call.layout_ok && status == 0 && code == 12;
+    }
+    ExpectCase("DetectsInputMutation", ok);
 }
 
 void DetectsPaddingDamage() {
@@ -448,29 +473,180 @@ void AcceptsChangedOutput() {
                prepared && call.layout_ok && code == 0);
 }
 
+void AcceptsWorkingInputMutation() {
+    opcamera::SuperPhotoFixture fixture;
+    const bool prepared = PrepareHostFixture(fixture);
+    FakeCall call;
+    call.output_write_bytes = 8;
+    call.input_mutate_offset = 0;
+    const int status = RunFake(fixture, call);
+    uint8_t *working0 = fixture.WorkingInputBuffer(0).Data();
+    uint8_t *working1 = fixture.WorkingInputBuffer(1).Data();
+    if (!prepared || working0 == nullptr || working1 == nullptr) {
+        ExpectCase("AcceptsWorkingInputMutation", false);
+        return;
+    }
+    const size_t kYBytes = opcamera::SuperPhotoFixture::kYBytes;
+    const size_t kChromaBytes =
+            opcamera::SuperPhotoFixture::kChromaBytes;
+    working0[kYBytes] ^= 0x01u;
+    working0[kYBytes + kChromaBytes] ^= 0x01u;
+    working1[0] ^= 0x01u;
+    working1[kYBytes] ^= 0x01u;
+    working1[kYBytes + kChromaBytes] ^= 0x01u;
+    const opcamera::InputObservation first =
+            fixture.ObserveInput(0);
+    const opcamera::InputObservation second =
+            fixture.ObserveInput(1);
+    const int code = fixture.Report(status);
+    const bool ok =
+            prepared && call.layout_ok && status == 0 && code == 0 &&
+            !first.source_mutated && !second.source_mutated &&
+            first.record_intact && second.record_intact &&
+            first.working_changes.y == 1 &&
+            first.working_changes.u == 1 &&
+            first.working_changes.v == 1 &&
+            first.working_changes.Total() == 3 &&
+            second.working_changes.y == 1 &&
+            second.working_changes.u == 1 &&
+            second.working_changes.v == 1 &&
+            second.working_changes.Total() == 3 &&
+            memcmp(fixture.InputBuffer(0).Data(), working0,
+                   opcamera::SuperPhotoFixture::kFrameBytes) != 0 &&
+            memcmp(fixture.InputBuffer(1).Data(), working1,
+                   opcamera::SuperPhotoFixture::kFrameBytes) != 0;
+    ExpectCase("AcceptsWorkingInputMutation", ok);
+}
+
+void DetectsWorkingPaddingDamage() {
+    const long page_value = sysconf(_SC_PAGESIZE);
+    bool ok = page_value > 0;
+    for (size_t frame = 0;
+         frame < opcamera::SuperPhotoFixture::kFrames;
+         ++frame) {
+        opcamera::SuperPhotoFixture fixture;
+        const bool prepared = PrepareHostFixture(fixture);
+        if (!prepared || page_value <= 0) {
+            ok = false;
+            continue;
+        }
+        FakeCall call;
+        call.output_write_bytes = 8;
+        const int status = RunFake(fixture, call);
+        const size_t page = static_cast<size_t>(page_value);
+        const size_t rounded =
+                ((opcamera::SuperPhotoFixture::kFrameBytes +
+                  page - 1) / page) * page;
+        const size_t slack =
+                rounded - opcamera::SuperPhotoFixture::kFrameBytes;
+        if (slack == 0) {
+            ok = false;
+            continue;
+        }
+        fixture.WorkingInputBuffer(frame).Data()[-1] ^= 0x01u;
+        const int code = fixture.Report(status);
+        ok = ok && call.layout_ok && code == 12;
+    }
+    ExpectCase("DetectsWorkingPaddingDamage", ok);
+}
+
+void ReportsOutputEquality() {
+    bool ok = true;
+    for (size_t source = 0;
+         source < opcamera::SuperPhotoFixture::kFrames;
+         ++source) {
+        opcamera::SuperPhotoFixture fixture;
+        const bool prepared = PrepareHostFixture(fixture);
+        if (!prepared) {
+            ok = false;
+            continue;
+        }
+        FakeCall call;
+        const int status = RunFake(fixture, call);
+        uint8_t *working0 = fixture.WorkingInputBuffer(0).Data();
+        uint8_t *working1 = fixture.WorkingInputBuffer(1).Data();
+        if (working0 == nullptr || working1 == nullptr) {
+            ok = false;
+            continue;
+        }
+        working0[0] ^= 0x01u;
+        working1[0] ^= 0x01u;
+        memcpy(fixture.OutputBuffer().Data(),
+               fixture.InputBuffer(source).Data(),
+               opcamera::SuperPhotoFixture::kFrameBytes);
+        const opcamera::InputObservation first =
+                fixture.ObserveInput(0);
+        const opcamera::InputObservation second =
+                fixture.ObserveInput(1);
+        const int code = fixture.Report(status);
+        const bool expect0 = source == 0;
+        const bool expect1 = source == 1;
+        ok = ok && call.layout_ok && status == 0 && code == 0 &&
+             first.output_equals_source == expect0 &&
+             second.output_equals_source == expect1 &&
+             !first.source_mutated && !second.source_mutated &&
+             first.record_intact && second.record_intact;
+    }
+    ExpectCase("ReportsOutputEquality", ok);
+}
+
+void DetectsInputRecordMutation() {
+    opcamera::SuperPhotoFixture fixture;
+    const bool prepared = PrepareHostFixture(fixture);
+    if (!prepared) {
+        ExpectCase("DetectsInputRecordMutation", false);
+        return;
+    }
+    FakeCall call;
+    call.output_write_bytes = 8;
+    const int status = RunFake(fixture, call);
+    fixture.InputRecord(0).Data()[0x4] ^= 0x01u;
+    const opcamera::InputObservation first =
+            fixture.ObserveInput(0);
+    const opcamera::InputObservation second =
+            fixture.ObserveInput(1);
+    const int code = fixture.Report(status);
+    const bool ok =
+            call.layout_ok && status == 0 && code == 12 &&
+            fixture.InputRecord(0).PaddingIntact() &&
+            fixture.InputRecord(1).PaddingIntact() &&
+            !first.record_intact && second.record_intact &&
+            !first.source_mutated && !second.source_mutated;
+    ExpectCase("DetectsInputRecordMutation", ok);
+}
+
 }  // namespace
 
 int main() {
-    BuildsTwoFrameContext();
-    BuildsInputFrameRecords();
-    BuildsDistinctOutputDescriptor();
-    BuildsNonNullArgumentStorage();
-    LeavesUnknownWordsZero();
-    RejectsOutOfRangeWrite();
-    RejectsUnrepresentableAddress();
-    RejectsInvalidFrameRecordAddresses();
-    ProducesDeterministicPlanarFrames();
-    ReportsNonzeroReturn();
-    DetectsUnchangedOutput();
-    DetectsInputMutation();
-    DetectsPaddingDamage();
-    DetectsFrameRecordPaddingDamage();
-    AcceptsChangedOutput();
+    const std::initializer_list<void (*)()> tests = {
+            BuildsTwoFrameContext,
+            BuildsInputFrameRecords,
+            BuildsDistinctOutputDescriptor,
+            BuildsNonNullArgumentStorage,
+            LeavesUnknownWordsZero,
+            RejectsOutOfRangeWrite,
+            RejectsUnrepresentableAddress,
+            RejectsInvalidFrameRecordAddresses,
+            ProducesDeterministicPlanarFrames,
+            ReportsNonzeroReturn,
+            DetectsUnchangedOutput,
+            DetectsInputMutation,
+            DetectsPaddingDamage,
+            DetectsFrameRecordPaddingDamage,
+            AcceptsChangedOutput,
+            AcceptsWorkingInputMutation,
+            DetectsWorkingPaddingDamage,
+            ReportsOutputEquality,
+            DetectsInputRecordMutation,
+    };
+    for (void (*test)() : tests) {
+        test();
+    }
 
     if (failures != 0) {
         std::cerr << failures << " failed\n";
         return 1;
     }
-    std::cout << "15 passed\n";
+    std::cout << tests.size() << " passed\n";
     return 0;
 }
