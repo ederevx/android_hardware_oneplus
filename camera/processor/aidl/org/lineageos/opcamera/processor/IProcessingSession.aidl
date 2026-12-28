@@ -27,7 +27,7 @@ interface IProcessingSession {
     const int API_VERSION = 2;
 
     int begin(in FrameSpec inputSpec, in SharedMemory inputMemory, in FrameSpec outputSpec, in SharedMemory outputMemory, in IBinder clientToken);
-    int beginRequest(in ProcessingRequest request, in SharedMemory inputMemory, in SharedMemory outputMemory, in IBinder clientToken);
     int process();
     void close();
+    int beginRequest(in ProcessingRequest request, in SharedMemory inputMemory, in SharedMemory outputMemory, in IBinder clientToken);
 }

@@ -378,9 +378,9 @@ def main() -> int:
         "int begin(in FrameSpec inputSpec, in SharedMemory inputMemory, "
         "in FrameSpec outputSpec, in SharedMemory outputMemory, "
         "in IBinder clientToken); "
+        "int process(); void close(); "
         "int beginRequest(in ProcessingRequest request, in SharedMemory inputMemory, "
-        "in SharedMemory outputMemory, in IBinder clientToken); "
-        "int process(); void close();"
+        "in SharedMemory outputMemory, in IBinder clientToken);"
     )
     frame_spec_aidl = (
         root / "hardware/oneplus/camera/processor/aidl/org/lineageos/opcamera/processing/FrameSpec.aidl"
@@ -409,7 +409,7 @@ def main() -> int:
         ) is not None and
         re.search(r"^\s*parcelable\s+PlaneSpec\s*;", plane_spec_code, re.MULTILINE) is not None and
         re.search(r"\blong\b|byte\s*\[\s*\]", session_code) is None,
-        "IProcessingSession matches the exact beginRequest/process/close contract and parcelables are declared",
+        "IProcessingSession keeps begin/process/close order and appends beginRequest, and parcelables are declared",
     )
 
     processing_aidl_dir = (
