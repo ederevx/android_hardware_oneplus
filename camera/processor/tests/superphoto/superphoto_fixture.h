@@ -32,7 +32,11 @@ constexpr size_t kContextBytes = 0xb000;
 constexpr size_t kFrameCountOffset = 0xa4;
 constexpr size_t kFramePointersOffset = 0xac;
 constexpr size_t kParameterOffset = 0x1bc;
-constexpr size_t kBufferArgumentOffset = 0xacf4;
+constexpr size_t kModeOffset = 0xacf4;
+constexpr size_t kFrameRecordBytes = 0x10;
+constexpr size_t kFrameDataOffset = 0x00;
+constexpr size_t kGeometry0Offset = 0x08;
+constexpr size_t kGeometry1Offset = 0x0c;
 constexpr size_t kDescriptorBytes = 0x100;
 constexpr size_t kArgumentBytes = 0x100;
 constexpr uint8_t kOutputFill = 0xa5;
@@ -84,6 +88,17 @@ struct SuperPhotoFixture {
     static_assert(kWidth % 2 == 0, "width must be even");
     static_assert(kHeight % 2 == 0, "height must be even");
     static_assert(kFrames > 0, "frame count must be positive");
+    static_assert(kFrames == 2,
+                  "The diagnostic fixture owns two input records");
+    static_assert(kGeometry1Offset + sizeof(uint32_t) <=
+                          kFrameRecordBytes,
+                  "geometry must fit in a frame record");
+    static_assert(kFrameRecordBytes <= kDescriptorBytes,
+                  "frame record must fit in descriptor storage");
+    static_assert(kFramePointersOffset +
+                          kFrames * sizeof(uint32_t) <=
+                          kContextBytes,
+                  "frame pointers must fit in context");
     static_assert(kFormat == 0x23, "fixture must use G2e YUV420_PLANAR");
     static_assert(kYStride * kHeight == kYBytes,
                   "Y plane size must match dimensions");
@@ -104,7 +119,9 @@ struct SuperPhotoFixture {
     bool PrepareBuffers();
     bool BuildAbi(const void *input0,
                   const void *input1,
-                  const void *output);
+                  const void *output,
+                  const void *record0,
+                  const void *record1);
 
     void *Context() const;
     void *Descriptor() const;
@@ -116,6 +133,7 @@ struct SuperPhotoFixture {
     uint32_t OutputChecksum() const;
 
     const GuardedBuffer &InputBuffer(size_t index) const;
+    const GuardedBuffer &InputRecord(size_t index) const;
     const GuardedBuffer &OutputBuffer() const;
     const GuardedBuffer &ContextBuffer() const;
     const GuardedBuffer &DescriptorBuffer() const;
@@ -125,6 +143,8 @@ struct SuperPhotoFixture {
 
   private:
     void GenerateFrame(uint8_t *frame, size_t index) const;
+    bool WriteFrameRecord(GuardedBuffer &record,
+                          const void *pixels);
 
     GuardedBuffer input0_;
     GuardedBuffer input1_;
@@ -132,6 +152,7 @@ struct SuperPhotoFixture {
     GuardedBuffer context_;
     GuardedBuffer descriptor_;
     GuardedBuffer argument_;
+    GuardedBuffer input_records_[kFrames];
     uint32_t input0_checksum_ = 0;
     uint32_t input1_checksum_ = 0;
     bool prepared_ = false;

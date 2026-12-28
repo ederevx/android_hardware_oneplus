@@ -185,7 +185,9 @@ bool SuperPhotoFixture::PrepareBuffers() {
         !output_.Allocate(kOutputBytes) ||
         !context_.Allocate(kContextBytes) ||
         !descriptor_.Allocate(kDescriptorBytes) ||
-        !argument_.Allocate(kArgumentBytes)) {
+        !argument_.Allocate(kArgumentBytes) ||
+        !input_records_[0].Allocate(kFrameRecordBytes) ||
+        !input_records_[1].Allocate(kFrameRecordBytes)) {
         return false;
     }
 
@@ -202,36 +204,60 @@ bool SuperPhotoFixture::PrepareBuffers() {
     return true;
 }
 
+bool SuperPhotoFixture::WriteFrameRecord(GuardedBuffer &record,
+                                         const void *pixels) {
+    if (record.Data() == nullptr ||
+        record.Size() < kFrameRecordBytes) {
+        return false;
+    }
+
+    uint8_t *data = record.Data();
+    memset(data, 0, kFrameRecordBytes);
+    return WritePointer(data, kFrameRecordBytes,
+                        kFrameDataOffset, pixels) &&
+           WriteWord(data, kFrameRecordBytes,
+                     kGeometry0Offset,
+                     static_cast<uint32_t>(kWidth)) &&
+           WriteWord(data, kFrameRecordBytes,
+                     kGeometry1Offset,
+                     static_cast<uint32_t>(kHeight));
+}
+
 bool SuperPhotoFixture::BuildAbi(const void *input0,
                                  const void *input1,
-                                 const void *output) {
+                                 const void *output,
+                                 const void *record0,
+                                 const void *record1) {
     if (context_.Size() < kContextBytes ||
         descriptor_.Size() < kDescriptorBytes ||
         argument_.Size() < kArgumentBytes) {
         return false;
     }
+    if (record0 == nullptr || record1 == nullptr ||
+        record0 == record1) {
+        return false;
+    }
 
     uint8_t *context = context_.Data();
-    uint8_t *descriptor = descriptor_.Data();
     uint8_t *argument = argument_.Data();
     memset(context, 0, kContextBytes);
-    memset(descriptor, 0, kDescriptorBytes);
     memset(argument, 0, kArgumentBytes);
 
-    if (!WriteWord(context, kContextBytes,
+    if (!WriteFrameRecord(input_records_[0], input0) ||
+        !WriteFrameRecord(input_records_[1], input1) ||
+        !WriteFrameRecord(descriptor_, output) ||
+        !WriteWord(context, kContextBytes,
                    kFrameCountOffset,
                    static_cast<uint32_t>(kFrames)) ||
         !WritePointer(context, kContextBytes,
-                      kFramePointersOffset, input0) ||
+                      kFramePointersOffset, record0) ||
         !WritePointer(context, kContextBytes,
                       kFramePointersOffset + sizeof(uint32_t),
-                      input1) ||
+                      record1) ||
         !WriteWord(context, kContextBytes,
                    kParameterOffset, 0) ||
         !WriteWord(context, kContextBytes,
-                   kBufferArgumentOffset, 0) ||
-        !WritePointer(descriptor, kDescriptorBytes,
-                      0, output) ||
+                   kModeOffset, 0) ||
         !WritePointer(argument, kArgumentBytes,
                       0, output)) {
         return false;
@@ -243,7 +269,9 @@ bool SuperPhotoFixture::Prepare() {
     if (!PrepareBuffers()) {
         return false;
     }
-    return BuildAbi(input0_.Data(), input1_.Data(), output_.Data());
+    return BuildAbi(input0_.Data(), input1_.Data(), output_.Data(),
+                    input_records_[0].Data(),
+                    input_records_[1].Data());
 }
 
 void *SuperPhotoFixture::Context() const {
@@ -261,10 +289,10 @@ void *SuperPhotoFixture::Argument() const {
 uint32_t SuperPhotoFixture::BufferArgument() const {
     uint32_t value = 0;
     if (context_.Data() == nullptr ||
-        kBufferArgumentOffset + sizeof(value) > kContextBytes) {
+        kModeOffset + sizeof(value) > kContextBytes) {
         return value;
     }
-    memcpy(&value, context_.Data() + kBufferArgumentOffset,
+    memcpy(&value, context_.Data() + kModeOffset,
            sizeof(value));
     return value;
 }
@@ -284,6 +312,11 @@ uint32_t SuperPhotoFixture::OutputChecksum() const {
 const GuardedBuffer &SuperPhotoFixture::InputBuffer(
         size_t index) const {
     return index == 0 ? input0_ : input1_;
+}
+
+const GuardedBuffer &SuperPhotoFixture::InputRecord(
+        size_t index) const {
+    return index == 0 ? input_records_[0] : input_records_[1];
 }
 
 const GuardedBuffer &SuperPhotoFixture::OutputBuffer() const {
@@ -332,7 +365,9 @@ int SuperPhotoFixture::Report(int status) {
             output_.PaddingIntact() &&
             context_.PaddingIntact() &&
             descriptor_.PaddingIntact() &&
-            argument_.PaddingIntact();
+            argument_.PaddingIntact() &&
+            input_records_[0].PaddingIntact() &&
+            input_records_[1].PaddingIntact();
 
     printf("SUPERPHOTO OUTPUT changed=%zu y=%zu u=%zu v=%zu\n",
            changed, y_changed, u_changed, v_changed);
