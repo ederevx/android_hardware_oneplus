@@ -21,6 +21,7 @@ package org.lineageos.opcamera.processor
 import android.os.IBinder
 import android.os.SharedMemory
 import org.lineageos.opcamera.processing.FrameSpec
+import org.lineageos.opcamera.processing.ProcessingRequest
 
 internal class ProcessingSessionBinder(
     private val authorizer: ProxyCallerAuthorizer,
@@ -52,6 +53,26 @@ internal class ProcessingSessionBinder(
             inputSpec,
             inputMemory,
             outputSpec,
+            outputMemory,
+            clientToken
+        ).code
+    }
+
+    override fun beginRequest(
+        request: ProcessingRequest,
+        inputMemory: SharedMemory,
+        outputMemory: SharedMemory,
+        clientToken: IBinder
+    ): Int {
+        try {
+            authorizer.enforce("beginRequest")
+        } catch (error: SecurityException) {
+            ProcessingSession.closeHandles(inputMemory, outputMemory)
+            throw error
+        }
+        return session.beginRequest(
+            request,
+            inputMemory,
             outputMemory,
             clientToken
         ).code

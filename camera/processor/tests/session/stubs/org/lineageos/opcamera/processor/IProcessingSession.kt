@@ -22,12 +22,24 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.SharedMemory
 import org.lineageos.opcamera.processing.FrameSpec
+import org.lineageos.opcamera.processing.ProcessingRequest
 
 interface IProcessingSession {
+    companion object {
+        const val API_VERSION = 2
+    }
+
     fun begin(
         inputSpec: FrameSpec,
         inputMemory: SharedMemory,
         outputSpec: FrameSpec,
+        outputMemory: SharedMemory,
+        clientToken: IBinder
+    ): Int
+
+    fun beginRequest(
+        request: ProcessingRequest,
+        inputMemory: SharedMemory,
         outputMemory: SharedMemory,
         clientToken: IBinder
     ): Int

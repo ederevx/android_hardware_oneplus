@@ -374,9 +374,13 @@ def main() -> int:
     )
     normalized_session = " ".join(session_match.group(1).split()) if session_match else ""
     expected_session = (
+        "const int API_VERSION = 2; "
         "int begin(in FrameSpec inputSpec, in SharedMemory inputMemory, "
         "in FrameSpec outputSpec, in SharedMemory outputMemory, "
-        "in IBinder clientToken); int process(); void close();"
+        "in IBinder clientToken); "
+        "int beginRequest(in ProcessingRequest request, in SharedMemory inputMemory, "
+        "in SharedMemory outputMemory, in IBinder clientToken); "
+        "int process(); void close();"
     )
     frame_spec_aidl = (
         root / "hardware/oneplus/camera/processor/aidl/org/lineageos/opcamera/processing/FrameSpec.aidl"
@@ -391,6 +395,7 @@ def main() -> int:
         "import android.os.IBinder;" in session_code and
         "import android.os.SharedMemory;" in session_code and
         "import org.lineageos.opcamera.processing.FrameSpec;" in session_code and
+        "import org.lineageos.opcamera.processing.ProcessingRequest;" in session_code and
         re.search(
             r"^\s*package\s+org\.lineageos\.opcamera\.processing\s*;",
             frame_spec_code,
@@ -404,7 +409,65 @@ def main() -> int:
         ) is not None and
         re.search(r"^\s*parcelable\s+PlaneSpec\s*;", plane_spec_code, re.MULTILINE) is not None and
         re.search(r"\blong\b|byte\s*\[\s*\]", session_code) is None,
-        "IProcessingSession matches the exact begin/process/close contract and parcelables are declared",
+        "IProcessingSession matches the exact beginRequest/process/close contract and parcelables are declared",
+    )
+
+    processing_aidl_dir = (
+        root / "hardware/oneplus/camera/processor/aidl/org/lineageos/opcamera/processing"
+    )
+    new_parcelables = ("FrameSetSpec", "MetadataEntry", "ProcessingMetadata", "ProcessingRequest")
+    new_parcelable_ok = True
+    for name in new_parcelables:
+        path = processing_aidl_dir / f"{name}.aidl"
+        if not path.is_file():
+            new_parcelable_ok = False
+            continue
+        code = strip_comments(path.read_text(encoding="utf-8"))
+        if (
+            re.search(
+                r"^\s*package\s+org\.lineageos\.opcamera\.processing\s*;",
+                code,
+                re.MULTILINE,
+            ) is None or
+            re.search(rf"^\s*parcelable\s+{name}\s*;", code, re.MULTILINE) is None
+        ):
+            new_parcelable_ok = False
+    require(
+        new_parcelable_ok,
+        "new processing parcelable AIDL declarations are present",
+    )
+
+    processing_limits = (
+        root / "hardware/oneplus/camera/processing/src/org/lineageos/opcamera/processing/ProcessingLimits.kt"
+    ).read_text(encoding="utf-8")
+    require(
+        all(token in processing_limits for token in (
+            "const val MAX_INPUT_FRAMES = 4",
+            "const val MAX_METADATA_ENTRIES = 8",
+            "const val MAX_METADATA_INTS = 64",
+            "const val MAX_METADATA_TOTAL_INTS = 128",
+            "fun checkRequest(",
+        )),
+        "ProcessingLimits defines bounded multi-frame and metadata limits",
+    )
+
+    frame_format_code = strip_comments(
+        (
+            root / "hardware/oneplus/camera/processing/src/org/lineageos/opcamera/processing/FrameFormat.kt"
+        ).read_text(encoding="utf-8")
+    )
+    format_match = re.search(
+        r"enum\s+class\s+FrameFormat\b[^{]*\{(.*?)\}",
+        frame_format_code,
+        re.DOTALL,
+    )
+    format_values = (
+        re.findall(r"\b([A-Z][A-Z0-9_]*)\s*\(", format_match.group(1))
+        if format_match else []
+    )
+    require(
+        format_values == ["YUV420_PLANAR"],
+        "FrameFormat keeps only YUV420_PLANAR",
     )
 
     services = processor_root.findall("./application/service")
@@ -468,6 +531,8 @@ def main() -> int:
     ]
     offending_names: list[str] = []
     frame_implementors: list[str] = []
+    forbidden_tokens: list[str] = []
+    forbidden_token = re.compile(r"\b(?:do_|init_op_)\w*|\bblob\w*\b")
     for path in production_sources:
         text = strip_comments(path.read_text(encoding="utf-8"))
         if re.search(
@@ -485,11 +550,27 @@ def main() -> int:
             re.search(r"\bimplements\s+[^{]*\bFrameProcessor\b", text)
         ):
             frame_implementors.append(str(path.relative_to(root)))
+        if forbidden_token.search(text):
+            forbidden_tokens.append(str(path.relative_to(root)))
     require(
         not offending_names and
         not frame_implementors and
         "FrameProcessorProvider { null }" in processing_service_code,
         "production camera sources keep FrameProcessor unimplemented and ship a null provider",
+    )
+
+    jni_dir = root / "hardware/oneplus/camera/processor/jni"
+    jni_files = sorted(
+        path.name for path in jni_dir.iterdir() if path.is_file()
+    )
+    require(
+        jni_files == [
+            "opcamera_loader.cpp",
+            "opcamera_loader.h",
+            "opcamera_processor_jni.cpp",
+        ] and
+        not forbidden_tokens,
+        "production camera sources add no JNI source or do_/init_op_/blob tokens",
     )
 
     require(
@@ -515,6 +596,23 @@ def main() -> int:
         for path in extensions_root.rglob("*")
         if path.is_file() and b"opcamera-processing" in path.read_bytes()
     ]
+    client_bp = (root / "hardware/oneplus/camera/client/Android.bp").read_text(encoding="utf-8")
+    client_bp_block = extract_module_block(client_bp, "opcamera-processor-client")
+    new_client_token = re.compile(
+        r"\b(?:ProcessingRequest|beginRequest|ProcessingMetadata|FrameSetSpec|OpCameraProcessingService)\b"
+    )
+    new_client_refs: list[str] = []
+    for source_root in (
+        root / "hardware/oneplus/camera/client/src",
+        root / "hardware/oneplus/camera/extensions/src",
+    ):
+        if not source_root.exists():
+            continue
+        for path in source_root.rglob("*"):
+            if path.is_file() and path.suffix in (".kt", ".java"):
+                text = strip_comments(path.read_text(encoding="utf-8"))
+                if new_client_token.search(text):
+                    new_client_refs.append(str(path.relative_to(root)))
     legacy_aidl_block = extract_module_block(processor_bp, "opcamera-processor-aidl")
     processing_aidl_block = extract_module_block(processor_bp, "opcamera-processing-aidl")
     require(
@@ -536,7 +634,17 @@ def main() -> int:
             re.MULTILINE,
         ) is not None and
         "IProcessingSessionFactory.aidl" in processing_aidl_block and
-        not processing_refs,
+        all(
+            f"{name}.aidl" in processing_aidl_block
+            for name in new_parcelables
+        ) and
+        re.search(
+            r'static_libs\s*:\s*\[\s*"opcamera-processor-aidl"\s*,?\s*\]',
+            client_bp_block,
+        ) is not None and
+        "opcamera-processing" not in client_bp_block and
+        not processing_refs and
+        not new_client_refs,
         "extension client retains only the original processor AIDL dependency and processing classes stay isolated",
     )
 
