@@ -297,7 +297,12 @@ void ResolveCoreSymbolReturnsVerifiedAddress() {
     opcamera::Loader loader(FakeOps(), &state);
     loader.RunChecks();
     void *symbol = loader.ResolveCoreSymbol("do_superphoto");
-    const bool ok = symbol != nullptr && state.symbol_sources.count(symbol) != 0;
+    const auto source = state.symbol_sources.find(symbol);
+    const bool ok =
+            symbol != nullptr &&
+            source != state.symbol_sources.end() &&
+            source->second ==
+                    "/vendor/lib/libopcamera_native_modules.so";
     ExpectCase("ResolveCoreSymbolReturnsVerifiedAddress", ok, state, 0, loader.Result());
 }
 

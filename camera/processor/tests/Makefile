@@ -1,30 +1,41 @@
 # SPDX-FileCopyrightText: 2026 Edrick Sinsuan
 # SPDX-License-Identifier: Apache-2.0
 
-OUT ?= $(HOME)/.tmp/opcamera-loader-test
-FIXTURE_OUT ?= $(HOME)/.tmp/opcamera-superphoto-fixture-test
+override TEST_OUT := $(HOME)/.tmp/opcamera-loader-test
+TEST_LOCK := $(HOME)/.tmp/opcamera-loader-test.harness.lock
 CXX ?= g++
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -Werror -D_GNU_SOURCE -I../jni
+COMPILE_TIMEOUT_SECONDS ?= 120
 RUN_TIMEOUT_SECONDS ?= 120
+LOCK_TIMEOUT_SECONDS ?= $(COMPILE_TIMEOUT_SECONDS)
 
-.PHONY: all test clean build
+.PHONY: all test run clean clean-unlocked
 
 all: test
 
-test: clean
-	$(MAKE) build
-	timeout "$(RUN_TIMEOUT_SECONDS)" $(OUT)/opcamera_loader_test
-	timeout "$(RUN_TIMEOUT_SECONDS)" $(FIXTURE_OUT)/superphoto_fixture_test
+test:
+	mkdir -p "$(HOME)/.tmp"
+	flock -w "$(LOCK_TIMEOUT_SECONDS)" "$(TEST_LOCK)" \
+	    $(MAKE) --no-print-directory run
 
-build: $(OUT)/opcamera_loader_test $(FIXTURE_OUT)/superphoto_fixture_test
-
-$(OUT)/opcamera_loader_test: opcamera_loader_test.cpp ../jni/opcamera_loader.cpp ../jni/opcamera_loader.h
-	mkdir -p $(OUT)
-	$(CXX) $(CXXFLAGS) -o $@ opcamera_loader_test.cpp ../jni/opcamera_loader.cpp
-
-$(FIXTURE_OUT)/superphoto_fixture_test: superphoto/superphoto_fixture_test.cpp superphoto/superphoto_fixture.cpp superphoto/superphoto_fixture.h
-	mkdir -p $(FIXTURE_OUT)
-	$(CXX) $(CXXFLAGS) -o $@ superphoto/superphoto_fixture_test.cpp superphoto/superphoto_fixture.cpp
+run: clean-unlocked
+	mkdir -p "$(TEST_OUT)"
+	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) \
+	    -o "$(TEST_OUT)/opcamera_loader_test" \
+	    opcamera_loader_test.cpp ../jni/opcamera_loader.cpp
+	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) \
+	    -o "$(TEST_OUT)/superphoto_fixture_test" \
+	    superphoto/superphoto_fixture_test.cpp \
+	    superphoto/superphoto_fixture.cpp
+	timeout "$(RUN_TIMEOUT_SECONDS)" \
+	    "$(TEST_OUT)/opcamera_loader_test"
+	timeout "$(RUN_TIMEOUT_SECONDS)" \
+	    "$(TEST_OUT)/superphoto_fixture_test"
 
 clean:
-	rm -rf $(OUT) $(FIXTURE_OUT)
+	mkdir -p "$(HOME)/.tmp"
+	flock -w "$(LOCK_TIMEOUT_SECONDS)" "$(TEST_LOCK)" \
+	    $(MAKE) --no-print-directory clean-unlocked
+
+clean-unlocked:
+	rm -rf -- "$(TEST_OUT)"

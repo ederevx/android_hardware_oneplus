@@ -71,9 +71,11 @@ bool WritePointer(uint8_t *base, size_t size,
 
     const uintptr_t address =
             reinterpret_cast<uintptr_t>(pointer);
+#if UINTPTR_MAX > UINT32_MAX
     if (address > UINT32_MAX) {
         return false;
     }
+#endif
 
     return WriteWord(base, size, offset,
                      static_cast<uint32_t>(address));
