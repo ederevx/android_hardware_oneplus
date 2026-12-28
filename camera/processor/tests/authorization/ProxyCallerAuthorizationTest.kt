@@ -17,6 +17,7 @@
 
 package org.lineageos.opcamera.processor
 
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -67,6 +68,14 @@ private fun newService(pm: FakePackageManager): OpCameraProcessorService {
     val service = OpCameraProcessorService()
     service.application = app
     return service
+}
+
+private fun newAuthorizer(
+    pm: FakePackageManager = FakePackageManager()
+): ProxyCallerAuthorizer {
+    val context = Context()
+    context.packageManager = pm
+    return ProxyCallerAuthorizer(context)
 }
 
 private fun bindService(service: OpCameraProcessorService): IOpCameraProcessor {
@@ -252,6 +261,24 @@ private fun testForwardedBinderRechecksCaller() {
     check(Process.bitnessQueries == 0)
 }
 
+private fun testAuthorizedBeginRequestForProxyIdentity() {
+    resetBinder(PROXY_UID)
+    val authorizer = newAuthorizer()
+    authorizer.enforce("beginRequest")
+    check(Binder.clearCount == 1)
+    check(Binder.restoreCount == 1)
+    check(!Binder.identityCleared)
+}
+
+private fun testUnauthorizedBeginRequestDeniedWithoutStateChange() {
+    resetBinder(10001)
+    val authorizer = newAuthorizer()
+    expectDenied { authorizer.enforce("beginRequest") }
+    check(Binder.clearCount == 1)
+    check(Binder.restoreCount == 1)
+    check(!Binder.identityCleared)
+}
+
 private fun runCase(name: String, block: () -> Unit): Boolean {
     return try {
         block()
@@ -273,7 +300,11 @@ fun main() {
         "onBindRequiresBindAction" to ::testOnBindRequiresBindAction,
         "unauthorizedLoaderStatusStartsNothing" to ::testUnauthorizedLoaderStatusStartsNothing,
         "authorizedLoaderStatusStartsOnce" to ::testAuthorizedLoaderStatusStartsOnce,
-        "forwardedBinderRechecksCaller" to ::testForwardedBinderRechecksCaller
+        "forwardedBinderRechecksCaller" to ::testForwardedBinderRechecksCaller,
+        "authorizedBeginRequestForProxyIdentity" to
+            ::testAuthorizedBeginRequestForProxyIdentity,
+        "unauthorizedBeginRequestDeniedWithoutStateChange" to
+            ::testUnauthorizedBeginRequestDeniedWithoutStateChange
     )
     var passed = 0
     var failed = 0

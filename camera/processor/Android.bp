@@ -34,8 +34,12 @@ java_library {
     name: "opcamera-processing-aidl",
     vendor: true,
     srcs: [
+        "aidl/org/lineageos/opcamera/processing/FrameSetSpec.aidl",
         "aidl/org/lineageos/opcamera/processing/FrameSpec.aidl",
+        "aidl/org/lineageos/opcamera/processing/MetadataEntry.aidl",
         "aidl/org/lineageos/opcamera/processing/PlaneSpec.aidl",
+        "aidl/org/lineageos/opcamera/processing/ProcessingMetadata.aidl",
+        "aidl/org/lineageos/opcamera/processing/ProcessingRequest.aidl",
         "aidl/org/lineageos/opcamera/processor/IProcessingSession.aidl",
         "aidl/org/lineageos/opcamera/processor/IProcessingSessionFactory.aidl",
     ],

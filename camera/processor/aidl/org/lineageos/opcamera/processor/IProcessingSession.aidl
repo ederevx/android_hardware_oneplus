@@ -21,9 +21,13 @@ package org.lineageos.opcamera.processor;
 import android.os.IBinder;
 import android.os.SharedMemory;
 import org.lineageos.opcamera.processing.FrameSpec;
+import org.lineageos.opcamera.processing.ProcessingRequest;
 
 interface IProcessingSession {
+    const int API_VERSION = 2;
+
     int begin(in FrameSpec inputSpec, in SharedMemory inputMemory, in FrameSpec outputSpec, in SharedMemory outputMemory, in IBinder clientToken);
+    int beginRequest(in ProcessingRequest request, in SharedMemory inputMemory, in SharedMemory outputMemory, in IBinder clientToken);
     int process();
     void close();
 }
