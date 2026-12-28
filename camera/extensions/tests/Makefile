@@ -12,6 +12,7 @@ EXT_KOTLIN_SRCS := \
 	../src/java/androidx/camera/extensions/impl/advanced/OnePlusRequest.kt \
 	../src/java/androidx/camera/extensions/impl/advanced/SessionLifecycle.kt \
 	../src/java/androidx/camera/extensions/impl/advanced/OnePlusSessionProcessor.kt
+INITIALIZER_JAVA := ../src/java/androidx/camera/extensions/impl/InitializerImpl.java
 TEST_SRCS := \
 	ProcessorReadinessTest.kt \
 	OnePlusSessionConfigTest.kt \
@@ -28,9 +29,10 @@ export JAVA_HOME
 all: test
 
 test: clean
-	mkdir -p "$(TEST_OUT)"
-	"$(KOTLINC)" $(EXT_KOTLIN_SRCS) $(STUBS) $(TEST_SRCS) -include-runtime -d "$(TEST_OUT)/extension-test.jar"
-	"$(JAVA_HOME)/bin/java" -jar "$(TEST_OUT)/extension-test.jar"
+	mkdir -p "$(TEST_OUT)/classes"
+	"$(KOTLINC)" $(EXT_KOTLIN_SRCS) $(INITIALIZER_JAVA) $(STUBS) $(TEST_SRCS) -include-runtime -d "$(TEST_OUT)/extension-test.jar"
+	"$(JAVA_HOME)/bin/javac" -cp "$(TEST_OUT)/extension-test.jar" -d "$(TEST_OUT)/classes" $(INITIALIZER_JAVA)
+	"$(JAVA_HOME)/bin/java" -cp "$(TEST_OUT)/extension-test.jar:$(TEST_OUT)/classes" androidx.camera.extensions.impl.ProcessorReadinessTestKt
 
 clean:
 	rm -rf -- "$(TEST_OUT)"

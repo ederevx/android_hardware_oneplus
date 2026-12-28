@@ -32,6 +32,8 @@ class ProcessorConnection(context: Context, executor: Executor) {
     var bindCount: Int = 0
         private set
 
+    private var callback: Callback? = null
+
     init {
         instances.add(this)
     }
@@ -41,6 +43,15 @@ class ProcessorConnection(context: Context, executor: Executor) {
             return
         }
         bindCount += 1
+        this.callback = callback
+    }
+
+    fun result(apiVersion: Int, loaderStatus: Int) {
+        callback?.onResult(apiVersion, loaderStatus)
+    }
+
+    fun failure(reason: String) {
+        callback?.onFailure(reason)
     }
 
     fun close() {

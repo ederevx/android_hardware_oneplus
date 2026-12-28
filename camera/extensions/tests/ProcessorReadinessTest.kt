@@ -18,6 +18,13 @@
 package androidx.camera.extensions.impl
 
 import android.content.Context
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import org.lineageos.opcamera.client.ProcessorConnection
 import org.lineageos.opcamera.processor.IOpCameraProcessor
 
@@ -239,6 +246,483 @@ private fun testAndroidProbeCloseBeforeProbeDoesNotBind() {
     check(connection.bindCount == 0)
 }
 
+private fun resetReadinessSingleton() {
+    ProcessorReadiness.stop()
+    ProcessorConnection.reset()
+}
+
+private class InitializedCallback : InitializerImpl.OnExtensionsInitializedCallback {
+    val success = AtomicInteger()
+    val failure = AtomicInteger()
+
+    override fun onSuccess() {
+        success.incrementAndGet()
+    }
+
+    override fun onFailure(error: Int) {
+        failure.incrementAndGet()
+    }
+}
+
+private class DeinitializedCallback : InitializerImpl.OnExtensionsDeinitializedCallback {
+    val success = AtomicInteger()
+    val failure = AtomicInteger()
+
+    override fun onSuccess() {
+        success.incrementAndGet()
+    }
+
+    override fun onFailure(error: Int) {
+        failure.incrementAndGet()
+    }
+}
+
+private fun testInitializationWaitsForReady() {
+    val factory = ProbeFactory()
+    val coordinator = newCoordinator(factory)
+    val attempt = coordinator.start(proxyContext())
+    val observed = coordinator.observeInitialization(attempt, 5000L)
+    check(!observed.isDone)
+    check(factory.probes.single().started == 1)
+    factory.probes.single().result(1, IOpCameraProcessor.STATUS_READY)
+    check(observed.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.READY)
+    check(coordinator.snapshot().state == ProcessorReadinessCoordinator.State.READY)
+    check(factory.probes.single().closeCount == 1)
+}
+
+private fun testInitializationReleasesOnTerminalLoaderFailure() {
+    for (status in 2..5) {
+        val factory = ProbeFactory()
+        val coordinator = newCoordinator(factory)
+        val attempt = coordinator.start(proxyContext())
+        val observed = coordinator.observeInitialization(attempt, 5000L)
+        factory.probes.single().result(1, status)
+        check(observed.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.FAILED)
+        val snapshot = coordinator.snapshot()
+        check(snapshot.state == ProcessorReadinessCoordinator.State.FAILED)
+        check(snapshot.failure == "LOADER_STATUS_$status")
+    }
+}
+
+private fun testInitializationReleasesOnProbeFailureWithReason() {
+    val factory = ProbeFactory()
+    val coordinator = newCoordinator(factory)
+    val attempt = coordinator.start(proxyContext())
+    val observed = coordinator.observeInitialization(attempt, 5000L)
+    factory.probes.single().failure("PERMISSION_DENIED")
+    check(observed.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.FAILED)
+    val snapshot = coordinator.snapshot()
+    check(snapshot.state == ProcessorReadinessCoordinator.State.FAILED)
+    check(snapshot.failure == "PERMISSION_DENIED")
+    check(factory.probes.single().closeCount == 1)
+}
+
+private fun testInvalidContextCompletesSkippedWithoutBinding() {
+    val factory = ProbeFactory()
+    val coordinator = newCoordinator(factory)
+    val nullAttempt = coordinator.start(null)
+    check(nullAttempt.generation == 0L)
+    check(nullAttempt.completion.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.SKIPPED)
+    val wrongAttempt = coordinator.start(Context(packageName = "org.lineageos.aperture"))
+    check(wrongAttempt.generation == 0L)
+    check(wrongAttempt.completion.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.SKIPPED)
+    check(factory.probes.isEmpty())
+    check(coordinator.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+
+    resetReadinessSingleton()
+    try {
+        val releases = AtomicInteger()
+        ProcessorReadiness.startForInitialization(null, Runnable { releases.incrementAndGet() })
+        ProcessorReadiness.startForInitialization(
+            Context(packageName = "org.lineageos.aperture"),
+            Runnable { releases.incrementAndGet() }
+        )
+        check(releases.get() == 2)
+        check(ProcessorConnection.instances.isEmpty())
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+    } finally {
+        ProcessorReadiness.stop()
+    }
+}
+
+private fun testDuplicateInitSharesOneProbe() {
+    val factory = ProbeFactory()
+    val coordinator = newCoordinator(factory)
+    val context = proxyContext()
+    val first = coordinator.start(context)
+    val second = coordinator.start(context)
+    check(first === second)
+    check(coordinator.snapshot().generation == 1L)
+    check(factory.probes.size == 1)
+    check(factory.probes.single().started == 1)
+    check(!first.completion.isDone)
+}
+
+private fun testAfterReadyDoesNotRebindUntilDeinit() {
+    val factory = ProbeFactory()
+    val coordinator = newCoordinator(factory)
+    val context = proxyContext()
+    val first = coordinator.start(context)
+    val probe = factory.probes.single()
+    probe.result(1, IOpCameraProcessor.STATUS_READY)
+    check(first.completion.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.READY)
+    val duplicate = coordinator.start(context)
+    check(duplicate === first)
+    check(factory.probes.size == 1)
+    check(probe.started == 1)
+    check(probe.closeCount == 1)
+    check(coordinator.snapshot().state == ProcessorReadinessCoordinator.State.READY)
+    coordinator.stop()
+    check(coordinator.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+    check(first.completion.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.READY)
+    val restarted = coordinator.start(context)
+    check(restarted !== first)
+    check(restarted.generation == 3L)
+    check(factory.probes.size == 2)
+    check(factory.probes[1].started == 1)
+}
+
+private fun testDeadlineDoesNotSetReady() {
+    val factory = ProbeFactory()
+    val coordinator = newCoordinator(factory)
+    val attempt = coordinator.start(proxyContext())
+    val probe = factory.probes.single()
+    val observed = coordinator.observeInitialization(attempt, 10L)
+    check(observed.get(2, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.DEADLINE)
+    val snapshot = coordinator.snapshot()
+    check(snapshot.state == ProcessorReadinessCoordinator.State.PROBING)
+    check(probe.closeCount == 0)
+    coordinator.stop()
+    check(probe.closeCount == 1)
+}
+
+private fun testLateReadyAfterDeadlineDoesNotRedispatch() {
+    val factory = ProbeFactory()
+    val coordinator = newCoordinator(factory)
+    val attempt = coordinator.start(proxyContext())
+    val probe = factory.probes.single()
+    val releases = AtomicInteger()
+    val observed = coordinator.observeInitialization(attempt, 10L)
+        .whenComplete { _, _ -> releases.incrementAndGet() }
+    check(observed.get(2, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.DEADLINE)
+    check(releases.get() == 1)
+    probe.result(1, IOpCameraProcessor.STATUS_READY)
+    check(releases.get() == 1)
+    check(attempt.completion.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.READY)
+    check(coordinator.snapshot().state == ProcessorReadinessCoordinator.State.READY)
+}
+
+private fun testDeinitImmediatelyClosesPendingProbe() {
+    val factory = ProbeFactory()
+    val coordinator = newCoordinator(factory)
+    val attempt = coordinator.start(proxyContext())
+    val probe = factory.probes.single()
+    check(probe.closeCount == 0)
+    coordinator.stop()
+    check(probe.closeCount == 1)
+    check(attempt.completion.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.CANCELLED)
+    check(coordinator.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+    probe.result(1, IOpCameraProcessor.STATUS_READY)
+    check(coordinator.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+    check(probe.closeCount == 1)
+}
+
+private fun testDeinitInvalidatesOldGeneration() {
+    val factory = ProbeFactory()
+    val coordinator = newCoordinator(factory)
+    val first = coordinator.start(proxyContext())
+    val firstProbe = factory.probes.single()
+    coordinator.stop()
+    check(coordinator.snapshot().generation == 2L)
+    check(first.completion.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.CANCELLED)
+    val second = coordinator.start(proxyContext())
+    check(second.generation == 3L)
+    val secondProbe = factory.probes[1]
+    firstProbe.result(1, IOpCameraProcessor.STATUS_READY)
+    check(coordinator.snapshot().state == ProcessorReadinessCoordinator.State.PROBING)
+    check(!second.completion.isDone)
+    secondProbe.result(1, IOpCameraProcessor.STATUS_READY)
+    check(second.completion.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.READY)
+    check(firstProbe.closeCount == 1)
+    check(secondProbe.closeCount == 1)
+}
+
+private fun testFactoryFailureReleasesInitWithProbeError() {
+    val coordinator = ProcessorReadinessCoordinator {
+        throw IllegalStateException("factory failed")
+    }
+    val attempt = coordinator.start(proxyContext())
+    check(attempt.completion.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.FAILED)
+    val observed = coordinator.observeInitialization(attempt, 5000L)
+    check(observed.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.FAILED)
+    val snapshot = coordinator.snapshot()
+    check(snapshot.state == ProcessorReadinessCoordinator.State.FAILED)
+    check(snapshot.failure == "PROBE_ERROR")
+    check(snapshot.apiVersion == null)
+    check(snapshot.loaderStatus == null)
+
+    val nullCoordinator = ProcessorReadinessCoordinator { null }
+    val nullAttempt = nullCoordinator.start(proxyContext())
+    check(nullAttempt.completion.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.FAILED)
+    check(nullCoordinator.snapshot().state == ProcessorReadinessCoordinator.State.FAILED)
+    check(nullCoordinator.snapshot().failure == "PROBE_ERROR")
+}
+
+private fun testProbeExceptionReleasesInitAndClosesOnce() {
+    val factory = ProbeFactory(throwOnProbe = true)
+    val coordinator = newCoordinator(factory)
+    val attempt = coordinator.start(proxyContext())
+    val probe = factory.probes.single()
+    check(attempt.completion.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.FAILED)
+    check(coordinator.observeInitialization(attempt, 5000L).get(1, TimeUnit.SECONDS) ==
+        ProcessorReadinessCoordinator.Outcome.FAILED)
+    check(coordinator.snapshot().state == ProcessorReadinessCoordinator.State.FAILED)
+    check(coordinator.snapshot().failure == "PROBE_ERROR")
+    check(probe.closeCount == 1)
+    coordinator.stop()
+    check(probe.closeCount == 1)
+}
+
+private fun testCompletionStopRaceAtMostOneTerminalSignal() {
+    for (iteration in 0 until 32) {
+        val factory = ProbeFactory()
+        val coordinator = newCoordinator(factory)
+        val attempt = coordinator.start(proxyContext())
+        val probe = factory.probes.single()
+        val signals = AtomicInteger()
+        val completed = CompletableFuture<ProcessorReadinessCoordinator.Outcome>()
+        attempt.completion.whenComplete { outcome, error ->
+            if (error != null) {
+                completed.completeExceptionally(error)
+                return@whenComplete
+            }
+            val value = outcome ?: return@whenComplete
+            signals.incrementAndGet()
+            completed.complete(value)
+        }
+        val gate = CountDownLatch(1)
+        val threadError = AtomicReference<Throwable?>()
+        val resultThread = Thread {
+            try {
+                gate.await(1, TimeUnit.SECONDS)
+                probe.result(1, IOpCameraProcessor.STATUS_READY)
+            } catch (error: Throwable) {
+                threadError.compareAndSet(null, error)
+            }
+        }
+        val stopThread = Thread {
+            try {
+                gate.await(1, TimeUnit.SECONDS)
+                coordinator.stop()
+            } catch (error: Throwable) {
+                threadError.compareAndSet(null, error)
+            }
+        }
+        resultThread.start()
+        stopThread.start()
+        gate.countDown()
+        resultThread.join(2000)
+        stopThread.join(2000)
+        check(!resultThread.isAlive)
+        check(!stopThread.isAlive)
+        check(threadError.get() == null)
+        val outcome = completed.get(1, TimeUnit.SECONDS)
+        check(
+            outcome == ProcessorReadinessCoordinator.Outcome.READY ||
+                outcome == ProcessorReadinessCoordinator.Outcome.CANCELLED
+        )
+        check(signals.get() == 1)
+        check(probe.closeCount == 1)
+        val snapshot = coordinator.snapshot()
+        check(snapshot.state == ProcessorReadinessCoordinator.State.IDLE)
+        check(snapshot.generation == 2L)
+        probe.result(1, IOpCameraProcessor.STATUS_READY)
+        check(coordinator.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+        check(signals.get() == 1)
+        check(probe.closeCount == 1)
+    }
+}
+
+private fun testNormalAvailabilityLifecycleReachesReadyBeforeStop() {
+    resetReadinessSingleton()
+    try {
+        val releases = AtomicInteger()
+        ProcessorReadiness.startForInitialization(proxyContext(), Runnable { releases.incrementAndGet() })
+        val connection = ProcessorConnection.instances.single()
+        check(connection.bindCount == 1)
+        check(!connection.closed)
+        check(releases.get() == 0)
+        connection.result(IOpCameraProcessor.API_VERSION, IOpCameraProcessor.STATUS_READY)
+        check(releases.get() == 1)
+        check(connection.closed)
+        val snapshot = ProcessorReadiness.snapshot()
+        check(snapshot.state == ProcessorReadinessCoordinator.State.READY)
+        check(snapshot.apiVersion == IOpCameraProcessor.API_VERSION)
+        check(snapshot.loaderStatus == IOpCameraProcessor.STATUS_READY)
+        ProcessorReadiness.stop()
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+        connection.result(IOpCameraProcessor.API_VERSION, IOpCameraProcessor.STATUS_READY)
+        check(releases.get() == 1)
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+    } finally {
+        ProcessorReadiness.stop()
+        ProcessorConnection.reset()
+    }
+}
+
+private fun testDeadlineThenDeinitCancelsPendingProbe() {
+    val factory = ProbeFactory()
+    val coordinator = newCoordinator(factory)
+    val attempt = coordinator.start(proxyContext())
+    val probe = factory.probes.single()
+    val observed = coordinator.observeInitialization(attempt, 10L)
+    check(observed.get(2, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.DEADLINE)
+    check(probe.closeCount == 0)
+    coordinator.stop()
+    check(probe.closeCount == 1)
+    check(attempt.completion.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.CANCELLED)
+    check(observed.get(1, TimeUnit.SECONDS) == ProcessorReadinessCoordinator.Outcome.DEADLINE)
+    check(coordinator.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+}
+
+private fun testInitializationDeadlineDoesNotSetReadyAndLateReadyDoesNotRedispatch() {
+    resetReadinessSingleton()
+    try {
+        val releases = AtomicInteger()
+        val released = CountDownLatch(1)
+        ProcessorReadiness.startForInitialization(proxyContext(), Runnable {
+            releases.incrementAndGet()
+            released.countDown()
+        })
+        val connection = ProcessorConnection.instances.single()
+        check(released.await(2, TimeUnit.SECONDS))
+        check(releases.get() == 1)
+        check(!connection.closed)
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.PROBING)
+        connection.result(IOpCameraProcessor.API_VERSION, IOpCameraProcessor.STATUS_READY)
+        check(releases.get() == 1)
+        check(connection.closed)
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.READY)
+    } finally {
+        ProcessorReadiness.stop()
+        ProcessorConnection.reset()
+    }
+}
+
+private fun testInitializerInitWaitsForReadyAndDeliversOnce() {
+    resetReadinessSingleton()
+    try {
+        val callback = InitializedCallback()
+        val executor = Executor { it.run() }
+        InitializerImpl.init("1.0", proxyContext(), callback, executor)
+        val connection = ProcessorConnection.instances.single()
+        check(connection.bindCount == 1)
+        check(!connection.closed)
+        check(callback.success.get() == 0)
+        connection.result(IOpCameraProcessor.API_VERSION, IOpCameraProcessor.STATUS_READY)
+        check(callback.success.get() == 1)
+        check(callback.failure.get() == 0)
+        check(connection.closed)
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.READY)
+        connection.result(IOpCameraProcessor.API_VERSION, IOpCameraProcessor.STATUS_READY)
+        check(callback.success.get() == 1)
+        val deinit = DeinitializedCallback()
+        InitializerImpl.deinit(deinit, executor)
+        check(deinit.success.get() == 1)
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+    } finally {
+        ProcessorReadiness.stop()
+        ProcessorConnection.reset()
+    }
+}
+
+private fun testInitializerDuplicateInitSharesProbeAndBothCallbacksOnce() {
+    resetReadinessSingleton()
+    try {
+        val first = InitializedCallback()
+        val second = InitializedCallback()
+        val executor = Executor { it.run() }
+        InitializerImpl.init("1.0", proxyContext(), first, executor)
+        InitializerImpl.init("1.0", proxyContext(), second, executor)
+        val connection = ProcessorConnection.instances.single()
+        check(connection.bindCount == 1)
+        check(first.success.get() == 0)
+        check(second.success.get() == 0)
+        connection.result(IOpCameraProcessor.API_VERSION, IOpCameraProcessor.STATUS_READY)
+        check(first.success.get() == 1)
+        check(second.success.get() == 1)
+        connection.result(IOpCameraProcessor.API_VERSION, IOpCameraProcessor.STATUS_READY)
+        check(first.success.get() == 1)
+        check(second.success.get() == 1)
+        InitializerImpl.deinit(DeinitializedCallback(), executor)
+    } finally {
+        ProcessorReadiness.stop()
+        ProcessorConnection.reset()
+    }
+}
+
+private fun testInitializerDeinitCancelsPendingProbeOnce() {
+    resetReadinessSingleton()
+    try {
+        val callback = InitializedCallback()
+        val executor = Executor { it.run() }
+        InitializerImpl.init("1.0", proxyContext(), callback, executor)
+        val connection = ProcessorConnection.instances.single()
+        check(connection.bindCount == 1)
+        check(callback.success.get() == 0)
+        val deinit = DeinitializedCallback()
+        InitializerImpl.deinit(deinit, executor)
+        check(connection.closed)
+        check(callback.success.get() == 1)
+        check(callback.failure.get() == 0)
+        check(deinit.success.get() == 1)
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+        connection.result(IOpCameraProcessor.API_VERSION, IOpCameraProcessor.STATUS_READY)
+        check(callback.success.get() == 1)
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+    } finally {
+        ProcessorReadiness.stop()
+        ProcessorConnection.reset()
+    }
+}
+
+private fun testInitializerReleasesOnTerminalLoaderFailure() {
+    resetReadinessSingleton()
+    try {
+        val callback = InitializedCallback()
+        val executor = Executor { it.run() }
+        InitializerImpl.init("1.0", proxyContext(), callback, executor)
+        val connection = ProcessorConnection.instances.single()
+        check(callback.success.get() == 0)
+        connection.result(IOpCameraProcessor.API_VERSION, IOpCameraProcessor.STATUS_LIBRARY_FAILED)
+        check(callback.success.get() == 1)
+        check(callback.failure.get() == 0)
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.FAILED)
+        InitializerImpl.deinit(DeinitializedCallback(), executor)
+    } finally {
+        ProcessorReadiness.stop()
+        ProcessorConnection.reset()
+    }
+}
+
+private fun testInitializerRejectingExecutorDoesNotReportSuccess() {
+    resetReadinessSingleton()
+    try {
+        val callback = InitializedCallback()
+        val rejecting = Executor { throw RejectedExecutionException("rejected") }
+        InitializerImpl.init("1.0", proxyContext(), callback, rejecting)
+        val connection = ProcessorConnection.instances.single()
+        check(callback.success.get() == 0)
+        connection.result(IOpCameraProcessor.API_VERSION, IOpCameraProcessor.STATUS_READY)
+        check(callback.success.get() == 0)
+        check(callback.failure.get() == 0)
+        check(connection.closed)
+    } finally {
+        ProcessorReadiness.stop()
+        ProcessorConnection.reset()
+    }
+}
+
 private fun runCase(name: String, block: () -> Unit): Boolean {
     return try {
         block()
@@ -263,7 +747,31 @@ fun main() {
         "lateCallbackAfterCompletionIsIgnored" to ::testLateCallbackAfterCompletionIsIgnored,
         "probeExceptionFailsClosed" to ::testProbeExceptionFailsClosed,
         "probeFactoryExceptionFailsClosed" to ::testProbeFactoryExceptionFailsClosed,
-        "androidProbeCloseBeforeProbeDoesNotBind" to ::testAndroidProbeCloseBeforeProbeDoesNotBind
+        "androidProbeCloseBeforeProbeDoesNotBind" to ::testAndroidProbeCloseBeforeProbeDoesNotBind,
+        "initializationWaitsForReady" to ::testInitializationWaitsForReady,
+        "initializationReleasesOnTerminalLoaderFailure" to ::testInitializationReleasesOnTerminalLoaderFailure,
+        "initializationReleasesOnProbeFailureWithReason" to ::testInitializationReleasesOnProbeFailureWithReason,
+        "invalidContextCompletesSkippedWithoutBinding" to ::testInvalidContextCompletesSkippedWithoutBinding,
+        "duplicateInitSharesOneProbe" to ::testDuplicateInitSharesOneProbe,
+        "afterReadyDoesNotRebindUntilDeinit" to ::testAfterReadyDoesNotRebindUntilDeinit,
+        "deadlineDoesNotSetReady" to ::testDeadlineDoesNotSetReady,
+        "lateReadyAfterDeadlineDoesNotRedispatch" to ::testLateReadyAfterDeadlineDoesNotRedispatch,
+        "deinitImmediatelyClosesPendingProbe" to ::testDeinitImmediatelyClosesPendingProbe,
+        "deinitInvalidatesOldGeneration" to ::testDeinitInvalidatesOldGeneration,
+        "factoryFailureReleasesInitWithProbeError" to ::testFactoryFailureReleasesInitWithProbeError,
+        "probeExceptionReleasesInitAndClosesOnce" to ::testProbeExceptionReleasesInitAndClosesOnce,
+        "completionStopRaceAtMostOneTerminalSignal" to ::testCompletionStopRaceAtMostOneTerminalSignal,
+        "normalAvailabilityLifecycleReachesReadyBeforeStop" to ::testNormalAvailabilityLifecycleReachesReadyBeforeStop,
+        "deadlineThenDeinitCancelsPendingProbe" to ::testDeadlineThenDeinitCancelsPendingProbe,
+        "initializationDeadlineDoesNotSetReadyAndLateReadyDoesNotRedispatch" to
+            ::testInitializationDeadlineDoesNotSetReadyAndLateReadyDoesNotRedispatch,
+        "initializerInitWaitsForReadyAndDeliversOnce" to ::testInitializerInitWaitsForReadyAndDeliversOnce,
+        "initializerDuplicateInitSharesProbeAndBothCallbacksOnce" to
+            ::testInitializerDuplicateInitSharesProbeAndBothCallbacksOnce,
+        "initializerDeinitCancelsPendingProbeOnce" to ::testInitializerDeinitCancelsPendingProbeOnce,
+        "initializerReleasesOnTerminalLoaderFailure" to ::testInitializerReleasesOnTerminalLoaderFailure,
+        "initializerRejectingExecutorDoesNotReportSuccess" to
+            ::testInitializerRejectingExecutorDoesNotReportSuccess
     ) + onePlusSessionConfigCases() + sessionLifecycleStateCases() +
         sessionLifecycleRequestCases() + sessionLifecycleCallbackCases()
     var passed = 0
