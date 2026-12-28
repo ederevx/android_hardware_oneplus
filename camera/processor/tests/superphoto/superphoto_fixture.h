@@ -40,9 +40,18 @@ constexpr size_t kGeometry1Offset = 0x0c;
 constexpr size_t kDescriptorBytes = 0x100;
 constexpr size_t kArgumentBytes = 0x100;
 constexpr uint8_t kOutputFill = 0xa5;
-constexpr uint8_t kChromaU = 96;
-constexpr uint8_t kChromaV = 160;
+constexpr uint8_t kChromaURangeMin = 64;
+constexpr uint8_t kChromaURangeMax = 127;
+constexpr uint8_t kChromaVRangeMin = 176;
+constexpr uint8_t kChromaVRangeMax = 239;
 constexpr uint8_t kSlackCanary = 0x5a;
+
+static_assert(kOutputFill < kChromaURangeMin ||
+                      kOutputFill > kChromaURangeMax,
+              "output fill must be outside the U range");
+static_assert(kOutputFill < kChromaVRangeMin ||
+                      kOutputFill > kChromaVRangeMax,
+              "output fill must be outside the V range");
 
 bool WriteWord(uint8_t *base, size_t size,
                size_t offset, uint32_t value);
@@ -78,6 +87,55 @@ struct FrameChanges {
     size_t Total() const {
         return y + u + v;
     }
+};
+
+enum class ChromaLayout : uint8_t {
+    PLANAR,
+    PLANAR_VU,
+    UV_INTERLEAVED,
+    VU_INTERLEAVED,
+};
+
+struct PlaneView {
+    const uint8_t *data = nullptr;
+    size_t step = 0;
+};
+
+struct DecodedChroma {
+    PlaneView u;
+    PlaneView v;
+};
+
+struct ChromaDifference {
+    size_t u = 0;
+    size_t v = 0;
+    size_t u_in_range = 0;
+    size_t v_in_range = 0;
+};
+
+struct LayoutComparison {
+    bool reference_valid = false;
+    size_t y = 0;
+    ChromaDifference planar;
+    ChromaDifference planar_vu;
+    ChromaDifference uv;
+    ChromaDifference vu;
+};
+
+struct ChromaStatistics {
+    size_t distinct = 0;
+    uint8_t minimum = 0;
+    uint8_t maximum = 0;
+    size_t fill = 0;
+    size_t even_u = 0;
+    size_t even_v = 0;
+    size_t odd_u = 0;
+    size_t odd_v = 0;
+    size_t uu = 0;
+    size_t vv = 0;
+    size_t uv = 0;
+    size_t vu = 0;
+    size_t other = 0;
 };
 
 struct InputObservation {
@@ -160,9 +218,26 @@ struct SuperPhotoFixture {
     const GuardedBuffer &ArgumentBuffer() const;
 
     InputObservation ObserveInput(size_t index) const;
+    ChromaStatistics AnalyzeOutputChroma() const;
+    ChromaStatistics AnalyzeWorkingChroma(size_t index) const;
+    LayoutComparison CompareOutputToSource(size_t source_index) const;
+    LayoutComparison CompareWorkingToSource(size_t index) const;
     int Report(int status);
 
   private:
+    static DecodedChroma DecodeChroma(const uint8_t *chroma,
+                                      ChromaLayout layout);
+    static ChromaDifference CompareChroma(
+            const DecodedChroma &actual,
+            const uint8_t *source_u,
+            const uint8_t *source_v);
+    static LayoutComparison CompareLayouts(
+            const uint8_t *actual,
+            const uint8_t *source,
+            bool reference_valid);
+    static ChromaStatistics AnalyzeChroma(const uint8_t *chroma);
+    LayoutComparison CompareFrameToSource(
+            const uint8_t *actual, size_t source_index) const;
     bool SourceIntact(size_t index) const;
     void GenerateFrame(uint8_t *frame, size_t index) const;
     bool WriteFrameRecord(GuardedBuffer &record,
