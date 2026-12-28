@@ -26,6 +26,11 @@ def extract_block(text: str, marker: str) -> str:
     raise ValueError(f"unclosed block after {marker}")
 
 
+def strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    return re.sub(r"//[^\n]*", "", text)
+
+
 def service_actions(service: ET.Element) -> set[str]:
     return {
         action.attrib[ANDROID + "name"]
@@ -199,6 +204,91 @@ def main() -> int:
         "probeProcessor" not in session and
         (root / "hardware/oneplus/camera/extensions/src/java/androidx/camera/extensions/impl/ProcessorReadiness.kt").is_file(),
         "readiness is owned by InitializerImpl and no duplicate session probe helper remains",
+    )
+
+    advanced_src = root / "hardware/oneplus/camera/extensions/src/java/androidx/camera/extensions/impl/advanced"
+    g2b_names = (
+        "OnePlusOutputConfig.kt",
+        "OnePlusSessionConfig.kt",
+        "OnePlusRequest.kt",
+        "SessionLifecycle.kt",
+        "OnePlusSessionProcessor.kt",
+    )
+    g2b_texts: dict[str, str] = {}
+    g2b_header_failures: list[str] = []
+    for name in g2b_names:
+        path = advanced_src / name
+        if not path.is_file():
+            g2b_header_failures.append(name)
+            continue
+        text = path.read_text(encoding="utf-8")
+        g2b_texts[name] = text
+        if (
+            "SPDX-License-Identifier: Apache-2.0" not in text
+            or "Copyright (C) 2026 The LineageOS Project" not in text
+            or "Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>" not in text
+        ):
+            g2b_header_failures.append(name)
+    require(
+        not g2b_header_failures and len(g2b_texts) == len(g2b_names),
+        "G2b Kotlin sources exist with Apache-2.0 SPDX and copyright headers",
+    )
+
+    forbidden = re.compile(
+        r"probeProcessor|IOpCameraProcessor|ProcessorReadiness|NativeLoader|"
+        r"nativeProbe|opcamera_probe|loadLibrary|System\.load|dlopen|dlsym|"
+        r"external\s+fun|ImageReader|ImageReaderOutputConfigImpl"
+    )
+    g2b_code = "\n".join(strip_comments(text) for text in g2b_texts.values())
+    require(
+        len(g2b_texts) == len(g2b_names) and forbidden.search(g2b_code) is None,
+        "G2b Kotlin sources contain no forbidden proprietary or probe symbols",
+    )
+
+    surface_config_java = (advanced_src / "SurfaceOutputConfigImpl.java").read_text(encoding="utf-8")
+    camera2_config_java = (advanced_src / "Camera2OutputConfigImpl.java").read_text(encoding="utf-8")
+    mirror_src = root / "hardware/oneplus/camera/extensions/tests/stubs/androidx/camera/extensions/impl/advanced"
+    surface_config_kt = (mirror_src / "SurfaceOutputConfigImpl.kt").read_text(encoding="utf-8")
+    camera2_config_kt = (mirror_src / "Camera2OutputConfigImpl.kt").read_text(encoding="utf-8")
+    require(
+        "public interface SurfaceOutputConfigImpl extends Camera2OutputConfigImpl" in surface_config_java
+        and "public interface Camera2OutputConfigImpl" in camera2_config_java
+        and "default long getDynamicRangeProfile()" in camera2_config_java
+        and "interface SurfaceOutputConfigImpl : Camera2OutputConfigImpl" in surface_config_kt
+        and "class SurfaceOutputConfigImpl" not in surface_config_kt
+        and "interface Camera2OutputConfigImpl" in camera2_config_kt
+        and "fun getDynamicRangeProfile(): Long = 1L" in camera2_config_kt,
+        "SurfaceOutputConfigImpl and Camera2OutputConfigImpl stay interfaces with the Java defaults mirrored",
+    )
+
+    makefile = (root / "hardware/oneplus/camera/extensions/tests/Makefile").read_text(encoding="utf-8")
+    ext_srcs: list[str] = []
+    collecting = False
+    for raw_line in makefile.splitlines():
+        line = raw_line.strip()
+        if line.startswith("EXT_KOTLIN_SRCS :="):
+            collecting = True
+            remainder = line.split(":=", 1)[1].strip()
+        elif collecting:
+            remainder = line
+        else:
+            continue
+        if remainder.endswith("\\"):
+            item = remainder[:-1].strip()
+            if item:
+                ext_srcs.append(item)
+        else:
+            if remainder:
+                ext_srcs.append(remainder)
+            break
+    src_java = root / "hardware/oneplus/camera/extensions/src/java"
+    actual_kotlin = sorted(
+        "../src/java/" + str(path.relative_to(src_java))
+        for path in src_java.rglob("*.kt")
+    )
+    require(
+        len(ext_srcs) == len(actual_kotlin) and sorted(ext_srcs) == actual_kotlin,
+        "Makefile EXT_KOTLIN_SRCS matches every Kotlin source under extensions/src/java",
     )
 
     if failures:

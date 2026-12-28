@@ -264,7 +264,8 @@ fun main() {
         "probeExceptionFailsClosed" to ::testProbeExceptionFailsClosed,
         "probeFactoryExceptionFailsClosed" to ::testProbeFactoryExceptionFailsClosed,
         "androidProbeCloseBeforeProbeDoesNotBind" to ::testAndroidProbeCloseBeforeProbeDoesNotBind
-    )
+    ) + onePlusSessionConfigCases() + sessionLifecycleStateCases() +
+        sessionLifecycleRequestCases() + sessionLifecycleCallbackCases()
     var passed = 0
     var failed = 0
     for ((name, block) in cases) {
