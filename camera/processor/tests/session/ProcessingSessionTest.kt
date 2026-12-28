@@ -26,11 +26,16 @@ import android.os.Binder
 import android.os.IBinder
 import android.os.RemoteException
 import android.os.SharedMemory
+import java.nio.ByteBuffer
 import org.lineageos.opcamera.processing.FrameFormat
 import org.lineageos.opcamera.processing.FrameProcessor
+import org.lineageos.opcamera.processing.FrameSetSpec
 import org.lineageos.opcamera.processing.FrameSpec
+import org.lineageos.opcamera.processing.MetadataEntry
 import org.lineageos.opcamera.processing.PlaneSpec
 import org.lineageos.opcamera.processing.ProcessingLimits
+import org.lineageos.opcamera.processing.ProcessingMetadata
+import org.lineageos.opcamera.processing.ProcessingRequest
 import org.lineageos.opcamera.processing.ProcessingStatus
 
 private const val PROXY_UID = 10100
@@ -92,6 +97,77 @@ private fun validPlanes(): List<PlaneSpec> = listOf(
 
 private fun validSpec(): FrameSpec =
     FrameSpec(4, 4, FrameFormat.YUV420_PLANAR, validPlanes())
+
+private fun frameAt(base: Int): FrameSpec = FrameSpec(
+    4,
+    4,
+    FrameFormat.YUV420_PLANAR,
+    listOf(
+        PlaneSpec(base, 4, 16),
+        PlaneSpec(base + 16, 2, 4),
+        PlaneSpec(base + 20, 2, 4)
+    )
+)
+
+private fun threeFrameRequest(
+    metadata: ProcessingMetadata = sampleMetadata()
+): ProcessingRequest = ProcessingRequest(
+    FrameSetSpec(listOf(
+        frameAt(0),
+        frameAt(REGION_BYTES),
+        frameAt(2 * REGION_BYTES)
+    )),
+    validSpec(),
+    metadata
+)
+
+private fun sampleMetadata(): ProcessingMetadata = ProcessingMetadata(listOf(
+    MetadataEntry(
+        ProcessingMetadata.KEY_STRENGTH,
+        ProcessingMetadata.TYPE_FLOAT,
+        0,
+        2.5f,
+        intArrayOf()
+    ),
+    MetadataEntry(
+        ProcessingMetadata.KEY_FRAME_ROLES,
+        ProcessingMetadata.TYPE_INT_ARRAY,
+        0,
+        0f,
+        intArrayOf(
+            ProcessingMetadata.ROLE_DARK,
+            ProcessingMetadata.ROLE_LIGHT,
+            ProcessingMetadata.ROLE_REFERENCE
+        )
+    ),
+    MetadataEntry(
+        ProcessingMetadata.KEY_FACE_RECTS,
+        ProcessingMetadata.TYPE_INT_ARRAY,
+        0,
+        0f,
+        intArrayOf(1, 2, 3, 4)
+    )
+))
+
+private class FailingMapMemory(
+    size: Int,
+    private val failCall: Int
+) : SharedMemory(size) {
+    private var calls = 0
+
+    override fun mapReadWrite(): ByteBuffer {
+        calls += 1
+        if (calls == failCall) {
+            throw IllegalStateException("map failure at $calls")
+        }
+        return super.mapReadWrite()
+    }
+}
+
+private fun newSession(
+    provider: FrameProcessorProvider,
+    onClosed: () -> Unit = {}
+): ProcessingSession = ProcessingSession(provider, onClosed)
 
 private fun newAuthorizer(): ProxyCallerAuthorizer {
     val context = Context()
@@ -769,6 +845,320 @@ private fun testUnauthorizedBeginProcessCloseThrowSecurityException() {
     secondBinder.close()
 }
 
+private fun testBeginRequestDeliversMetadataAndFrames() {
+    resetBinder(PROXY_UID)
+    SharedMemory.resetUnmapCount()
+    val backend = SyntheticFrameProcessor()
+    val session = newSession(FrameProcessorProvider { backend })
+    val input = SharedMemory(3 * REGION_BYTES)
+    val output = SharedMemory(REGION_BYTES)
+    val token = FakeToken()
+    val metadata = sampleMetadata()
+    fill(input, 10)
+    check(
+        session.beginRequest(threeFrameRequest(metadata), input, output, token) ==
+            ProcessingStatus.OK
+    )
+    check(session.process() == ProcessingStatus.OK)
+    check(backend.processCount == 1)
+    check(backend.lastMetadata === metadata)
+    check(backend.lastMetadata?.entries?.size == 3)
+    check(backend.lastInputCount == 3)
+    check(
+        backend.lastInputPlaneLengths ==
+            listOf(
+                listOf(16, 4, 4),
+                listOf(16, 4, 4),
+                listOf(16, 4, 4)
+            )
+    )
+    check(backend.lastOutputPlaneLengths == listOf(16, 4, 4))
+    check(backend.lastInputSpecs[1].planes[0].offset == REGION_BYTES)
+    check(backend.lastInputSpecs[2].planes[0].offset == 2 * REGION_BYTES)
+    check(backend.lastOutputSpec?.width == 4)
+    checkPlanesCopied(input, output)
+    check(input.mapCount == 3)
+    check(output.mapCount == 1)
+    session.close()
+    check(input.closeCount == 3)
+    check(output.closeCount == 1)
+    check(backend.closeCount == 1)
+    check(token.unlinkCount == 1)
+    check(SharedMemory.unmapCount == 4)
+}
+
+private fun testOldBeginDeliversSingleFrameAndEmptyMetadata() {
+    resetBinder(PROXY_UID)
+    val backend = SyntheticFrameProcessor()
+    val binder = newBinder(FrameProcessorProvider { backend })
+    val input = SharedMemory(REGION_BYTES)
+    val output = SharedMemory(REGION_BYTES)
+    fill(input, 20)
+    val token = FakeToken()
+    check(
+        binder.begin(validSpec(), input, validSpec(), output, token) ==
+            ProcessingStatus.OK.code
+    )
+    check(binder.process() == ProcessingStatus.OK.code)
+    check(backend.lastInputCount == 1)
+    check(backend.lastMetadata === ProcessingMetadata.EMPTY)
+    check(backend.lastInputPlaneLengths == listOf(listOf(16, 4, 4)))
+    check(backend.lastOutputPlaneLengths == listOf(16, 4, 4))
+    checkPlanesCopied(input, output)
+    binder.close()
+    check(input.closeCount == 1)
+    check(output.closeCount == 1)
+    check(backend.closeCount == 1)
+}
+
+private fun testBeginRequestInvalidLeavesClosedAndNeverCreatesBackend() {
+    resetBinder(PROXY_UID)
+    var createCount = 0
+    val session = newSession(FrameProcessorProvider {
+        createCount += 1
+        SyntheticFrameProcessor()
+    })
+    val emptyRequest = ProcessingRequest(
+        FrameSetSpec(emptyList()),
+        validSpec(),
+        ProcessingMetadata.EMPTY
+    )
+    val emptyInput = SharedMemory(REGION_BYTES)
+    val emptyOutput = SharedMemory(REGION_BYTES)
+    val emptyToken = FakeToken()
+    check(
+        session.beginRequest(emptyRequest, emptyInput, emptyOutput, emptyToken) ==
+            ProcessingStatus.INVALID_FRAME
+    )
+    check(createCount == 0)
+    check(emptyInput.closeCount == 1)
+    check(emptyOutput.closeCount == 1)
+    check(emptyToken.linkCount == 0)
+    check(session.process() == ProcessingStatus.NOT_OPEN)
+
+    val overMetadata = ProcessingMetadata(
+        (0 until ProcessingLimits.MAX_METADATA_ENTRIES + 1).map {
+            MetadataEntry(
+                ProcessingMetadata.KEY_STRENGTH,
+                ProcessingMetadata.TYPE_FLOAT,
+                0,
+                0f,
+                intArrayOf()
+            )
+        }
+    )
+    val overInput = SharedMemory(3 * REGION_BYTES)
+    val overOutput = SharedMemory(REGION_BYTES)
+    val overToken = FakeToken()
+    check(
+        session.beginRequest(
+            threeFrameRequest(overMetadata),
+            overInput,
+            overOutput,
+            overToken
+        ) == ProcessingStatus.LIMIT_EXCEEDED
+    )
+    check(createCount == 0)
+    check(overInput.closeCount == 1)
+    check(overOutput.closeCount == 1)
+    check(overToken.linkCount == 0)
+    check(session.process() == ProcessingStatus.NOT_OPEN)
+}
+
+private fun testBeginRequestMappingFailureAfterSomeFramesReleasesOnce() {
+    resetBinder(PROXY_UID)
+    SharedMemory.resetUnmapCount()
+    val backend = SyntheticFrameProcessor()
+    val session = newSession(FrameProcessorProvider { backend })
+    val input = FailingMapMemory(3 * REGION_BYTES, 3)
+    val output = SharedMemory(REGION_BYTES)
+    val token = FakeToken()
+    check(
+        session.beginRequest(threeFrameRequest(), input, output, token) ==
+            ProcessingStatus.INVALID_FRAME
+    )
+    check(input.mapCount == 2)
+    check(input.closeCount == 3)
+    check(output.mapCount == 0)
+    check(output.closeCount == 1)
+    check(backend.closeCount == 1)
+    check(backend.processCount == 0)
+    check(token.linkCount == 0)
+    check(SharedMemory.unmapCount == 2)
+    check(session.process() == ProcessingStatus.NOT_OPEN)
+}
+
+private fun testBeginRequestReleaseOnCloseAndDeathOnce() {
+    resetBinder(PROXY_UID)
+    SharedMemory.resetUnmapCount()
+    val backend = SyntheticFrameProcessor()
+    val session = newSession(FrameProcessorProvider { backend })
+    val input = SharedMemory(3 * REGION_BYTES)
+    val output = SharedMemory(REGION_BYTES)
+    val token = FakeToken()
+    check(
+        session.beginRequest(threeFrameRequest(), input, output, token) ==
+            ProcessingStatus.OK
+    )
+    session.close()
+    check(input.closeCount == 3)
+    check(output.closeCount == 1)
+    check(backend.closeCount == 1)
+    check(token.unlinkCount == 1)
+    check(SharedMemory.unmapCount == 4)
+    check(session.process() == ProcessingStatus.NOT_OPEN)
+    session.close()
+    check(input.closeCount == 3)
+    check(output.closeCount == 1)
+    check(backend.closeCount == 1)
+    check(SharedMemory.unmapCount == 4)
+
+    SharedMemory.resetUnmapCount()
+    val dyingBackend = SyntheticFrameProcessor()
+    val dyingSession = newSession(FrameProcessorProvider { dyingBackend })
+    val dyingInput = SharedMemory(3 * REGION_BYTES)
+    val dyingOutput = SharedMemory(REGION_BYTES)
+    val dyingToken = FakeToken()
+    check(
+        dyingSession.beginRequest(
+            threeFrameRequest(),
+            dyingInput,
+            dyingOutput,
+            dyingToken
+        ) == ProcessingStatus.OK
+    )
+    dyingToken.fireDeath()
+    check(dyingInput.closeCount == 3)
+    check(dyingOutput.closeCount == 1)
+    check(dyingBackend.closeCount == 1)
+    check(SharedMemory.unmapCount == 4)
+    check(dyingSession.process() == ProcessingStatus.NOT_OPEN)
+    dyingSession.close()
+    check(dyingInput.closeCount == 3)
+    check(dyingOutput.closeCount == 1)
+    check(dyingBackend.closeCount == 1)
+    check(SharedMemory.unmapCount == 4)
+}
+
+private fun testBeginRequestBackendExceptionKeepsSessionOpen() {
+    resetBinder(PROXY_UID)
+    val backend = ThrowingFrameProcessor()
+    val session = newSession(FrameProcessorProvider { backend })
+    val input = SharedMemory(3 * REGION_BYTES)
+    val output = SharedMemory(REGION_BYTES)
+    val token = FakeToken()
+    check(
+        session.beginRequest(threeFrameRequest(), input, output, token) ==
+            ProcessingStatus.OK
+    )
+    check(session.process() == ProcessingStatus.BACKEND_FAILURE)
+    check(session.process() == ProcessingStatus.BACKEND_FAILURE)
+    check(backend.processCount == 2)
+    check(input.closeCount == 0)
+    check(output.closeCount == 0)
+    session.close()
+    check(input.closeCount == 3)
+    check(output.closeCount == 1)
+    check(backend.closeCount == 1)
+}
+
+private fun testBeginRequestAlreadyOpenForBothBeginForms() {
+    resetBinder(PROXY_UID)
+    val backend = SyntheticFrameProcessor()
+    val session = newSession(FrameProcessorProvider { backend })
+    val input = SharedMemory(3 * REGION_BYTES)
+    val output = SharedMemory(REGION_BYTES)
+    val token = FakeToken()
+    check(
+        session.beginRequest(threeFrameRequest(), input, output, token) ==
+            ProcessingStatus.OK
+    )
+    val oldInput = SharedMemory(REGION_BYTES)
+    val oldOutput = SharedMemory(REGION_BYTES)
+    val oldToken = FakeToken()
+    check(
+        session.begin(validSpec(), oldInput, validSpec(), oldOutput, oldToken) ==
+            ProcessingStatus.ALREADY_OPEN
+    )
+    check(oldInput.closeCount == 1)
+    check(oldOutput.closeCount == 1)
+    check(oldToken.linkCount == 0)
+    val secondInput = SharedMemory(3 * REGION_BYTES)
+    val secondOutput = SharedMemory(REGION_BYTES)
+    val secondToken = FakeToken()
+    check(
+        session.beginRequest(
+            threeFrameRequest(),
+            secondInput,
+            secondOutput,
+            secondToken
+        ) == ProcessingStatus.ALREADY_OPEN
+    )
+    check(secondInput.closeCount == 1)
+    check(secondOutput.closeCount == 1)
+    check(secondToken.linkCount == 0)
+    session.close()
+    check(input.closeCount == 3)
+    check(output.closeCount == 1)
+    check(backend.closeCount == 1)
+
+    val secondBackend = SyntheticFrameProcessor()
+    val secondSession = newSession(FrameProcessorProvider { secondBackend })
+    val firstInput = SharedMemory(REGION_BYTES)
+    val firstOutput = SharedMemory(REGION_BYTES)
+    val firstToken = FakeToken()
+    check(
+        secondSession.begin(
+            validSpec(),
+            firstInput,
+            validSpec(),
+            firstOutput,
+            firstToken
+        ) == ProcessingStatus.OK
+    )
+    val requestInput = SharedMemory(3 * REGION_BYTES)
+    val requestOutput = SharedMemory(REGION_BYTES)
+    val requestToken = FakeToken()
+    check(
+        secondSession.beginRequest(
+            threeFrameRequest(),
+            requestInput,
+            requestOutput,
+            requestToken
+        ) == ProcessingStatus.ALREADY_OPEN
+    )
+    check(requestInput.closeCount == 1)
+    check(requestOutput.closeCount == 1)
+    check(requestToken.linkCount == 0)
+    secondSession.close()
+    check(firstInput.closeCount == 1)
+    check(firstOutput.closeCount == 1)
+    check(secondBackend.closeCount == 1)
+}
+
+private fun testBeginRequestNullProviderReturnsUnavailable() {
+    resetBinder(PROXY_UID)
+    var createCount = 0
+    val session = newSession(FrameProcessorProvider {
+        createCount += 1
+        null
+    })
+    val input = SharedMemory(3 * REGION_BYTES)
+    val output = SharedMemory(REGION_BYTES)
+    val token = FakeToken()
+    check(
+        session.beginRequest(threeFrameRequest(), input, output, token) ==
+            ProcessingStatus.BACKEND_UNAVAILABLE
+    )
+    check(createCount == 1)
+    check(input.closeCount == 1)
+    check(output.closeCount == 1)
+    check(input.mapCount == 0)
+    check(output.mapCount == 0)
+    check(token.linkCount == 0)
+    check(session.process() == ProcessingStatus.NOT_OPEN)
+}
+
 private fun runCase(name: String, block: () -> Unit): Boolean {
     return try {
         block()
@@ -818,7 +1208,23 @@ fun main() {
         "serviceUnbindDoesNotCloseFactorySessions" to
             ::testServiceUnbindDoesNotCloseFactorySessions,
         "unauthorizedBeginProcessCloseThrowSecurityException" to
-            ::testUnauthorizedBeginProcessCloseThrowSecurityException
+            ::testUnauthorizedBeginProcessCloseThrowSecurityException,
+        "beginRequestDeliversMetadataAndFrames" to
+            ::testBeginRequestDeliversMetadataAndFrames,
+        "oldBeginDeliversSingleFrameAndEmptyMetadata" to
+            ::testOldBeginDeliversSingleFrameAndEmptyMetadata,
+        "beginRequestInvalidLeavesClosedAndNeverCreatesBackend" to
+            ::testBeginRequestInvalidLeavesClosedAndNeverCreatesBackend,
+        "beginRequestMappingFailureAfterSomeFramesReleasesOnce" to
+            ::testBeginRequestMappingFailureAfterSomeFramesReleasesOnce,
+        "beginRequestReleaseOnCloseAndDeathOnce" to
+            ::testBeginRequestReleaseOnCloseAndDeathOnce,
+        "beginRequestBackendExceptionKeepsSessionOpen" to
+            ::testBeginRequestBackendExceptionKeepsSessionOpen,
+        "beginRequestAlreadyOpenForBothBeginForms" to
+            ::testBeginRequestAlreadyOpenForBothBeginForms,
+        "beginRequestNullProviderReturnsUnavailable" to
+            ::testBeginRequestNullProviderReturnsUnavailable
     )
     var passed = 0
     var failed = 0

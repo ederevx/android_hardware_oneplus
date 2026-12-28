@@ -24,5 +24,19 @@ enum class FrameFormat(val code: Int, val planeCount: Int) {
     companion object {
         fun fromCode(code: Int): FrameFormat? =
             values().firstOrNull { it.code == code }
+
+        fun minimumPlaneLength(
+            width: Int,
+            height: Int,
+            plane: Int,
+            stride: Int
+        ): Long {
+            val rows = if (plane == 0) {
+                height.toLong()
+            } else {
+                (height.toLong() + 1L) / 2L
+            }
+            return stride.toLong() * rows
+        }
     }
 }

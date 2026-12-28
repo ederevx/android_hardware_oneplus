@@ -21,6 +21,8 @@ package org.lineageos.opcamera.processor
 import org.lineageos.opcamera.processing.FrameBuffers
 import org.lineageos.opcamera.processing.FrameFormat
 import org.lineageos.opcamera.processing.FrameProcessor
+import org.lineageos.opcamera.processing.FrameSpec
+import org.lineageos.opcamera.processing.ProcessingMetadata
 import org.lineageos.opcamera.processing.ProcessingStatus
 
 internal class SyntheticFrameProcessor : FrameProcessor {
@@ -28,13 +30,44 @@ internal class SyntheticFrameProcessor : FrameProcessor {
         private set
     var closeCount: Int = 0
         private set
+    var lastMetadata: ProcessingMetadata? = null
+        private set
+    var lastInputCount: Int = 0
+        private set
+    var lastInputSpecs: List<FrameSpec> = emptyList()
+        private set
+    var lastInputPlaneLengths: List<List<Int>> = emptyList()
+        private set
+    var lastOutputSpec: FrameSpec? = null
+        private set
+    var lastOutputPlaneLengths: List<Int> = emptyList()
+        private set
 
-    override fun process(input: FrameBuffers, output: FrameBuffers): ProcessingStatus {
+    override fun process(
+        metadata: ProcessingMetadata,
+        inputs: List<FrameBuffers>,
+        output: FrameBuffers
+    ): ProcessingStatus {
         processCount += 1
-        for (index in 0 until FrameFormat.YUV420_PLANAR.planeCount) {
-            val source = input.plane(index)
-            val target = output.plane(index)
-            target.put(source)
+        lastMetadata = metadata
+        lastInputCount = inputs.size
+        lastInputSpecs = inputs.map { it.spec }
+        lastInputPlaneLengths = inputs.map { frame ->
+            (0 until frame.spec.planes.size).map { index ->
+                frame.plane(index).limit()
+            }
+        }
+        lastOutputSpec = output.spec
+        lastOutputPlaneLengths = (0 until output.spec.planes.size).map { index ->
+            output.plane(index).limit()
+        }
+        if (inputs.isNotEmpty()) {
+            val source = inputs[0]
+            for (index in 0 until FrameFormat.YUV420_PLANAR.planeCount) {
+                val sourcePlane = source.plane(index)
+                val target = output.plane(index)
+                target.put(sourcePlane)
+            }
         }
         return ProcessingStatus.OK
     }
@@ -50,7 +83,11 @@ internal class FailingFrameProcessor : FrameProcessor {
     var closeCount: Int = 0
         private set
 
-    override fun process(input: FrameBuffers, output: FrameBuffers): ProcessingStatus {
+    override fun process(
+        metadata: ProcessingMetadata,
+        inputs: List<FrameBuffers>,
+        output: FrameBuffers
+    ): ProcessingStatus {
         processCount += 1
         return ProcessingStatus.BACKEND_FAILURE
     }
@@ -66,7 +103,11 @@ internal class ThrowingFrameProcessor : FrameProcessor {
     var closeCount: Int = 0
         private set
 
-    override fun process(input: FrameBuffers, output: FrameBuffers): ProcessingStatus {
+    override fun process(
+        metadata: ProcessingMetadata,
+        inputs: List<FrameBuffers>,
+        output: FrameBuffers
+    ): ProcessingStatus {
         processCount += 1
         throw IllegalStateException("backend failure")
     }

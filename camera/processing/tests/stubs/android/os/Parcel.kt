@@ -31,6 +31,12 @@ class Parcel {
         return values[index++]
     }
 
+    fun writeFloat(value: Float) {
+        writeInt(value.toRawBits())
+    }
+
+    fun readFloat(): Float = Float.fromBits(readInt())
+
     fun reset() {
         index = 0
     }
