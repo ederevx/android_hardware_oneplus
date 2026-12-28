@@ -31,5 +31,14 @@
             </intent-filter>
         </service>
 
+        <service
+            android:name=".OpCameraProcessingService"
+            android:exported="true">
+
+            <intent-filter>
+                <action android:name="org.lineageos.opcamera.processor.action.BIND_SESSION" />
+            </intent-filter>
+        </service>
+
     </application>
 </manifest>

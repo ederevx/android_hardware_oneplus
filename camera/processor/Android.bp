@@ -20,11 +20,30 @@ package {
 
 java_library {
     name: "opcamera-processor-aidl",
-    srcs: ["aidl/**/*.aidl"],
+    srcs: [
+        "aidl/org/lineageos/opcamera/processor/IOpCameraProcessor.aidl",
+    ],
     aidl: {
         local_include_dirs: ["aidl"],
     },
     sdk_version: "current",
+    installable: false,
+}
+
+java_library {
+    name: "opcamera-processing-aidl",
+    vendor: true,
+    srcs: [
+        "aidl/org/lineageos/opcamera/processing/FrameSpec.aidl",
+        "aidl/org/lineageos/opcamera/processing/PlaneSpec.aidl",
+        "aidl/org/lineageos/opcamera/processor/IProcessingSession.aidl",
+        "aidl/org/lineageos/opcamera/processor/IProcessingSessionFactory.aidl",
+    ],
+    aidl: {
+        local_include_dirs: ["aidl"],
+    },
+    sdk_version: "current",
+    libs: ["opcamera-processing"],
     installable: false,
 }
 
@@ -64,7 +83,11 @@ android_app {
     sdk_version: "current",
     min_sdk_version: "30",
 
-    static_libs: ["opcamera-processor-aidl"],
+    static_libs: [
+        "opcamera-processing",
+        "opcamera-processing-aidl",
+        "opcamera-processor-aidl",
+    ],
     jni_libs: ["libopcamera_processor_jni"],
     use_embedded_native_libs: true,
 
