@@ -27,6 +27,8 @@ namespace {
 constexpr uint32_t kSyntheticInput0 = 0x10000000u;
 constexpr uint32_t kSyntheticInput1 = 0x20000000u;
 constexpr uint32_t kSyntheticOutput = 0x30000000u;
+constexpr uint32_t kSyntheticRecord0 = 0x40000000u;
+constexpr uint32_t kSyntheticRecord1 = 0x50000000u;
 
 uint32_t ReadWord(const void *base, size_t offset) {
     uint32_t value = 0;
@@ -58,7 +60,9 @@ bool PrepareHostFixture(opcamera::SuperPhotoFixture &fixture) {
     return fixture.BuildAbi(
             SyntheticPointer(kSyntheticInput0),
             SyntheticPointer(kSyntheticInput1),
-            SyntheticPointer(kSyntheticOutput));
+            SyntheticPointer(kSyntheticOutput),
+            SyntheticPointer(kSyntheticRecord0),
+            SyntheticPointer(kSyntheticRecord1));
 }
 
 struct FakeCall {
@@ -79,16 +83,16 @@ int FakeSuperPhoto(void *context, void *descriptor,
     }
 
     call->layout_ok =
-            ReadWord(context, opcamera::kFrameCountOffset) ==
-                    opcamera::SuperPhotoFixture::kFrames &&
-            ReadWord(context, opcamera::kFramePointersOffset) ==
-                    kSyntheticInput0 &&
-            ReadWord(context,
-                     opcamera::kFramePointersOffset +
-                             sizeof(uint32_t)) ==
-                    kSyntheticInput1 &&
-            ReadWord(descriptor, 0) == kSyntheticOutput &&
-            ReadWord(argument, 0) == kSyntheticOutput;
+            ReadWord(context, 0xa4) == 2 &&
+            ReadWord(context, 0xac) == kSyntheticRecord0 &&
+            ReadWord(context, 0xb0) == kSyntheticRecord1 &&
+            ReadWord(context, 0x1bc) == 0 &&
+            ReadWord(context, 0xacf4) == 0 &&
+            ReadWord(descriptor, 0x0) == kSyntheticOutput &&
+            ReadWord(descriptor, 0x4) == 0 &&
+            ReadWord(descriptor, 0x8) == 640 &&
+            ReadWord(descriptor, 0xc) == 480 &&
+            ReadWord(argument, 0x0) == kSyntheticOutput;
 
     if (call->output_write_bytes > 0 &&
         call->output_data != nullptr) {
@@ -134,12 +138,34 @@ void BuildsTwoFrameContext() {
             prepared && context != nullptr &&
             fixture.ContextBuffer().Size() == 0xb000 &&
             ReadWord(context, 0xa4) == 2 &&
-            ReadWord(context, 0xac) == kSyntheticInput0 &&
-            ReadWord(context, 0xb0) == kSyntheticInput1 &&
+            ReadWord(context, 0xac) == kSyntheticRecord0 &&
+            ReadWord(context, 0xb0) == kSyntheticRecord1 &&
             ReadWord(context, 0x1bc) == 0 &&
             ReadWord(context, 0xacf4) == 0;
 
     ExpectCase("BuildsTwoFrameContext", ok);
+}
+
+void BuildsInputFrameRecords() {
+    opcamera::SuperPhotoFixture fixture;
+    const bool prepared = PrepareHostFixture(fixture);
+    const void *record0 = fixture.InputRecord(0).Data();
+    const void *record1 = fixture.InputRecord(1).Data();
+    const bool ok =
+            prepared &&
+            record0 != nullptr && record1 != nullptr &&
+            record0 != record1 &&
+            fixture.InputRecord(0).Size() == 0x10 &&
+            fixture.InputRecord(1).Size() == 0x10 &&
+            ReadWord(record0, 0x0) == kSyntheticInput0 &&
+            ReadWord(record0, 0x4) == 0 &&
+            ReadWord(record0, 0x8) == 640 &&
+            ReadWord(record0, 0xc) == 480 &&
+            ReadWord(record1, 0x0) == kSyntheticInput1 &&
+            ReadWord(record1, 0x4) == 0 &&
+            ReadWord(record1, 0x8) == 640 &&
+            ReadWord(record1, 0xc) == 480;
+    ExpectCase("BuildsInputFrameRecords", ok);
 }
 
 void BuildsDistinctOutputDescriptor() {
@@ -151,8 +177,11 @@ void BuildsDistinctOutputDescriptor() {
             fixture.Descriptor() != fixture.Context() &&
             fixture.Descriptor() != fixture.Argument() &&
             fixture.DescriptorBuffer().Size() == 0x100 &&
-            ReadWord(fixture.Descriptor(), 0) ==
-                    kSyntheticOutput;
+            ReadWord(fixture.Descriptor(), 0x0) ==
+                    kSyntheticOutput &&
+            ReadWord(fixture.Descriptor(), 0x4) == 0 &&
+            ReadWord(fixture.Descriptor(), 0x8) == 640 &&
+            ReadWord(fixture.Descriptor(), 0xc) == 480;
     ExpectCase("BuildsDistinctOutputDescriptor", ok);
 }
 
@@ -178,35 +207,16 @@ void LeavesUnknownWordsZero() {
             prepared &&
             AllZero(context, 0x04, 32) &&
             AllZero(context, 0x24, 128) &&
-            AllZero(context, 0, opcamera::kFrameCountOffset) &&
-            AllZero(context,
-                    opcamera::kFrameCountOffset + sizeof(uint32_t),
-                    opcamera::kFramePointersOffset -
-                            opcamera::kFrameCountOffset -
-                            sizeof(uint32_t)) &&
-            AllZero(context,
-                    opcamera::kFramePointersOffset +
-                            2 * sizeof(uint32_t),
-                    opcamera::kParameterOffset -
-                            opcamera::kFramePointersOffset -
-                            2 * sizeof(uint32_t)) &&
-            ReadWord(context, opcamera::kParameterOffset) == 0 &&
-            ReadWord(context, opcamera::kBufferArgumentOffset) == 0 &&
-            AllZero(context,
-                    opcamera::kParameterOffset + sizeof(uint32_t),
-                    opcamera::kBufferArgumentOffset -
-                            opcamera::kParameterOffset -
-                            sizeof(uint32_t)) &&
-            AllZero(context,
-                    opcamera::kBufferArgumentOffset +
-                            sizeof(uint32_t),
-                    opcamera::kContextBytes -
-                            opcamera::kBufferArgumentOffset -
-                            sizeof(uint32_t)) &&
-            AllZero(fixture.Descriptor(), sizeof(uint32_t),
-                    opcamera::kDescriptorBytes - sizeof(uint32_t)) &&
-            AllZero(fixture.Argument(), sizeof(uint32_t),
-                    opcamera::kArgumentBytes - sizeof(uint32_t));
+            AllZero(context, 0, 0xa4) &&
+            AllZero(context, 0xa8, 0xac - 0xa4 - 4) &&
+            AllZero(context, 0xb4, 0x1bc - 0xac - 8) &&
+            ReadWord(context, 0x1bc) == 0 &&
+            ReadWord(context, 0xacf4) == 0 &&
+            AllZero(context, 0x1c0, 0xacf4 - 0x1bc - 4) &&
+            AllZero(context, 0xacf8, 0xb000 - 0xacf4 - 4) &&
+            ReadWord(fixture.Descriptor(), 0x4) == 0 &&
+            AllZero(fixture.Descriptor(), 0x10, 0x100 - 0x10) &&
+            AllZero(fixture.Argument(), 4, 0x100 - 4);
     ExpectCase("LeavesUnknownWordsZero", ok);
 }
 
@@ -247,6 +257,43 @@ void RejectsUnrepresentableAddress() {
     const bool ok = true;
 #endif
     ExpectCase("RejectsUnrepresentableAddress", ok);
+}
+
+void RejectsInvalidFrameRecordAddresses() {
+    opcamera::SuperPhotoFixture fixture;
+    const bool prepared = fixture.PrepareBuffers();
+    const void *input0 = SyntheticPointer(kSyntheticInput0);
+    const void *input1 = SyntheticPointer(kSyntheticInput1);
+    const void *output = SyntheticPointer(kSyntheticOutput);
+    const void *record0 = SyntheticPointer(kSyntheticRecord0);
+    const void *record1 = SyntheticPointer(kSyntheticRecord1);
+    const bool null0 =
+            prepared &&
+            !fixture.BuildAbi(input0, input1, output,
+                              nullptr, record1);
+    const bool null1 =
+            prepared &&
+            !fixture.BuildAbi(input0, input1, output,
+                              record0, nullptr);
+    const bool duplicate =
+            prepared &&
+            !fixture.BuildAbi(input0, input1, output,
+                              record0, record0);
+#if UINTPTR_MAX > UINT32_MAX
+    const void *wide = reinterpret_cast<const void *>(
+            static_cast<uintptr_t>(UINT32_MAX) + 1);
+    const bool unrepresentable =
+            prepared &&
+            !fixture.BuildAbi(input0, input1, output,
+                              wide, record1) &&
+            !fixture.BuildAbi(input0, input1, output,
+                              record0, wide);
+#else
+    const bool unrepresentable = true;
+#endif
+    ExpectCase("RejectsInvalidFrameRecordAddresses",
+               prepared && null0 && null1 && duplicate &&
+                       unrepresentable);
 }
 
 void ProducesDeterministicPlanarFrames() {
@@ -368,6 +415,28 @@ void DetectsPaddingDamage() {
                call.layout_ok && slack > 0 && code == 12);
 }
 
+void DetectsFrameRecordPaddingDamage() {
+    opcamera::SuperPhotoFixture fixture;
+    const bool prepared = PrepareHostFixture(fixture);
+    const long page_value = sysconf(_SC_PAGESIZE);
+    if (!prepared || page_value <= 0) {
+        ExpectCase("DetectsFrameRecordPaddingDamage", false);
+        return;
+    }
+    FakeCall call;
+    call.output_write_bytes = 8;
+    const int status = RunFake(fixture, call);
+    const size_t page = static_cast<size_t>(page_value);
+    const size_t rounded = ((0x10 + page - 1) / page) * page;
+    const size_t slack = rounded - 0x10;
+    if (slack > 0) {
+        fixture.InputRecord(0).Data()[-1] ^= 0x01u;
+    }
+    const int code = fixture.Report(status);
+    ExpectCase("DetectsFrameRecordPaddingDamage",
+               call.layout_ok && slack > 0 && code == 12);
+}
+
 void AcceptsChangedOutput() {
     opcamera::SuperPhotoFixture fixture;
     const bool prepared = PrepareHostFixture(fixture);
@@ -383,22 +452,25 @@ void AcceptsChangedOutput() {
 
 int main() {
     BuildsTwoFrameContext();
+    BuildsInputFrameRecords();
     BuildsDistinctOutputDescriptor();
     BuildsNonNullArgumentStorage();
     LeavesUnknownWordsZero();
     RejectsOutOfRangeWrite();
     RejectsUnrepresentableAddress();
+    RejectsInvalidFrameRecordAddresses();
     ProducesDeterministicPlanarFrames();
     ReportsNonzeroReturn();
     DetectsUnchangedOutput();
     DetectsInputMutation();
     DetectsPaddingDamage();
+    DetectsFrameRecordPaddingDamage();
     AcceptsChangedOutput();
 
     if (failures != 0) {
         std::cerr << failures << " failed\n";
         return 1;
     }
-    std::cout << "12 passed\n";
+    std::cout << "15 passed\n";
     return 0;
 }
