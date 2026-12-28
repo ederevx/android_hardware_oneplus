@@ -129,18 +129,16 @@ void BuildsTwoFrameContext() {
     opcamera::SuperPhotoFixture fixture;
     const bool prepared = PrepareHostFixture(fixture);
     const void *context = fixture.Context();
+
     const bool ok =
             prepared && context != nullptr &&
-            fixture.ContextBuffer().Size() ==
-                    opcamera::kContextBytes &&
-            ReadWord(context, opcamera::kFrameCountOffset) ==
-                    opcamera::SuperPhotoFixture::kFrames &&
-            ReadWord(context, opcamera::kFramePointersOffset) ==
-                    kSyntheticInput0 &&
-            ReadWord(context,
-                     opcamera::kFramePointersOffset +
-                             sizeof(uint32_t)) ==
-                    kSyntheticInput1;
+            fixture.ContextBuffer().Size() == 0xb000 &&
+            ReadWord(context, 0xa4) == 2 &&
+            ReadWord(context, 0xac) == kSyntheticInput0 &&
+            ReadWord(context, 0xb0) == kSyntheticInput1 &&
+            ReadWord(context, 0x1bc) == 0 &&
+            ReadWord(context, 0xacf4) == 0;
+
     ExpectCase("BuildsTwoFrameContext", ok);
 }
 
@@ -152,8 +150,7 @@ void BuildsDistinctOutputDescriptor() {
             fixture.Descriptor() != nullptr &&
             fixture.Descriptor() != fixture.Context() &&
             fixture.Descriptor() != fixture.Argument() &&
-            fixture.DescriptorBuffer().Size() ==
-                    opcamera::kDescriptorBytes &&
+            fixture.DescriptorBuffer().Size() == 0x100 &&
             ReadWord(fixture.Descriptor(), 0) ==
                     kSyntheticOutput;
     ExpectCase("BuildsDistinctOutputDescriptor", ok);
@@ -167,8 +164,7 @@ void BuildsNonNullArgumentStorage() {
             fixture.Argument() != nullptr &&
             fixture.Argument() != fixture.Context() &&
             fixture.Argument() != fixture.Descriptor() &&
-            fixture.ArgumentBuffer().Size() ==
-                    opcamera::kArgumentBytes &&
+            fixture.ArgumentBuffer().Size() == 0x100 &&
             ReadWord(fixture.Argument(), 0) ==
                     kSyntheticOutput;
     ExpectCase("BuildsNonNullArgumentStorage", ok);
@@ -180,6 +176,8 @@ void LeavesUnknownWordsZero() {
     const void *context = fixture.Context();
     const bool ok =
             prepared &&
+            AllZero(context, 0x04, 32) &&
+            AllZero(context, 0x24, 128) &&
             AllZero(context, 0, opcamera::kFrameCountOffset) &&
             AllZero(context,
                     opcamera::kFrameCountOffset + sizeof(uint32_t),
@@ -256,6 +254,10 @@ void ProducesDeterministicPlanarFrames() {
     opcamera::SuperPhotoFixture second;
     const bool prepared =
             first.PrepareBuffers() && second.PrepareBuffers();
+    if (!prepared) {
+        ExpectCase("ProducesDeterministicPlanarFrames", false);
+        return;
+    }
     const uint8_t *input0 = first.InputBuffer(0).Data();
     const uint8_t *input1 = first.InputBuffer(1).Data();
     const uint8_t *output = first.OutputBuffer().Data();
@@ -345,13 +347,16 @@ void DetectsInputMutation() {
 void DetectsPaddingDamage() {
     opcamera::SuperPhotoFixture fixture;
     const bool prepared = PrepareHostFixture(fixture);
+    const long page_value = sysconf(_SC_PAGESIZE);
+    if (!prepared || page_value <= 0) {
+        ExpectCase("DetectsPaddingDamage", false);
+        return;
+    }
     FakeCall call;
     call.output_write_bytes = 8;
     const int status = RunFake(fixture, call);
-    const long page_value = sysconf(_SC_PAGESIZE);
-    const size_t page = page_value > 0
-            ? static_cast<size_t>(page_value) : 0;
-    const size_t rounded = page == 0 ? 0 :
+    const size_t page = static_cast<size_t>(page_value);
+    const size_t rounded =
             ((opcamera::kDescriptorBytes + page - 1) / page) *
                     page;
     const size_t slack = rounded - opcamera::kDescriptorBytes;
@@ -360,8 +365,7 @@ void DetectsPaddingDamage() {
     }
     const int code = fixture.Report(status);
     ExpectCase("DetectsPaddingDamage",
-               prepared && call.layout_ok && slack > 0 &&
-                       code == 12);
+               call.layout_ok && slack > 0 && code == 12);
 }
 
 void AcceptsChangedOutput() {
