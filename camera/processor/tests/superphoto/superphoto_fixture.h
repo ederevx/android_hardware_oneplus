@@ -70,6 +70,25 @@ class GuardedBuffer {
     size_t size_ = 0;
 };
 
+struct FrameChanges {
+    size_t y = 0;
+    size_t u = 0;
+    size_t v = 0;
+
+    size_t Total() const {
+        return y + u + v;
+    }
+};
+
+struct InputObservation {
+    uint32_t source_checksum = 0;
+    uint32_t working_checksum = 0;
+    bool source_mutated = false;
+    bool record_intact = false;
+    bool output_equals_source = false;
+    FrameChanges working_changes;
+};
+
 struct SuperPhotoFixture {
     static constexpr size_t kWidth = 640;
     static constexpr size_t kHeight = 480;
@@ -117,8 +136,8 @@ struct SuperPhotoFixture {
 
     bool Prepare();
     bool PrepareBuffers();
-    bool BuildAbi(const void *input0,
-                  const void *input1,
+    bool BuildAbi(const void *working0,
+                  const void *working1,
                   const void *output,
                   const void *record0,
                   const void *record1);
@@ -133,21 +152,25 @@ struct SuperPhotoFixture {
     uint32_t OutputChecksum() const;
 
     const GuardedBuffer &InputBuffer(size_t index) const;
+    const GuardedBuffer &WorkingInputBuffer(size_t index) const;
     const GuardedBuffer &InputRecord(size_t index) const;
     const GuardedBuffer &OutputBuffer() const;
     const GuardedBuffer &ContextBuffer() const;
     const GuardedBuffer &DescriptorBuffer() const;
     const GuardedBuffer &ArgumentBuffer() const;
 
+    InputObservation ObserveInput(size_t index) const;
     int Report(int status);
 
   private:
+    bool SourceIntact(size_t index) const;
     void GenerateFrame(uint8_t *frame, size_t index) const;
     bool WriteFrameRecord(GuardedBuffer &record,
                           const void *pixels);
 
     GuardedBuffer input0_;
     GuardedBuffer input1_;
+    GuardedBuffer working_inputs_[kFrames];
     GuardedBuffer output_;
     GuardedBuffer context_;
     GuardedBuffer descriptor_;
@@ -155,7 +178,10 @@ struct SuperPhotoFixture {
     GuardedBuffer input_records_[kFrames];
     uint32_t input0_checksum_ = 0;
     uint32_t input1_checksum_ = 0;
+    uint32_t working_checksums_[kFrames] = {};
+    uint8_t record_snapshots_[kFrames][kFrameRecordBytes] = {};
     bool prepared_ = false;
+    bool abi_ready_ = false;
 };
 
 }  // namespace opcamera

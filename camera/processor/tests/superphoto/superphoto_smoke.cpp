@@ -200,7 +200,11 @@ int main(int argc, char **) {
         return 4;
     }
 
-    printf("SUPERPHOTO FIXTURE id=vga-yuv420p-frame-records "
+    printf("SUPERPHOTO OWNERSHIP source_isolated=1 "
+           "working_bytes=%zu\n",
+           opcamera::SuperPhotoFixture::kFrameBytes *
+                   opcamera::SuperPhotoFixture::kFrames);
+    printf("SUPERPHOTO FIXTURE id=vga-yuv420p-working-copies "
            "frames=%zu width=%zu height=%zu frame_bytes=%zu "
            "input_bytes=%zu output_bytes=%zu\n",
            opcamera::SuperPhotoFixture::kFrames,
