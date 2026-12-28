@@ -99,3 +99,28 @@ android_app {
         enabled: false,
     },
 }
+
+cc_test {
+    name: "opcamera_superphoto_smoke",
+    owner: "oneplus",
+    vendor: true,
+    compile_multilib: "32",
+
+    srcs: [
+        "jni/opcamera_loader.cpp",
+        "tests/superphoto/superphoto_fixture.cpp",
+        "tests/superphoto/superphoto_smoke.cpp",
+    ],
+
+    local_include_dirs: ["jni"],
+    shared_libs: ["libdl"],
+
+    gtest: false,
+    stl: "none",
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
