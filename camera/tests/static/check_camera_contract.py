@@ -247,6 +247,29 @@ def main() -> int:
         "only the existing native probe JNI entry point remains and no direct vendor linkage was added",
     )
 
+    smoke_block = extract_module_block(
+        processor_bp, "opcamera_superphoto_smoke"
+    )
+
+    require(
+        bool(smoke_block) and
+        'compile_multilib: "32"' in smoke_block and
+        "vendor: true" in smoke_block and
+        "gtest: false" in smoke_block and
+        '"jni/opcamera_loader.cpp"' in smoke_block and
+        '"tests/superphoto/superphoto_smoke.cpp"' in smoke_block and
+        '"tests/superphoto/superphoto_fixture.cpp"' in smoke_block,
+        "SuperPhoto smoke is a standalone ARM32 vendor native test",
+    )
+
+    require(
+        "superphoto_smoke" not in app_block and
+        "tests/superphoto/" not in app_block and
+        "tests/superphoto/" not in jni_block and
+        "opcamera_superphoto_smoke" not in common_mk,
+        "SuperPhoto smoke is excluded from production packaging",
+    )
+
     held_probe = root / "hardware/oneplus/camera/probe"
     probe_references = [
         path for path in (root / "hardware/oneplus/camera").rglob("Android.bp")
