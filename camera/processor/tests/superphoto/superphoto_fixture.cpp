@@ -60,6 +60,123 @@ uint8_t LumaValue(size_t x, size_t y, size_t frame) {
             16 + ((x + y + frame * 3) % 220));
 }
 
+bool IsChromaU(uint8_t value) {
+    return value >= kChromaURangeMin &&
+           value <= kChromaURangeMax;
+}
+
+bool IsChromaV(uint8_t value) {
+    return value >= kChromaVRangeMin &&
+           value <= kChromaVRangeMax;
+}
+
+// Spatial chroma stimulus: 320 columns cover five complete 64-value
+// cycles per row, with odd column coefficients. The pattern is periodic
+// and non-injective; coordinate shifts can preserve values, so layout
+// comparisons remain bounded tightly packed VGA evidence.
+uint8_t ChromaU(size_t col, size_t row, size_t frame) {
+    return static_cast<uint8_t>(
+            kChromaURangeMin +
+            ((col + 3 * row + 7 * frame) % 64));
+}
+
+uint8_t ChromaV(size_t col, size_t row, size_t frame) {
+    return static_cast<uint8_t>(
+            kChromaVRangeMin +
+            ((5 * col + row + 11 * frame) % 64));
+}
+
+const char *LayoutName(ChromaLayout layout) {
+    switch (layout) {
+        case ChromaLayout::PLANAR:
+            return "PLANAR";
+        case ChromaLayout::PLANAR_VU:
+            return "PLANAR_VU";
+        case ChromaLayout::UV_INTERLEAVED:
+            return "UV_INTERLEAVED";
+        case ChromaLayout::VU_INTERLEAVED:
+            return "VU_INTERLEAVED";
+    }
+    return "UNKNOWN";
+}
+
+ChromaDifference DifferenceForLayout(
+        const LayoutComparison &comparison,
+        ChromaLayout layout) {
+    switch (layout) {
+        case ChromaLayout::PLANAR:
+            return comparison.planar;
+        case ChromaLayout::PLANAR_VU:
+            return comparison.planar_vu;
+        case ChromaLayout::UV_INTERLEAVED:
+            return comparison.uv;
+        case ChromaLayout::VU_INTERLEAVED:
+            return comparison.vu;
+    }
+    return ChromaDifference{};
+}
+
+void PrintChromaStatistics(const char *buffer,
+                           const ChromaStatistics &stats) {
+    printf("SUPERPHOTO CHROMA buffer=%s distinct=%zu "
+           "min=%u max=%u fill=%zu even_u=%zu even_v=%zu "
+           "odd_u=%zu odd_v=%zu\n",
+           buffer, stats.distinct,
+           static_cast<unsigned>(stats.minimum),
+           static_cast<unsigned>(stats.maximum),
+           stats.fill, stats.even_u, stats.even_v,
+           stats.odd_u, stats.odd_v);
+    printf("SUPERPHOTO PAIRS buffer=%s uu=%zu vv=%zu "
+           "uv=%zu vu=%zu other=%zu\n",
+           buffer, stats.uu, stats.vv,
+           stats.uv, stats.vu, stats.other);
+}
+
+void PrintLayoutComparisons(const char *buffer,
+                            size_t source,
+                            const LayoutComparison &comparison) {
+    if (!comparison.reference_valid) {
+        printf("SUPERPHOTO LAYOUT buffer=%s source=%zu "
+               "reference_valid=0\n",
+               buffer, source);
+        return;
+    }
+
+    const ChromaLayout layouts[] = {
+        ChromaLayout::PLANAR,
+        ChromaLayout::PLANAR_VU,
+        ChromaLayout::UV_INTERLEAVED,
+        ChromaLayout::VU_INTERLEAVED,
+    };
+    for (ChromaLayout layout : layouts) {
+        const ChromaDifference difference =
+                DifferenceForLayout(comparison, layout);
+        const bool y_equal =
+                comparison.reference_valid && comparison.y == 0;
+        const bool chroma_equal =
+                comparison.reference_valid &&
+                difference.u == 0 && difference.v == 0;
+        const bool frame_equal = y_equal && chroma_equal;
+        const size_t chroma_diff =
+                difference.u + difference.v;
+        const size_t frame_diff =
+                comparison.y + chroma_diff;
+        printf("SUPERPHOTO LAYOUT buffer=%s source=%zu "
+               "layout=%s reference_valid=1 "
+               "y_diff=%zu u_diff=%zu v_diff=%zu "
+               "chroma_diff=%zu frame_diff=%zu "
+               "y_equal=%d chroma_equal=%d frame_equal=%d "
+               "u_in_range=%zu v_in_range=%zu\n",
+               buffer, source, LayoutName(layout),
+               comparison.y, difference.u, difference.v,
+               chroma_diff, frame_diff,
+               y_equal ? 1 : 0, chroma_equal ? 1 : 0,
+               frame_equal ? 1 : 0,
+               difference.u_in_range,
+               difference.v_in_range);
+    }
+}
+
 size_t PageSize() {
     const long page = sysconf(_SC_PAGESIZE);
     return page > 0 ? static_cast<size_t>(page) : 0;
@@ -186,9 +303,17 @@ void SuperPhotoFixture::GenerateFrame(uint8_t *frame,
         }
     }
 
-    memset(frame + kYBytes, kChromaU, kChromaBytes);
-    memset(frame + kYBytes + kChromaBytes,
-           kChromaV, kChromaBytes);
+    const size_t chroma_width = kWidth / 2;
+    const size_t chroma_height = kHeight / 2;
+    uint8_t *u = frame + kYBytes;
+    uint8_t *v = u + kChromaBytes;
+    for (size_t row = 0; row < chroma_height; ++row) {
+        for (size_t col = 0; col < chroma_width; ++col) {
+            const size_t i = row * chroma_width + col;
+            u[i] = ChromaU(col, row, index);
+            v[i] = ChromaV(col, row, index);
+        }
+    }
 }
 
 bool SuperPhotoFixture::PrepareBuffers() {
@@ -448,15 +573,17 @@ bool SuperPhotoFixture::SourceIntact(size_t index) const {
             }
         }
     }
-    const size_t u_end = kYBytes + kChromaBytes;
-    for (size_t i = kYBytes; i < u_end; ++i) {
-        if (data[i] != kChromaU) {
-            return false;
-        }
-    }
-    for (size_t i = u_end; i < kFrameBytes; ++i) {
-        if (data[i] != kChromaV) {
-            return false;
+    const size_t chroma_width = kWidth / 2;
+    const size_t chroma_height = kHeight / 2;
+    const uint8_t *u = data + kYBytes;
+    const uint8_t *v = u + kChromaBytes;
+    for (size_t row = 0; row < chroma_height; ++row) {
+        for (size_t col = 0; col < chroma_width; ++col) {
+            const size_t i = row * chroma_width + col;
+            if (u[i] != ChromaU(col, row, index) ||
+                v[i] != ChromaV(col, row, index)) {
+                return false;
+            }
         }
     }
     return true;
@@ -507,6 +634,201 @@ InputObservation SuperPhotoFixture::ObserveInput(
                        kFrameBytes) == 0;
     }
     return observation;
+}
+
+DecodedChroma SuperPhotoFixture::DecodeChroma(
+        const uint8_t *chroma, ChromaLayout layout) {
+    switch (layout) {
+        case ChromaLayout::PLANAR:
+            return {{chroma, 1}, {chroma + kChromaBytes, 1}};
+        case ChromaLayout::PLANAR_VU:
+            return {{chroma + kChromaBytes, 1}, {chroma, 1}};
+        case ChromaLayout::UV_INTERLEAVED:
+            return {{chroma, 2}, {chroma + 1, 2}};
+        case ChromaLayout::VU_INTERLEAVED:
+            return {{chroma + 1, 2}, {chroma, 2}};
+    }
+    return {{nullptr, 0}, {nullptr, 0}};
+}
+
+ChromaDifference SuperPhotoFixture::CompareChroma(
+        const DecodedChroma &actual,
+        const uint8_t *source_u,
+        const uint8_t *source_v) {
+    ChromaDifference difference;
+    if (actual.u.data == nullptr ||
+        actual.v.data == nullptr ||
+        actual.u.step == 0 || actual.v.step == 0 ||
+        source_u == nullptr || source_v == nullptr) {
+        return difference;
+    }
+
+    for (size_t i = 0; i < kChromaBytes; ++i) {
+        const uint8_t u_value =
+                actual.u.data[i * actual.u.step];
+        const uint8_t v_value =
+                actual.v.data[i * actual.v.step];
+        difference.u += u_value != source_u[i];
+        difference.v += v_value != source_v[i];
+        if (IsChromaU(u_value)) {
+            ++difference.u_in_range;
+        }
+        if (IsChromaV(v_value)) {
+            ++difference.v_in_range;
+        }
+    }
+    return difference;
+}
+
+LayoutComparison SuperPhotoFixture::CompareLayouts(
+        const uint8_t *actual,
+        const uint8_t *source,
+        bool reference_valid) {
+    LayoutComparison comparison;
+    comparison.reference_valid = reference_valid;
+    if (!reference_valid || actual == nullptr || source == nullptr) {
+        return comparison;
+    }
+
+    comparison.y = CountDifferences(actual, source, 0, kYBytes);
+    const uint8_t *actual_chroma = actual + kYBytes;
+    const uint8_t *source_u = source + kYBytes;
+    const uint8_t *source_v = source_u + kChromaBytes;
+    comparison.planar = CompareChroma(
+            DecodeChroma(actual_chroma, ChromaLayout::PLANAR),
+            source_u, source_v);
+    comparison.planar_vu = CompareChroma(
+            DecodeChroma(actual_chroma, ChromaLayout::PLANAR_VU),
+            source_u, source_v);
+    comparison.uv = CompareChroma(
+            DecodeChroma(actual_chroma,
+                         ChromaLayout::UV_INTERLEAVED),
+            source_u, source_v);
+    comparison.vu = CompareChroma(
+            DecodeChroma(actual_chroma,
+                         ChromaLayout::VU_INTERLEAVED),
+            source_u, source_v);
+    return comparison;
+}
+
+ChromaStatistics SuperPhotoFixture::AnalyzeChroma(
+        const uint8_t *chroma) {
+    ChromaStatistics stats;
+    if (chroma == nullptr) {
+        return stats;
+    }
+
+    bool seen[256] = {};
+    uint8_t minimum = 255;
+    uint8_t maximum = 0;
+    for (size_t i = 0; i < 2 * kChromaBytes; i += 2) {
+        const uint8_t a = chroma[i];
+        const uint8_t b = chroma[i + 1];
+
+        seen[a] = true;
+        seen[b] = true;
+        if (a < minimum) {
+            minimum = a;
+        }
+        if (a > maximum) {
+            maximum = a;
+        }
+        if (b < minimum) {
+            minimum = b;
+        }
+        if (b > maximum) {
+            maximum = b;
+        }
+        if (a == kOutputFill) {
+            ++stats.fill;
+        }
+        if (b == kOutputFill) {
+            ++stats.fill;
+        }
+
+        const bool a_u = IsChromaU(a);
+        const bool a_v = IsChromaV(a);
+        const bool b_u = IsChromaU(b);
+        const bool b_v = IsChromaV(b);
+        if (a_u) {
+            ++stats.even_u;
+        }
+        if (a_v) {
+            ++stats.even_v;
+        }
+        if (b_u) {
+            ++stats.odd_u;
+        }
+        if (b_v) {
+            ++stats.odd_v;
+        }
+
+        if (a_u && b_u) {
+            ++stats.uu;
+        } else if (a_v && b_v) {
+            ++stats.vv;
+        } else if (a_u && b_v) {
+            ++stats.uv;
+        } else if (a_v && b_u) {
+            ++stats.vu;
+        } else {
+            ++stats.other;
+        }
+    }
+
+    for (size_t value = 0; value < 256; ++value) {
+        stats.distinct += seen[value];
+    }
+    stats.minimum = minimum;
+    stats.maximum = maximum;
+    return stats;
+}
+
+ChromaStatistics SuperPhotoFixture::AnalyzeOutputChroma() const {
+    if (!prepared_ || output_.Data() == nullptr ||
+        output_.Size() < kFrameBytes) {
+        return ChromaStatistics{};
+    }
+    return AnalyzeChroma(output_.Data() + kYBytes);
+}
+
+ChromaStatistics SuperPhotoFixture::AnalyzeWorkingChroma(
+        size_t index) const {
+    if (index >= kFrames || !prepared_ ||
+        working_inputs_[index].Data() == nullptr ||
+        working_inputs_[index].Size() < kFrameBytes) {
+        return ChromaStatistics{};
+    }
+    return AnalyzeChroma(
+            working_inputs_[index].Data() + kYBytes);
+}
+
+LayoutComparison SuperPhotoFixture::CompareFrameToSource(
+        const uint8_t *actual, size_t source_index) const {
+    if (!prepared_ || source_index >= kFrames || actual == nullptr) {
+        return LayoutComparison{};
+    }
+    const GuardedBuffer &source = InputBuffer(source_index);
+    const uint8_t *source_data = source.Data();
+    if (source_data == nullptr || source.Size() < kFrameBytes) {
+        return LayoutComparison{};
+    }
+    const bool reference_valid = SourceIntact(source_index);
+    return CompareLayouts(actual, source_data, reference_valid);
+}
+
+LayoutComparison SuperPhotoFixture::CompareOutputToSource(
+        size_t source_index) const {
+    return CompareFrameToSource(output_.Data(), source_index);
+}
+
+LayoutComparison SuperPhotoFixture::CompareWorkingToSource(
+        size_t index) const {
+    if (index >= kFrames) {
+        return LayoutComparison{};
+    }
+    return CompareFrameToSource(
+            working_inputs_[index].Data(), index);
 }
 
 int SuperPhotoFixture::Report(int status) {
@@ -594,6 +916,16 @@ int SuperPhotoFixture::Report(int status) {
            observations[1].record_intact ? 1 : 0);
     printf("SUPERPHOTO INPUT mutated=%d\n", mutated ? 1 : 0);
     printf("SUPERPHOTO GUARDS intact=%d\n", guards ? 1 : 0);
+
+    PrintChromaStatistics("output", AnalyzeOutputChroma());
+    PrintChromaStatistics("working0", AnalyzeWorkingChroma(0));
+    PrintChromaStatistics("working1", AnalyzeWorkingChroma(1));
+    PrintLayoutComparisons("output", 0, CompareOutputToSource(0));
+    PrintLayoutComparisons("output", 1, CompareOutputToSource(1));
+    PrintLayoutComparisons("working0", 0,
+                           CompareWorkingToSource(0));
+    PrintLayoutComparisons("working1", 1,
+                           CompareWorkingToSource(1));
 
     int code = 0;
     const char *classification = "success";
