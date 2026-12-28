@@ -283,6 +283,61 @@ void NormalRunDoesNotOpenExcludedLibraries() {
     ExpectCase("NormalRunDoesNotOpenExcludedLibraries", ok, state, 0, loader.Result());
 }
 
+void ResolveCoreSymbolBeforeChecksFails() {
+    FakeState state;
+    AddAllAvailable(state);
+    opcamera::Loader loader(FakeOps(), &state);
+    const bool ok = loader.ResolveCoreSymbol("do_superphoto") == nullptr;
+    ExpectCase("ResolveCoreSymbolBeforeChecksFails", ok, state, 0, 0);
+}
+
+void ResolveCoreSymbolReturnsVerifiedAddress() {
+    FakeState state;
+    AddAllAvailable(state);
+    opcamera::Loader loader(FakeOps(), &state);
+    loader.RunChecks();
+    void *symbol = loader.ResolveCoreSymbol("do_superphoto");
+    const bool ok = symbol != nullptr && state.symbol_sources.count(symbol) != 0;
+    ExpectCase("ResolveCoreSymbolReturnsVerifiedAddress", ok, state, 0, loader.Result());
+}
+
+void ResolveCoreSymbolRejectsMissingSymbol() {
+    FakeState state;
+    AddAllAvailable(state);
+    opcamera::Loader loader(FakeOps(), &state);
+    loader.RunChecks();
+    state.missing_symbols.insert("do_absent_symbol");
+    const bool ok = loader.ResolveCoreSymbol("do_absent_symbol") == nullptr &&
+                    ContainsLog(state, "SYM do_absent_symbol MISSING ");
+    ExpectCase("ResolveCoreSymbolRejectsMissingSymbol", ok, state, 0, loader.Result());
+}
+
+void ResolveCoreSymbolRejectsWrongSource() {
+    FakeState state;
+    AddAllAvailable(state);
+    opcamera::Loader loader(FakeOps(), &state);
+    loader.RunChecks();
+    for (auto &entry : state.handle_sources) {
+        if (entry.second == "libopcamera_native_modules.so") {
+            entry.second = "libwrong_source.so";
+        }
+    }
+    const bool ok = loader.ResolveCoreSymbol("do_superphoto") == nullptr &&
+                    ContainsLog(state, "SYM do_superphoto WRONG_SOURCE libwrong_source.so");
+    ExpectCase("ResolveCoreSymbolRejectsWrongSource", ok, state, 0, loader.Result());
+}
+
+void ResolveCoreSymbolRejectsFailedInventory() {
+    FakeState state;
+    AddAllAvailable(state);
+    state.available_libraries.erase("libmpbase.so");
+    opcamera::Loader loader(FakeOps(), &state);
+    loader.RunChecks();
+    const bool ok = loader.Result() == 2 &&
+                    loader.ResolveCoreSymbol("do_superphoto") == nullptr;
+    ExpectCase("ResolveCoreSymbolRejectsFailedInventory", ok, state, 2, loader.Result());
+}
+
 }  // namespace
 
 int main() {
@@ -297,11 +352,16 @@ int main() {
     RequiredLibraryAndSymbolFailure();
     DiagnosticFailureCannotClearRequiredFailure();
     NormalRunDoesNotOpenExcludedLibraries();
+    ResolveCoreSymbolBeforeChecksFails();
+    ResolveCoreSymbolReturnsVerifiedAddress();
+    ResolveCoreSymbolRejectsMissingSymbol();
+    ResolveCoreSymbolRejectsWrongSource();
+    ResolveCoreSymbolRejectsFailedInventory();
 
     if (failures != 0) {
         std::cerr << failures << " failed\n";
         return 1;
     }
-    std::cout << "11 passed\n";
+    std::cout << "16 passed\n";
     return 0;
 }

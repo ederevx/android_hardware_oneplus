@@ -41,6 +41,7 @@ class Loader {
     Loader(const LoaderOps &ops, void *ctx);
     void RunChecks();
     void LoadDiagnosticDependencies();
+    void *ResolveCoreSymbol(const char *name) const;
     int Result() const;
 
   private:
@@ -50,7 +51,8 @@ class Loader {
     void CheckWatermarkSymbols();
     void CheckExpectedAbsent(const char *name);
     void CheckPaths();
-    bool ResolveSymbol(void *handle, const char *name, const char *expected_source);
+    void *ResolveSymbol(void *handle, const char *name,
+                        const char *expected_source) const;
     void Log(int level, const char *format, ...) const;
 
     LoaderOps ops_;

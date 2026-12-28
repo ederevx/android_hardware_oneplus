@@ -158,10 +158,11 @@ void Loader::LoadCoreLibrary() {
     core_handle_ = LoadDependency(kCoreLibrary, kCoreFlags, DependencyKind::kRequired);
 }
 
-bool Loader::ResolveSymbol(void *handle, const char *name, const char *expected_source) {
+void *Loader::ResolveSymbol(void *handle, const char *name,
+                            const char *expected_source) const {
     if (handle == nullptr) {
         Log(kLogError, "SYM %s MISSING", name);
-        return false;
+        return nullptr;
     }
 
     ops_.error(ctx_);
@@ -170,23 +171,30 @@ bool Loader::ResolveSymbol(void *handle, const char *name, const char *expected_
 
     if (error != nullptr || symbol == nullptr) {
         Log(kLogError, "SYM %s MISSING %s", name, error != nullptr ? error : "null");
-        return false;
+        return nullptr;
     }
 
     const char *path = ops_.symbol_source(ctx_, symbol);
     if (path == nullptr) {
         Log(kLogError, "SYM %s NO_SOURCE", name);
-        return false;
+        return nullptr;
     }
 
     const char *source = BaseName(path);
     if (strcmp(source, expected_source) != 0) {
         Log(kLogError, "SYM %s WRONG_SOURCE %s", name, source);
-        return false;
+        return nullptr;
     }
 
     Log(kLogInfo, "SYM %s OK %s", name, source);
-    return true;
+    return symbol;
+}
+
+void *Loader::ResolveCoreSymbol(const char *name) const {
+    if (name == nullptr || core_handle_ == nullptr || Result() != 0) {
+        return nullptr;
+    }
+    return ResolveSymbol(core_handle_, name, kCoreLibrary);
 }
 
 void Loader::CheckExpectedAbsent(const char *name) {
