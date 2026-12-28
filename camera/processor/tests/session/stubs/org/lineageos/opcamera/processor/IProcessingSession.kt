@@ -37,16 +37,16 @@ interface IProcessingSession {
         clientToken: IBinder
     ): Int
 
+    fun process(): Int
+
+    fun close()
+
     fun beginRequest(
         request: ProcessingRequest,
         inputMemory: SharedMemory,
         outputMemory: SharedMemory,
         clientToken: IBinder
     ): Int
-
-    fun process(): Int
-
-    fun close()
 
     abstract class Stub : Binder(), IProcessingSession
 }
