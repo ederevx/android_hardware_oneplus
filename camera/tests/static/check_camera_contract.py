@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import hashlib
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -24,6 +25,25 @@ def extract_block(text: str, marker: str) -> str:
             if depth == 0:
                 return text[brace + 1:index]
     raise ValueError(f"unclosed block after {marker}")
+
+
+def extract_module_block(text: str, name: str) -> str:
+    marker = f'name: "{name}"'
+    name_index = text.find(marker)
+    if name_index < 0:
+        return ""
+    brace = text.rfind("{", 0, name_index)
+    if brace < 0:
+        return ""
+    depth = 0
+    for index in range(brace, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace + 1:index]
+    return ""
 
 
 def strip_comments(text: str) -> str:
@@ -289,6 +309,178 @@ def main() -> int:
     require(
         len(ext_srcs) == len(actual_kotlin) and sorted(ext_srcs) == actual_kotlin,
         "Makefile EXT_KOTLIN_SRCS matches every Kotlin source under extensions/src/java",
+    )
+
+    processing_session_aidl = (
+        root / "hardware/oneplus/camera/processor/aidl/org/lineageos/opcamera/processor/IProcessingSession.aidl"
+    ).read_text(encoding="utf-8")
+    session_code = strip_comments(processing_session_aidl)
+    session_match = re.search(
+        r"interface\s+IProcessingSession\s*\{(.*?)\}",
+        session_code,
+        re.DOTALL,
+    )
+    normalized_session = " ".join(session_match.group(1).split()) if session_match else ""
+    expected_session = (
+        "int begin(in FrameSpec inputSpec, in SharedMemory inputMemory, "
+        "in FrameSpec outputSpec, in SharedMemory outputMemory, "
+        "in IBinder clientToken); int process(); void close();"
+    )
+    frame_spec_aidl = (
+        root / "hardware/oneplus/camera/processor/aidl/org/lineageos/opcamera/processing/FrameSpec.aidl"
+    ).read_text(encoding="utf-8")
+    plane_spec_aidl = (
+        root / "hardware/oneplus/camera/processor/aidl/org/lineageos/opcamera/processing/PlaneSpec.aidl"
+    ).read_text(encoding="utf-8")
+    frame_spec_code = strip_comments(frame_spec_aidl)
+    plane_spec_code = strip_comments(plane_spec_aidl)
+    require(
+        normalized_session == expected_session and
+        "import android.os.IBinder;" in session_code and
+        "import android.os.SharedMemory;" in session_code and
+        "import org.lineageos.opcamera.processing.FrameSpec;" in session_code and
+        re.search(
+            r"^\s*package\s+org\.lineageos\.opcamera\.processing\s*;",
+            frame_spec_code,
+            re.MULTILINE,
+        ) is not None and
+        re.search(r"^\s*parcelable\s+FrameSpec\s*;", frame_spec_code, re.MULTILINE) is not None and
+        re.search(
+            r"^\s*package\s+org\.lineageos\.opcamera\.processing\s*;",
+            plane_spec_code,
+            re.MULTILINE,
+        ) is not None and
+        re.search(r"^\s*parcelable\s+PlaneSpec\s*;", plane_spec_code, re.MULTILINE) is not None and
+        re.search(r"\blong\b|byte\s*\[\s*\]", session_code) is None,
+        "IProcessingSession matches the exact begin/process/close contract and parcelables are declared",
+    )
+
+    services = processor_root.findall("./application/service")
+    processing_service = next(
+        (
+            item for item in services
+            if item.attrib.get(ANDROID + "name") == ".OpCameraProcessingService"
+        ),
+        None,
+    )
+    processing_actions = (
+        service_actions(processing_service) if processing_service is not None else set()
+    )
+    vendor_services = [item for item in services if vendor_action in service_actions(item)]
+    processing_service_source = (
+        root / "hardware/oneplus/camera/processor/src/org/lineageos/opcamera/processor/OpCameraProcessingService.kt"
+    ).read_text(encoding="utf-8")
+    processing_service_code = strip_comments(processing_service_source)
+    processing_bind = extract_block(processing_service_code, "override fun onBind")
+    factory_aidl = (
+        root / "hardware/oneplus/camera/processor/aidl/org/lineageos/opcamera/processor/IProcessingSessionFactory.aidl"
+    ).read_text(encoding="utf-8")
+    factory_aidl_code = strip_comments(factory_aidl)
+    factory_source = (
+        root / "hardware/oneplus/camera/processor/src/org/lineageos/opcamera/processor/ProcessingSessionFactoryBinder.kt"
+    ).read_text(encoding="utf-8")
+    factory_source_code = strip_comments(factory_source)
+    require(
+        processing_service is not None and
+        processing_service.attrib.get(ANDROID + "exported") == "true" and
+        processing_actions == {"org.lineageos.opcamera.processor.action.BIND_SESSION"} and
+        vendor_action not in processing_actions and
+        len(vendor_services) == 1 and
+        vendor_services[0].attrib.get(ANDROID + "name") == ".OpCameraProcessorService" and
+        "intent?.action != ACTION_BIND_SESSION" in processing_bind and
+        "return null" in processing_bind and
+        "return factory" in processing_bind and
+        "const val ACTION_BIND_SESSION =" in processing_service_code and
+        '"org.lineageos.opcamera.processor.action.BIND_SESSION"' in processing_service_code and
+        "package org.lineageos.opcamera.processor;" in factory_aidl_code and
+        "import org.lineageos.opcamera.processor.IProcessingSession;" in factory_aidl_code and
+        re.search(
+            r"interface\s+IProcessingSessionFactory\s*\{\s*IProcessingSession\s+createSession\(\)\s*;\s*\}",
+            factory_aidl_code,
+        ) is not None and
+        'authorizer.enforce("createSession")' in factory_source_code and
+        "return ProcessingSessionBinder(authorizer, registry, backends)" in factory_source_code,
+        "OpCameraProcessingService is exported with BIND_SESSION only, no VENDOR_ACTION, factory onBind gate, and independent session creation",
+    )
+
+    production_roots = [
+        root / "hardware/oneplus/camera/processing/src",
+        root / "hardware/oneplus/camera/processor/src",
+        root / "hardware/oneplus/camera/extensions/src",
+    ]
+    production_sources = [
+        path
+        for source_root in production_roots if source_root.exists()
+        for path in source_root.rglob("*")
+        if path.is_file() and path.suffix in (".kt", ".java")
+    ]
+    offending_names: list[str] = []
+    frame_implementors: list[str] = []
+    for path in production_sources:
+        text = strip_comments(path.read_text(encoding="utf-8"))
+        if re.search(
+            r"\b(?:Synthetic|Mock|Fake|Failing|Throwing)\w*",
+            text,
+            flags=re.IGNORECASE,
+        ):
+            offending_names.append(str(path.relative_to(root)))
+        if (
+            re.search(
+                r"\b(?:class|object)\s+\w+\s*(?:\([^)]*\))?\s*:\s*[^{\n]*\bFrameProcessor\b",
+                text,
+            ) or
+            re.search(r"\bobject\s*:\s*[^{\n]*\bFrameProcessor\b", text) or
+            re.search(r"\bimplements\s+[^{]*\bFrameProcessor\b", text)
+        ):
+            frame_implementors.append(str(path.relative_to(root)))
+    require(
+        not offending_names and
+        not frame_implementors and
+        "FrameProcessorProvider { null }" in processing_service_code,
+        "production camera sources keep FrameProcessor unimplemented and ship a null provider",
+    )
+
+    require(
+        hashlib.sha256(
+            (root / "hardware/oneplus/camera/extensions/Android.bp").read_bytes()
+        ).hexdigest() ==
+        "1d4f1111e4832f1f89b2c64bc120cc3104e0d2ea8ac2b3fba72191cdbea1bf07" and
+        hashlib.sha256(
+            (root / "hardware/oneplus/camera/extensions/jarjar-rules.txt").read_bytes()
+        ).hexdigest() ==
+        "bb4c2ae2f4d00e27182471be4c651c4f3176c395a67cda307e9a40e192480923",
+        "extension Android.bp and jarjar-rules.txt keep recorded G2b hashes",
+    )
+
+    extensions_root = root / "hardware/oneplus/camera/extensions"
+    processing_refs = [
+        str(path.relative_to(root))
+        for path in extensions_root.rglob("*")
+        if path.is_file() and b"opcamera-processing" in path.read_bytes()
+    ]
+    legacy_aidl_block = extract_module_block(processor_bp, "opcamera-processor-aidl")
+    processing_aidl_block = extract_module_block(processor_bp, "opcamera-processing-aidl")
+    require(
+        'name: "opcamera-processor-aidl"' in processor_bp and
+        "IOpCameraProcessor.aidl" in legacy_aidl_block and
+        "aidl/**/*.aidl" not in legacy_aidl_block and
+        "opcamera-processing" not in legacy_aidl_block and
+        all(
+            f'"{name}"' in app_block
+            for name in (
+                "opcamera-processing",
+                "opcamera-processing-aidl",
+                "opcamera-processor-aidl",
+            )
+        ) and
+        re.search(
+            r'^\s*libs\s*:\s*\[\s*"opcamera-processing"\s*,?\s*\]\s*,',
+            processing_aidl_block,
+            re.MULTILINE,
+        ) is not None and
+        "IProcessingSessionFactory.aidl" in processing_aidl_block and
+        not processing_refs,
+        "extension client retains only the original processor AIDL dependency and processing classes stay isolated",
     )
 
     if failures:
