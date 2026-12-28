@@ -41,6 +41,27 @@ private fun specWith(
     planes: List<PlaneSpec> = validPlanes()
 ): FrameSpec = FrameSpec(width, height, formatCode, planes)
 
+private fun frameAt(base: Int): FrameSpec = FrameSpec(
+    4,
+    4,
+    FrameFormat.YUV420_PLANAR,
+    listOf(
+        PlaneSpec(base, 4, 16),
+        PlaneSpec(base + 16, 2, 4),
+        PlaneSpec(base + 20, 2, 4)
+    )
+)
+
+private fun frameSetOf(count: Int): FrameSetSpec =
+    FrameSetSpec((0 until count).map { frameAt(it * REGION_BYTES) })
+
+private fun requestWithMetadata(metadata: ProcessingMetadata): ProcessingRequest =
+    ProcessingRequest(
+        FrameSetSpec(listOf(validSpec())),
+        validSpec(),
+        metadata
+    )
+
 private fun expectBadParcelable(block: () -> Unit) {
     try {
         block()
@@ -273,6 +294,567 @@ private fun testFrameSpecRejectsInvalidPlaneCount() {
     }
 }
 
+private fun testFrameSetSpecParcelRoundTrip() {
+    for (count in listOf(1, 2, ProcessingLimits.MAX_INPUT_FRAMES)) {
+        val set = frameSetOf(count)
+        val parcel = Parcel()
+        set.writeToParcel(parcel, 0)
+        parcel.reset()
+        val copy = FrameSetSpec.CREATOR.createFromParcel(parcel)
+        check(copy.frames.size == count)
+        for (index in 0 until count) {
+            check(copy.frames[index] !== set.frames[index])
+            check(copy.frames[index].width == 4)
+            check(copy.frames[index].height == 4)
+            check(copy.frames[index].format == FrameFormat.YUV420_PLANAR)
+            check(
+                copy.frames[index].planes.map { Triple(it.offset, it.stride, it.length) } ==
+                    set.frames[index].planes.map { Triple(it.offset, it.stride, it.length) }
+            )
+        }
+    }
+
+    val mutable = ArrayList<FrameSpec>()
+    mutable.add(validSpec())
+    val immutable = FrameSetSpec(mutable)
+    mutable.clear()
+    check(immutable.frames.size == 1)
+
+    for (count in listOf(ProcessingLimits.MAX_INPUT_FRAMES + 1, -1)) {
+        val parcel = Parcel()
+        parcel.writeInt(count)
+        parcel.reset()
+        expectBadParcelable {
+            FrameSetSpec.CREATOR.createFromParcel(parcel)
+        }
+    }
+}
+
+private fun testMetadataParcelRoundTrip() {
+    val sourceInts = intArrayOf(1, 2, 3, 4)
+    val arrayEntry = MetadataEntry(
+        ProcessingMetadata.KEY_FACE_RECTS,
+        ProcessingMetadata.TYPE_INT_ARRAY,
+        0,
+        0f,
+        sourceInts
+    )
+    sourceInts[0] = 99
+    check(arrayEntry.ints.contentEquals(intArrayOf(1, 2, 3, 4)))
+
+    val entries = listOf(
+        MetadataEntry(42, ProcessingMetadata.TYPE_INT, 123, 0f, intArrayOf()),
+        MetadataEntry(
+            ProcessingMetadata.KEY_STRENGTH,
+            ProcessingMetadata.TYPE_FLOAT,
+            0,
+            1.5f,
+            intArrayOf()
+        ),
+        arrayEntry
+    )
+    val mutableEntries = entries.toMutableList()
+    val metadata = ProcessingMetadata(mutableEntries)
+    mutableEntries.clear()
+    check(metadata.entries.size == 3)
+    check(metadata.entries[2].ints.contentEquals(intArrayOf(1, 2, 3, 4)))
+    check(ProcessingMetadata.EMPTY.entries.isEmpty())
+
+    val parcel = Parcel()
+    metadata.writeToParcel(parcel, 0)
+    parcel.reset()
+    val copy = ProcessingMetadata.CREATOR.createFromParcel(parcel)
+    check(copy.entries.size == 3)
+    check(copy.entries[0].key == 42)
+    check(copy.entries[0].type == ProcessingMetadata.TYPE_INT)
+    check(copy.entries[0].intValue == 123)
+    check(copy.entries[0].floatValue == 0f)
+    check(copy.entries[0].ints.isEmpty())
+    check(copy.entries[1].key == ProcessingMetadata.KEY_STRENGTH)
+    check(copy.entries[1].type == ProcessingMetadata.TYPE_FLOAT)
+    check(copy.entries[1].intValue == 0)
+    check(copy.entries[1].floatValue == 1.5f)
+    check(copy.entries[1].ints.isEmpty())
+    check(copy.entries[2].key == ProcessingMetadata.KEY_FACE_RECTS)
+    check(copy.entries[2].type == ProcessingMetadata.TYPE_INT_ARRAY)
+    check(copy.entries[2].ints.contentEquals(intArrayOf(1, 2, 3, 4)))
+
+    val overInts = Parcel()
+    overInts.writeInt(ProcessingMetadata.KEY_FACE_RECTS)
+    overInts.writeInt(ProcessingMetadata.TYPE_INT_ARRAY)
+    overInts.writeInt(0)
+    overInts.writeFloat(0f)
+    overInts.writeInt(ProcessingLimits.MAX_METADATA_INTS + 1)
+    overInts.reset()
+    expectBadParcelable {
+        MetadataEntry.CREATOR.createFromParcel(overInts)
+    }
+
+    val overEntries = Parcel()
+    overEntries.writeInt(ProcessingLimits.MAX_METADATA_ENTRIES + 1)
+    overEntries.reset()
+    expectBadParcelable {
+        ProcessingMetadata.CREATOR.createFromParcel(overEntries)
+    }
+}
+
+private fun testProcessingRequestParcelRoundTrip() {
+    val metadata = ProcessingMetadata(listOf(
+        MetadataEntry(
+            ProcessingMetadata.KEY_STRENGTH,
+            ProcessingMetadata.TYPE_FLOAT,
+            0,
+            0.75f,
+            intArrayOf()
+        ),
+        MetadataEntry(
+            ProcessingMetadata.KEY_FACE_RECTS,
+            ProcessingMetadata.TYPE_INT_ARRAY,
+            0,
+            0f,
+            intArrayOf(1, 2, 3, 4)
+        )
+    ))
+    val request = ProcessingRequest(
+        FrameSetSpec(listOf(frameAt(0), frameAt(REGION_BYTES))),
+        validSpec(),
+        metadata
+    )
+    val parcel = Parcel()
+    request.writeToParcel(parcel, 0)
+    parcel.reset()
+    val copy = ProcessingRequest.CREATOR.createFromParcel(parcel)
+    check(copy.inputs.frames.size == 2)
+    check(copy.inputs.frames[1].planes[0].offset == REGION_BYTES)
+    check(copy.output.width == 4)
+    check(copy.output.height == 4)
+    check(copy.output.planes.size == 3)
+    check(copy.metadata.entries.size == 2)
+    check(copy.metadata.entries[0].floatValue == 0.75f)
+    check(copy.metadata.entries[1].ints.contentEquals(intArrayOf(1, 2, 3, 4)))
+}
+
+private fun testMinimumPlaneLengthEvenAndOdd() {
+    check(FrameFormat.minimumPlaneLength(4, 4, 0, 4) == 16L)
+    check(FrameFormat.minimumPlaneLength(4, 4, 1, 2) == 4L)
+    check(FrameFormat.minimumPlaneLength(4, 4, 2, 2) == 4L)
+    check(FrameFormat.minimumPlaneLength(5, 5, 0, 8) == 40L)
+    check(FrameFormat.minimumPlaneLength(5, 5, 1, 8) == 24L)
+    check(FrameFormat.minimumPlaneLength(5, 5, 2, 8) == 24L)
+    check(
+        FrameFormat.minimumPlaneLength(
+            Int.MAX_VALUE,
+            Int.MAX_VALUE,
+            0,
+            Int.MAX_VALUE
+        ) == Int.MAX_VALUE.toLong() * Int.MAX_VALUE.toLong()
+    )
+    check(
+        FrameFormat.minimumPlaneLength(
+            Int.MAX_VALUE,
+            Int.MAX_VALUE,
+            1,
+            Int.MAX_VALUE
+        ) == (Int.MAX_VALUE.toLong() + 1L) / 2L * Int.MAX_VALUE.toLong()
+    )
+}
+
+private fun testCheckRequestMatchesSingleFrameCheck() {
+    val inputSpecs = listOf(
+        validSpec(),
+        specWith(width = 0),
+        specWith(width = ProcessingLimits.MAX_DIMENSION + 1),
+        specWith(formatCode = 0x22),
+        specWith(planes = validPlanes().take(2)),
+        specWith(planes = listOf(PlaneSpec(0, 4, 15)) + validPlanes().drop(1))
+    )
+    for (spec in inputSpecs) {
+        val expected = ProcessingLimits.check(spec, REGION_BYTES)
+        val actual = ProcessingLimits.checkRequest(
+            ProcessingRequest(
+                FrameSetSpec(listOf(spec)),
+                validSpec(),
+                ProcessingMetadata.EMPTY
+            ),
+            REGION_BYTES,
+            REGION_BYTES
+        )
+        check(actual == expected)
+    }
+    val outputSpecs = listOf(
+        validSpec(),
+        specWith(width = ProcessingLimits.MAX_DIMENSION + 1),
+        specWith(planes = listOf(PlaneSpec(0, 4, 15)) + validPlanes().drop(1))
+    )
+    for (spec in outputSpecs) {
+        val expected = ProcessingLimits.check(spec, REGION_BYTES)
+        val actual = ProcessingLimits.checkRequest(
+            ProcessingRequest(
+                FrameSetSpec(listOf(validSpec())),
+                spec,
+                ProcessingMetadata.EMPTY
+            ),
+            REGION_BYTES,
+            REGION_BYTES
+        )
+        check(actual == expected)
+    }
+    check(
+        ProcessingLimits.checkRequest(
+            ProcessingRequest(
+                FrameSetSpec(listOf(validSpec())),
+                validSpec(),
+                ProcessingMetadata.EMPTY
+            ),
+            REGION_BYTES,
+            REGION_BYTES - 1
+        ) == ProcessingStatus.INVALID_FRAME
+    )
+}
+
+private fun testCheckRequestAcceptsFourFrames() {
+    val metadata = ProcessingMetadata(listOf(
+        MetadataEntry(
+            ProcessingMetadata.KEY_STRENGTH,
+            ProcessingMetadata.TYPE_FLOAT,
+            0,
+            0.5f,
+            intArrayOf()
+        ),
+        MetadataEntry(
+            ProcessingMetadata.KEY_FRAME_ROLES,
+            ProcessingMetadata.TYPE_INT_ARRAY,
+            0,
+            0f,
+            intArrayOf(
+                ProcessingMetadata.ROLE_DEFAULT,
+                ProcessingMetadata.ROLE_DARK,
+                ProcessingMetadata.ROLE_LIGHT,
+                ProcessingMetadata.ROLE_REFERENCE
+            )
+        ),
+        MetadataEntry(
+            ProcessingMetadata.KEY_FACE_RECTS,
+            ProcessingMetadata.TYPE_INT_ARRAY,
+            0,
+            0f,
+            intArrayOf(1, 2, 3, 4)
+        )
+    ))
+    val request = ProcessingRequest(
+        frameSetOf(ProcessingLimits.MAX_INPUT_FRAMES),
+        validSpec(),
+        metadata
+    )
+    check(
+        ProcessingLimits.checkRequest(
+            request,
+            ProcessingLimits.MAX_INPUT_FRAMES * REGION_BYTES,
+            REGION_BYTES
+        ) == ProcessingStatus.OK
+    )
+}
+
+private fun testCheckRequestRejectsCrossFrameLayout() {
+    val overlapFrames = FrameSetSpec(listOf(
+        frameAt(0),
+        FrameSpec(
+            4,
+            4,
+            FrameFormat.YUV420_PLANAR,
+            listOf(
+                PlaneSpec(20, 4, 16),
+                PlaneSpec(36, 2, 4),
+                PlaneSpec(40, 2, 4)
+            )
+        )
+    ))
+    check(
+        ProcessingLimits.checkRequest(
+            ProcessingRequest(overlapFrames, validSpec(), ProcessingMetadata.EMPTY),
+            48,
+            REGION_BYTES
+        ) == ProcessingStatus.INVALID_FRAME
+    )
+    val descendingFrames = FrameSetSpec(listOf(
+        frameAt(REGION_BYTES),
+        frameAt(0)
+    ))
+    check(
+        ProcessingLimits.checkRequest(
+            ProcessingRequest(descendingFrames, validSpec(), ProcessingMetadata.EMPTY),
+            48,
+            REGION_BYTES
+        ) == ProcessingStatus.INVALID_FRAME
+    )
+}
+
+private fun testCheckRequestRejectsLimitsAndEmptyInputs() {
+    check(
+        ProcessingLimits.checkRequest(
+            ProcessingRequest(
+                FrameSetSpec(emptyList()),
+                validSpec(),
+                ProcessingMetadata.EMPTY
+            ),
+            REGION_BYTES,
+            REGION_BYTES
+        ) == ProcessingStatus.INVALID_FRAME
+    )
+    check(
+        ProcessingLimits.checkRequest(
+            ProcessingRequest(
+                frameSetOf(ProcessingLimits.MAX_INPUT_FRAMES + 1),
+                validSpec(),
+                ProcessingMetadata.EMPTY
+            ),
+            (ProcessingLimits.MAX_INPUT_FRAMES + 1) * REGION_BYTES,
+            REGION_BYTES
+        ) == ProcessingStatus.LIMIT_EXCEEDED
+    )
+    check(
+        ProcessingLimits.checkRequest(
+            ProcessingRequest(
+                FrameSetSpec(listOf(validSpec())),
+                validSpec(),
+                ProcessingMetadata.EMPTY
+            ),
+            ProcessingLimits.MAX_REGION_BYTES + 1,
+            REGION_BYTES
+        ) == ProcessingStatus.LIMIT_EXCEEDED
+    )
+    check(
+        ProcessingLimits.checkRequest(
+            ProcessingRequest(
+                FrameSetSpec(listOf(validSpec())),
+                validSpec(),
+                ProcessingMetadata.EMPTY
+            ),
+            REGION_BYTES,
+            ProcessingLimits.MAX_REGION_BYTES + 1
+        ) == ProcessingStatus.LIMIT_EXCEEDED
+    )
+    val tooManyEntries = ProcessingMetadata(
+        (0 until ProcessingLimits.MAX_METADATA_ENTRIES + 1).map {
+            MetadataEntry(
+                ProcessingMetadata.KEY_STRENGTH,
+                ProcessingMetadata.TYPE_FLOAT,
+                0,
+                0f,
+                intArrayOf()
+            )
+        }
+    )
+    check(
+        ProcessingLimits.checkRequest(
+            requestWithMetadata(tooManyEntries),
+            REGION_BYTES,
+            REGION_BYTES
+        ) == ProcessingStatus.LIMIT_EXCEEDED
+    )
+    val tooManyInts = ProcessingMetadata(listOf(
+        MetadataEntry(
+            ProcessingMetadata.KEY_STRENGTH,
+            ProcessingMetadata.TYPE_FLOAT,
+            0,
+            0f,
+            IntArray(ProcessingLimits.MAX_METADATA_INTS)
+        ),
+        MetadataEntry(
+            ProcessingMetadata.KEY_FRAME_ROLES,
+            ProcessingMetadata.TYPE_INT_ARRAY,
+            0,
+            0f,
+            IntArray(ProcessingLimits.MAX_METADATA_INTS)
+        ),
+        MetadataEntry(
+            ProcessingMetadata.KEY_FACE_RECTS,
+            ProcessingMetadata.TYPE_INT_ARRAY,
+            0,
+            0f,
+            IntArray(ProcessingLimits.MAX_METADATA_INTS)
+        )
+    ))
+    check(
+        ProcessingLimits.checkRequest(
+            requestWithMetadata(tooManyInts),
+            REGION_BYTES,
+            REGION_BYTES
+        ) == ProcessingStatus.LIMIT_EXCEEDED
+    )
+}
+
+private fun testCheckRequestRejectsMalformedMetadata() {
+    val valid = ProcessingMetadata(listOf(
+        MetadataEntry(
+            ProcessingMetadata.KEY_STRENGTH,
+            ProcessingMetadata.TYPE_FLOAT,
+            0,
+            0f,
+            intArrayOf()
+        ),
+        MetadataEntry(
+            ProcessingMetadata.KEY_FRAME_ROLES,
+            ProcessingMetadata.TYPE_INT_ARRAY,
+            0,
+            0f,
+            intArrayOf(ProcessingMetadata.ROLE_DEFAULT)
+        ),
+        MetadataEntry(
+            ProcessingMetadata.KEY_FACE_RECTS,
+            ProcessingMetadata.TYPE_INT_ARRAY,
+            0,
+            0f,
+            intArrayOf(1, 2, 3, 4)
+        )
+    ))
+    check(
+        ProcessingLimits.checkRequest(
+            requestWithMetadata(valid),
+            REGION_BYTES,
+            REGION_BYTES
+        ) == ProcessingStatus.OK
+    )
+    val invalid = listOf(
+        ProcessingMetadata(listOf(
+            MetadataEntry(99, ProcessingMetadata.TYPE_INT, 0, 0f, intArrayOf())
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_STRENGTH,
+                ProcessingMetadata.TYPE_INT,
+                0,
+                0f,
+                intArrayOf()
+            )
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_FRAME_ROLES,
+                ProcessingMetadata.TYPE_INT,
+                0,
+                0f,
+                intArrayOf()
+            )
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_STRENGTH,
+                ProcessingMetadata.TYPE_FLOAT,
+                0,
+                0f,
+                intArrayOf()
+            ),
+            MetadataEntry(
+                ProcessingMetadata.KEY_STRENGTH,
+                ProcessingMetadata.TYPE_FLOAT,
+                0,
+                1f,
+                intArrayOf()
+            )
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_STRENGTH,
+                ProcessingMetadata.TYPE_FLOAT,
+                1,
+                0f,
+                intArrayOf()
+            )
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_STRENGTH,
+                ProcessingMetadata.TYPE_FLOAT,
+                0,
+                0f,
+                intArrayOf(1)
+            )
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_FACE_RECTS,
+                ProcessingMetadata.TYPE_INT_ARRAY,
+                0,
+                1f,
+                intArrayOf(1, 2, 3, 4)
+            )
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_FACE_RECTS,
+                ProcessingMetadata.TYPE_INT_ARRAY,
+                1,
+                0f,
+                intArrayOf(1, 2, 3, 4)
+            )
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_FACE_RECTS,
+                ProcessingMetadata.TYPE_INT_ARRAY,
+                0,
+                0f,
+                intArrayOf(1, 2, 3)
+            )
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_FACE_RECTS,
+                ProcessingMetadata.TYPE_INT_ARRAY,
+                0,
+                0f,
+                intArrayOf()
+            )
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_FACE_RECTS,
+                ProcessingMetadata.TYPE_INT_ARRAY,
+                0,
+                0f,
+                IntArray(ProcessingLimits.MAX_METADATA_INTS + 1)
+            )
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_FRAME_ROLES,
+                ProcessingMetadata.TYPE_INT_ARRAY,
+                0,
+                0f,
+                intArrayOf(0, 1)
+            )
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_FRAME_ROLES,
+                ProcessingMetadata.TYPE_INT_ARRAY,
+                0,
+                0f,
+                intArrayOf(4)
+            )
+        )),
+        ProcessingMetadata(listOf(
+            MetadataEntry(
+                ProcessingMetadata.KEY_FRAME_ROLES,
+                ProcessingMetadata.TYPE_INT_ARRAY,
+                0,
+                0f,
+                intArrayOf(-1)
+            )
+        ))
+    )
+    for (metadata in invalid) {
+        check(
+            ProcessingLimits.checkRequest(
+                requestWithMetadata(metadata),
+                REGION_BYTES,
+                REGION_BYTES
+            ) == ProcessingStatus.INVALID_FRAME
+        )
+    }
+}
+
 private fun runCase(name: String, block: () -> Unit): Boolean {
     return try {
         block()
@@ -304,7 +886,18 @@ fun main() {
             ::testFrameBuffersMapCleansUpAfterSliceFailure,
         "frameSpecParcelRoundTrip" to ::testFrameSpecParcelRoundTrip,
         "planeSpecUnmarshalIsTotal" to ::testPlaneSpecUnmarshalIsTotal,
-        "frameSpecRejectsInvalidPlaneCount" to ::testFrameSpecRejectsInvalidPlaneCount
+        "frameSpecRejectsInvalidPlaneCount" to ::testFrameSpecRejectsInvalidPlaneCount,
+        "frameSetSpecParcelRoundTrip" to ::testFrameSetSpecParcelRoundTrip,
+        "metadataParcelRoundTrip" to ::testMetadataParcelRoundTrip,
+        "processingRequestParcelRoundTrip" to ::testProcessingRequestParcelRoundTrip,
+        "minimumPlaneLengthEvenAndOdd" to ::testMinimumPlaneLengthEvenAndOdd,
+        "checkRequestMatchesSingleFrameCheck" to ::testCheckRequestMatchesSingleFrameCheck,
+        "checkRequestAcceptsFourFrames" to ::testCheckRequestAcceptsFourFrames,
+        "checkRequestRejectsCrossFrameLayout" to ::testCheckRequestRejectsCrossFrameLayout,
+        "checkRequestRejectsLimitsAndEmptyInputs" to
+            ::testCheckRequestRejectsLimitsAndEmptyInputs,
+        "checkRequestRejectsMalformedMetadata" to
+            ::testCheckRequestRejectsMalformedMetadata
     )
     var passed = 0
     var failed = 0
