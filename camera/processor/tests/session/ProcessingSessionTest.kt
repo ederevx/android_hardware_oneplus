@@ -1159,6 +1159,109 @@ private fun testBeginRequestNullProviderReturnsUnavailable() {
     check(session.process() == ProcessingStatus.NOT_OPEN)
 }
 
+private fun testAuthorizedBeginRequestThroughBinder() {
+    resetBinder(PROXY_UID)
+    SharedMemory.resetUnmapCount()
+    val backend = SyntheticFrameProcessor()
+    val binder = newBinder(FrameProcessorProvider { backend })
+    val input = SharedMemory(3 * REGION_BYTES)
+    val output = SharedMemory(REGION_BYTES)
+    val token = FakeToken()
+    val metadata = sampleMetadata()
+    fill(input, 15)
+    check(
+        binder.beginRequest(threeFrameRequest(metadata), input, output, token) ==
+            ProcessingStatus.OK.code
+    )
+    check(binder.process() == ProcessingStatus.OK.code)
+    check(backend.processCount == 1)
+    check(backend.lastMetadata?.entries?.size == 3)
+    check(backend.lastInputCount == 3)
+    check(backend.lastInputPlaneLengths == listOf(
+        listOf(16, 4, 4),
+        listOf(16, 4, 4),
+        listOf(16, 4, 4)
+    ))
+    check(backend.lastOutputPlaneLengths == listOf(16, 4, 4))
+    checkPlanesCopied(input, output)
+    binder.close()
+    check(input.closeCount == 3)
+    check(output.closeCount == 1)
+    check(backend.closeCount == 1)
+    check(token.unlinkCount == 1)
+    check(SharedMemory.unmapCount == 4)
+}
+
+private fun testUnauthorizedBeginRequestThroughBinderDeniedWithoutStateChange() {
+    var createCount = 0
+    val backend = SyntheticFrameProcessor()
+    val binder = newBinder(FrameProcessorProvider {
+        createCount += 1
+        backend
+    })
+    resetBinder(10001)
+    val input = SharedMemory(3 * REGION_BYTES)
+    val output = SharedMemory(REGION_BYTES)
+    val token = FakeToken()
+    expectSecurityException {
+        binder.beginRequest(threeFrameRequest(), input, output, token)
+    }
+    check(createCount == 0)
+    check(input.closeCount == 1)
+    check(output.closeCount == 1)
+    check(token.linkCount == 0)
+    resetBinder(PROXY_UID)
+    check(binder.process() == ProcessingStatus.NOT_OPEN.code)
+    check(createCount == 0)
+    val allowedInput = SharedMemory(3 * REGION_BYTES)
+    val allowedOutput = SharedMemory(REGION_BYTES)
+    val allowedToken = FakeToken()
+    check(
+        binder.beginRequest(
+            threeFrameRequest(),
+            allowedInput,
+            allowedOutput,
+            allowedToken
+        ) == ProcessingStatus.OK.code
+    )
+    check(createCount == 1)
+    binder.close()
+    check(allowedInput.closeCount == 3)
+    check(allowedOutput.closeCount == 1)
+    check(backend.closeCount == 1)
+}
+
+private fun testRegistryCloseAllReleasesBeginRequestSessionOnce() {
+    resetBinder(PROXY_UID)
+    SharedMemory.resetUnmapCount()
+    val authorizer = newAuthorizer()
+    val registry = ProcessingSessionRegistry()
+    val backend = SyntheticFrameProcessor()
+    val binder = ProcessingSessionBinder(
+        authorizer,
+        registry,
+        FrameProcessorProvider { backend }
+    )
+    val input = SharedMemory(3 * REGION_BYTES)
+    val output = SharedMemory(REGION_BYTES)
+    val token = FakeToken()
+    check(
+        binder.beginRequest(threeFrameRequest(), input, output, token) ==
+            ProcessingStatus.OK.code
+    )
+    registry.closeAll()
+    check(input.closeCount == 3)
+    check(output.closeCount == 1)
+    check(backend.closeCount == 1)
+    check(token.unlinkCount == 1)
+    check(SharedMemory.unmapCount == 4)
+    binder.close()
+    check(input.closeCount == 3)
+    check(output.closeCount == 1)
+    check(backend.closeCount == 1)
+    check(SharedMemory.unmapCount == 4)
+}
+
 private fun runCase(name: String, block: () -> Unit): Boolean {
     return try {
         block()
@@ -1224,7 +1327,13 @@ fun main() {
         "beginRequestAlreadyOpenForBothBeginForms" to
             ::testBeginRequestAlreadyOpenForBothBeginForms,
         "beginRequestNullProviderReturnsUnavailable" to
-            ::testBeginRequestNullProviderReturnsUnavailable
+            ::testBeginRequestNullProviderReturnsUnavailable,
+        "authorizedBeginRequestThroughBinder" to
+            ::testAuthorizedBeginRequestThroughBinder,
+        "unauthorizedBeginRequestThroughBinderDeniedWithoutStateChange" to
+            ::testUnauthorizedBeginRequestThroughBinderDeniedWithoutStateChange,
+        "registryCloseAllReleasesBeginRequestSessionOnce" to
+            ::testRegistryCloseAllReleasesBeginRequestSessionOnce
     )
     var passed = 0
     var failed = 0
