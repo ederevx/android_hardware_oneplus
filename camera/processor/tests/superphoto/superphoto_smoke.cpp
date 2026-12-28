@@ -200,7 +200,7 @@ int main(int argc, char **) {
         return 4;
     }
 
-    printf("SUPERPHOTO FIXTURE id=vga-yuv420p-inline-pointers "
+    printf("SUPERPHOTO FIXTURE id=vga-yuv420p-frame-records "
            "frames=%zu width=%zu height=%zu frame_bytes=%zu "
            "input_bytes=%zu output_bytes=%zu\n",
            opcamera::SuperPhotoFixture::kFrames,
@@ -210,15 +210,19 @@ int main(int argc, char **) {
            opcamera::SuperPhotoFixture::kInputBytes,
            opcamera::SuperPhotoFixture::kOutputBytes);
     printf("SUPERPHOTO ABI context=0x%zx count_at=0x%zx "
-           "pointers_at=0x%zx descriptor=0x%zx "
-           "argument=0x%zx buffer_arg_at=0x%zx "
-           "inline_pointer_array=1\n",
+           "pointers_at=0x%zx record_bytes=0x%zx "
+           "descriptor=0x%zx argument=0x%zx mode_at=0x%zx\n",
            opcamera::kContextBytes,
            opcamera::kFrameCountOffset,
            opcamera::kFramePointersOffset,
+           opcamera::kFrameRecordBytes,
            opcamera::kDescriptorBytes,
            opcamera::kArgumentBytes,
-           opcamera::kBufferArgumentOffset);
+           opcamera::kModeOffset);
+    printf("SUPERPHOTO GEOMETRY hypothesis=width-height "
+           "offset8=%zu offset12=%zu mirrored_output=1\n",
+           opcamera::SuperPhotoFixture::kWidth,
+           opcamera::SuperPhotoFixture::kHeight);
     printf("SUPERPHOTO CHECKSUM input0=0x%08x input1=0x%08x "
            "output=0x%08x\n",
            static_cast<unsigned>(fixture.Input0Checksum()),
@@ -228,16 +232,16 @@ int main(int argc, char **) {
 
     opcamera::SuperPhotoEntry entry =
             reinterpret_cast<opcamera::SuperPhotoEntry>(symbol);
-    const uint32_t buffer_arg = fixture.BufferArgument();
+    const uint32_t mode = fixture.BufferArgument();
     printf("SUPERPHOTO CALL_BEGIN pid=%d frames=%zu "
            "width=%zu height=%zu bytes=%zu "
-           "buffer_arg=0x%08x\n",
+           "mode=0x%08x\n",
            static_cast<int>(getpid()),
            opcamera::SuperPhotoFixture::kFrames,
            opcamera::SuperPhotoFixture::kWidth,
            opcamera::SuperPhotoFixture::kHeight,
            opcamera::SuperPhotoFixture::kFrameBytes,
-           static_cast<unsigned>(buffer_arg));
+           static_cast<unsigned>(mode));
 
     const int status = entry(
             fixture.Context(),
