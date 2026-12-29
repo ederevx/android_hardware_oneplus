@@ -91,11 +91,14 @@ def exact_sources(block: str, expected: list[str]) -> bool:
 
 
 def provider_reaches_factory(code: str) -> bool:
+    constructor = r"\bProcessingSessionFactoryBinder\s*\("
+    expected = (
+        constructor +
+        r"\s*authorizer\s*,\s*registry\s*,\s*backends\s*,?\s*\)"
+    )
     return (
-        code.count("ProcessingSessionFactoryBinder(") == 1 and
-        code.count(
-            "ProcessingSessionFactoryBinder(authorizer, registry, backends)"
-        ) == 1
+        len(re.findall(constructor, code)) == 1 and
+        len(re.findall(expected, code)) == 1
     )
 
 
@@ -106,6 +109,16 @@ def run_self_test() -> int:
         "    ProcessingSessionFactoryBinder(authorizer, registry, backends)\n"
         "}\n"
     )
+    multiline = (
+        "private val backends = FrameProcessorProvider { null }\n"
+        "private val factory by lazy {\n"
+        "    ProcessingSessionFactoryBinder(\n"
+        "        authorizer,\n"
+        "        registry,\n"
+        "        backends\n"
+        "    )\n"
+        "}\n"
+    )
     substituted = service.replace(
         "ProcessingSessionFactoryBinder(authorizer, registry, backends)",
         "ProcessingSessionFactoryBinder(authorizer, registry, alternate)",
@@ -113,10 +126,18 @@ def run_self_test() -> int:
     duplicate = service + (
         "private val other = ProcessingSessionFactoryBinder(authorizer, registry, backends)\n"
     )
+    spaced_duplicate = service + (
+        "private val other = ProcessingSessionFactoryBinder "
+        "(authorizer, registry, alternate)\n"
+    )
     cases = [
         (
             "accepts null provider wired once to factory",
             provider_reaches_factory(service),
+        ),
+        (
+            "accepts multiline null provider wiring",
+            provider_reaches_factory(multiline),
         ),
         (
             "rejects alternate provider reference with null provider retained",
@@ -125,6 +146,10 @@ def run_self_test() -> int:
         (
             "rejects duplicate factory construction",
             not provider_reaches_factory(duplicate),
+        ),
+        (
+            "rejects duplicate factory construction with whitespace",
+            not provider_reaches_factory(spaced_duplicate),
         ),
     ]
     failures = 0
