@@ -55,7 +55,7 @@ inline constexpr DiracLimiter::Params kLevelStage = {
 // ask enough to credit no burst transfer.
 inline constexpr DiracLimiter::Params kBandDetectorStage = {
         -0.5f, 50.0f, 1.0f, 1.0e-4f, 1, false, 0.0f, 10.0f,
-        25.0f, 6.0f, true, 0.0f, false, 0u, 0u};
+        25.0f, 6.0000005f, true, 0.0f, false, 0u, 0u};
 
 inline const DiracLimiter::Params &LevelStage() {
     return kLevelStage;
