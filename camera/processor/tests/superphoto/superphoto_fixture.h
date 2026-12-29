@@ -122,6 +122,47 @@ struct LayoutComparison {
     ChromaDifference vu;
 };
 
+struct ChromaWindow {
+    size_t u = 0;
+    size_t v = 0;
+    size_t other = 0;
+
+    bool SamePopulation(const ChromaWindow &other_window) const {
+        return u == other_window.u &&
+               v == other_window.v &&
+               other == other_window.other;
+    }
+};
+
+struct ChromaRun {
+    size_t start = 0;
+    size_t length = 0;
+    ChromaWindow population;
+};
+
+struct ChromaMap {
+    // Bound the diagnostic report independently of image contents.
+    static constexpr size_t kMaxRuns = 16;
+
+    size_t u = 0;
+    size_t v = 0;
+    size_t other = 0;
+    size_t transitions = 0;
+    size_t exceptions = 0;
+    size_t first_exception = 0;
+    size_t last_exception = 0;
+    size_t pure_u = 0;
+    size_t pure_v = 0;
+    size_t mixed = 0;
+    size_t other_windows = 0;
+    size_t run_count = 0;
+    ChromaRun runs[kMaxRuns] = {};
+
+    void AddWindow(size_t index,
+                   const ChromaWindow &window,
+                   bool new_run);
+};
+
 struct ChromaStatistics {
     size_t distinct = 0;
     uint8_t minimum = 0;
@@ -136,6 +177,22 @@ struct ChromaStatistics {
     size_t uv = 0;
     size_t vu = 0;
     size_t other = 0;
+    ChromaMap map;
+};
+
+struct SplitDifference {
+    size_t first = 0;
+    size_t second = 0;
+
+    size_t Total() const {
+        return first + second;
+    }
+};
+
+struct WorkingSplitComparison {
+    bool reference_valid = false;
+    SplitDifference even_odd;
+    SplitDifference odd_even;
 };
 
 struct InputObservation {
@@ -145,6 +202,7 @@ struct InputObservation {
     bool record_intact = false;
     bool output_equals_source = false;
     FrameChanges working_changes;
+    WorkingSplitComparison split;
 };
 
 struct SuperPhotoFixture {
@@ -161,6 +219,17 @@ struct SuperPhotoFixture {
     static constexpr size_t kUStride = kWidth / 2;
     static constexpr size_t kVStride = kWidth / 2;
     static constexpr uint32_t kFormat = 0x23;
+    static constexpr size_t kMapWindowBytes = kUStride;
+    static constexpr size_t kMapWindows =
+            2 * kChromaBytes / kMapWindowBytes;
+
+    static_assert(kMapWindowBytes % 2 == 0,
+                  "analysis windows must contain complete pairs");
+    static_assert(kChromaBytes % kMapWindowBytes == 0,
+                  "planar boundary must align with an analysis window");
+    static_assert(kMapWindows * kMapWindowBytes ==
+                          2 * kChromaBytes,
+                  "analysis windows must cover the chroma region");
 
     static_assert(kWidth % 2 == 0, "width must be even");
     static_assert(kHeight % 2 == 0, "height must be even");
@@ -231,6 +300,9 @@ struct SuperPhotoFixture {
             const DecodedChroma &actual,
             const uint8_t *source_u,
             const uint8_t *source_v);
+    static WorkingSplitComparison CompareWorkingSplit(
+            const uint8_t *working,
+            const uint8_t *source);
     static LayoutComparison CompareLayouts(
             const uint8_t *actual,
             const uint8_t *source,
