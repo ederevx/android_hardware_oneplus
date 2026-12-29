@@ -295,7 +295,6 @@ private fun testSelfCheckFrameIsDeterministic() {
     val line = "selfcheck-in=${java.lang.Long.toHexString(inputDigest)}" +
         " selfcheck-out=${java.lang.Long.toHexString(outputDigest)}"
     println(line)
-    println(line)
 }
 
 private fun testSelfCheckOutputRejectsCorruptedPadding() {

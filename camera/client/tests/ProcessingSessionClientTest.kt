@@ -30,22 +30,73 @@ import org.lineageos.opcamera.processing.ProcessingStatus
 import org.lineageos.opcamera.processor.IProcessingSession
 import org.lineageos.opcamera.processor.IProcessingSessionFactory
 
-private val WAIT_MILLIS: Long =
-    System.getProperty("opcamera.test.timeoutMillis")?.toLongOrNull() ?: 5_000L
+private fun requiredPositiveLong(property: String): Long {
+    val raw = System.getProperty(property)
+        ?: throw IllegalStateException("Missing required system property: $property")
+    val value = raw.toLongOrNull()
+        ?: throw IllegalStateException("Invalid $property: $raw")
+    if (value <= 0L) {
+        throw IllegalStateException("Invalid $property: $raw (must be positive)")
+    }
+    return value
+}
+
+private val TEST_TIMEOUT_SECONDS: Long =
+    requiredPositiveLong("opcamera.test.timeoutSeconds")
+private val TEST_TIMEOUT_MILLIS: Long =
+    Math.multiplyExact(TEST_TIMEOUT_SECONDS, 1_000L)
+// The outer harness timeout is whole seconds; the short Binder timeout is
+// intentionally milliseconds because it bounds brief in-flight transactions.
 private val TIMEOUT_MILLIS: Long =
-    System.getProperty("opcamera.request.timeoutMillis")?.toLongOrNull() ?: 250L
+    requiredPositiveLong("opcamera.request.timeoutMillis")
+private val WAIT_MILLIS: Long = TEST_TIMEOUT_MILLIS.also { testMillis ->
+    check(TIMEOUT_MILLIS < testMillis) {
+        "opcamera.request.timeoutMillis ($TIMEOUT_MILLIS) must be less than " +
+            "opcamera.test.timeoutSeconds (${testMillis}ms)"
+    }
+}
 private const val REGION_BYTES = 24
 
-private fun awaitIgnoringInterrupts(latch: CountDownLatch, timeoutMillis: Long): Boolean {
-    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
-    while (latch.count > 0 && System.nanoTime() < deadline) {
-        try {
-            latch.await(10, TimeUnit.MILLISECONDS)
-        } catch (_: InterruptedException) {
-            // Cleanup tests must release their gates even when a caller is interrupted.
+private class FixtureFailures {
+    private val failure = AtomicReference<Throwable?>()
+
+    fun record(error: Throwable) {
+        failure.compareAndSet(null, error)
+    }
+
+    fun take(): Throwable? = failure.getAndSet(null)
+
+    fun assertNone() {
+        val error = take()
+        if (error != null) {
+            throw error
         }
     }
-    return latch.count == 0L
+}
+
+private val FIXTURE_FAILURES = FixtureFailures()
+
+private fun awaitGate(
+    latch: CountDownLatch,
+    operation: String,
+    timeoutMillis: Long
+) {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+    while (true) {
+        val remaining = deadline - System.nanoTime()
+        if (remaining <= 0L) {
+            val error = IllegalStateException("$operation timed out")
+            FIXTURE_FAILURES.record(error)
+            throw error
+        }
+        try {
+            if (latch.await(remaining, TimeUnit.NANOSECONDS)) {
+                return
+            }
+        } catch (_: InterruptedException) {
+            // Gate release must survive caller interruption; recheck remaining time.
+        }
+    }
 }
 
 private class EventLog {
@@ -65,7 +116,8 @@ private class TransportContext(
     private val bindFailure: RuntimeException? = null,
     private val blockBind: Boolean = false,
     private val events: EventLog? = null,
-    private val onBind: (ServiceConnection, ComponentName) -> Unit = { _, _ -> }
+    private val onBind: (ServiceConnection, ComponentName) -> Unit = { _, _ -> },
+    private val gateTimeoutMillis: Long = WAIT_MILLIS
 ) : Context() {
     val bindEntered = CountDownLatch(1)
     val releaseBind = CountDownLatch(if (blockBind) 1 else 0)
@@ -103,7 +155,7 @@ private class TransportContext(
         bindCount.incrementAndGet()
         bindEntered.countDown()
         if (blockBind) {
-            awaitIgnoringInterrupts(releaseBind, WAIT_MILLIS)
+            awaitGate(releaseBind, "bindService", gateTimeoutMillis)
         }
         bindFailure?.let { throw it }
         onBind(connection, component)
@@ -126,7 +178,8 @@ private class FakeSessionFactory(
     private val createGate: CountDownLatch? = null,
     val createEntered: CountDownLatch? = null,
     val createReturned: CountDownLatch? = null,
-    private val events: EventLog? = null
+    private val events: EventLog? = null,
+    private val gateTimeoutMillis: Long = WAIT_MILLIS
 ) : IBinder, IProcessingSessionFactory {
     val createCount = AtomicInteger()
 
@@ -135,7 +188,7 @@ private class FakeSessionFactory(
         events?.add("create")
         createEntered?.countDown()
         try {
-            createGate?.let { awaitIgnoringInterrupts(it, WAIT_MILLIS) }
+            createGate?.let { awaitGate(it, "createSession", gateTimeoutMillis) }
             createError?.let { throw it }
             return session
         } finally {
@@ -159,7 +212,8 @@ private class FakeSession(
     private val closeGate: CountDownLatch? = null,
     val closeEntered: CountDownLatch? = null,
     val closeReturned: CountDownLatch? = null,
-    private val events: EventLog? = null
+    private val events: EventLog? = null,
+    private val gateTimeoutMillis: Long = WAIT_MILLIS
 ) : IProcessingSession {
     val beginCalls = AtomicInteger()
     val processCalls = AtomicInteger()
@@ -194,7 +248,7 @@ private class FakeSession(
         events?.add("process")
         processEntered?.countDown()
         try {
-            processGate?.let { awaitIgnoringInterrupts(it, WAIT_MILLIS) }
+            processGate?.let { awaitGate(it, "process", gateTimeoutMillis) }
             processError?.let { throw it }
             return processStatus
         } finally {
@@ -207,7 +261,7 @@ private class FakeSession(
         events?.add("close")
         closeEntered?.countDown()
         try {
-            closeGate?.let { awaitIgnoringInterrupts(it, WAIT_MILLIS) }
+            closeGate?.let { awaitGate(it, "close", gateTimeoutMillis) }
             closeError?.let { throw it }
         } finally {
             closeReturned?.countDown()
@@ -228,7 +282,7 @@ private class FakeSession(
         lastToken = clientToken
         beginEntered?.countDown()
         try {
-            beginGate?.let { awaitIgnoringInterrupts(it, WAIT_MILLIS) }
+            beginGate?.let { awaitGate(it, "beginRequest", gateTimeoutMillis) }
             beginError?.let { throw it }
             return beginStatus
         } finally {
@@ -1257,13 +1311,80 @@ private fun testCloseFailureBeforeMemoryTransfer() {
     }
 }
 
+private fun testGateExpiryMessages() {
+    for (operation in listOf(
+        "bindService",
+        "createSession",
+        "beginRequest",
+        "process",
+        "close"
+    )) {
+        val latch = CountDownLatch(1)
+        try {
+            awaitGate(latch, operation, 25L)
+            error("expected $operation gate expiration")
+        } catch (error: IllegalStateException) {
+            check(error.message == "$operation timed out")
+        }
+        val recorded = FIXTURE_FAILURES.take()
+        check(recorded is IllegalStateException)
+        check(recorded.message == "$operation timed out")
+    }
+    FIXTURE_FAILURES.assertNone()
+}
+
+private fun testGateExpiryPropagatesFromWorker() {
+    val gate = CountDownLatch(1)
+    val entered = CountDownLatch(1)
+    val returned = CountDownLatch(1)
+    val session = FakeSession(
+        processGate = gate,
+        processEntered = entered,
+        processReturned = returned,
+        gateTimeoutMillis = 50L
+    )
+    val context = connectedContext(FakeSessionFactory(session))
+    val client = ProcessingSessionClient(context)
+    val input = SharedMemory(REGION_BYTES)
+    val output = SharedMemory(REGION_BYTES)
+    try {
+        expectFailed(
+            client.process(singleFrameRequest(), input, output, WAIT_MILLIS),
+            "ERROR"
+        )
+        check(entered.await(WAIT_MILLIS, TimeUnit.MILLISECONDS)) { "processEntered" }
+        val failure = FIXTURE_FAILURES.take()
+        check(failure is IllegalStateException) { "gate failure not recorded" }
+        check(failure.message == "process timed out")
+        check(returned.await(WAIT_MILLIS, TimeUnit.MILLISECONDS)) { "processReturned" }
+        check(session.processCalls.get() == 1)
+        check(session.closeCalls.get() == 1)
+        check(context.unbindCount.get() == 1)
+        check(client.awaitReleased(WAIT_MILLIS))
+    } finally {
+        gate.countDown()
+        client.close()
+    }
+}
+
 private fun runCase(name: String, block: () -> Unit): Boolean {
+    FIXTURE_FAILURES.take()
     return try {
         block()
+        FIXTURE_FAILURES.assertNone()
         println("PASS $name")
         true
     } catch (error: Throwable) {
-        println("FAIL $name: ${error.javaClass.name}: ${error.message}")
+        val fixtureError = FIXTURE_FAILURES.take()
+        val report = if (fixtureError != null && fixtureError !== error) {
+            IllegalStateException(
+                "${error.message}; fixture: ${fixtureError.message}",
+                error
+            )
+        } else {
+            error
+        }
+        println("FAIL $name: ${report.javaClass.name}: ${report.message}")
         false
     }
 }
@@ -1310,6 +1431,8 @@ fun main() {
     run("ambiguousCloseFailure") { testAmbiguousCloseFailure() }
     run("ambiguousBeginAndCloseFailure") { testAmbiguousBeginAndCloseFailure() }
     run("closeFailureBeforeMemoryTransfer") { testCloseFailureBeforeMemoryTransfer() }
+    run("gateExpiryMessages") { testGateExpiryMessages() }
+    run("gateExpiryPropagatesFromWorker") { testGateExpiryPropagatesFromWorker() }
 
     if (failures.isNotEmpty()) {
         println("${failures.size} failed: ${failures.joinToString()}")

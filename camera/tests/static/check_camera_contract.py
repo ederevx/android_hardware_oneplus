@@ -90,6 +90,55 @@ def exact_sources(block: str, expected: list[str]) -> bool:
     ) is not None
 
 
+def provider_reaches_factory(code: str) -> bool:
+    return (
+        code.count("ProcessingSessionFactoryBinder(") == 1 and
+        code.count(
+            "ProcessingSessionFactoryBinder(authorizer, registry, backends)"
+        ) == 1
+    )
+
+
+def run_self_test() -> int:
+    service = (
+        "private val backends = FrameProcessorProvider { null }\n"
+        "private val factory by lazy {\n"
+        "    ProcessingSessionFactoryBinder(authorizer, registry, backends)\n"
+        "}\n"
+    )
+    substituted = service.replace(
+        "ProcessingSessionFactoryBinder(authorizer, registry, backends)",
+        "ProcessingSessionFactoryBinder(authorizer, registry, alternate)",
+    )
+    duplicate = service + (
+        "private val other = ProcessingSessionFactoryBinder(authorizer, registry, backends)\n"
+    )
+    cases = [
+        (
+            "accepts null provider wired once to factory",
+            provider_reaches_factory(service),
+        ),
+        (
+            "rejects alternate provider reference with null provider retained",
+            not provider_reaches_factory(substituted),
+        ),
+        (
+            "rejects duplicate factory construction",
+            not provider_reaches_factory(duplicate),
+        ),
+    ]
+    failures = 0
+    for name, passed in cases:
+        print(f"{'PASS' if passed else 'FAIL'} {name}")
+        if not passed:
+            failures += 1
+    if failures:
+        print(f"{failures} failed")
+        return 1
+    print("ALL PASS")
+    return 0
+
+
 def service_actions(service: ET.Element) -> set[str]:
     return {
         action.attrib[ANDROID + "name"]
@@ -99,8 +148,13 @@ def service_actions(service: ET.Element) -> set[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--rom-root", type=Path, required=True)
+    parser.add_argument("--rom-root", type=Path)
+    parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
+    if args.self_test:
+        return run_self_test()
+    if args.rom_root is None:
+        parser.error("--rom-root is required unless --self-test is used")
     root = args.rom_root
     failures: list[str] = []
 
@@ -657,8 +711,9 @@ def main() -> int:
         not synthetic_names and
         not frame_aliases and
         provider_sites == [service_path] and
-        len(null_provider.findall(processing_service_code)) == 1,
-        "production camera sources contain no processing backend alias or implementation and use exactly one null provider",
+        len(null_provider.findall(processing_service_code)) == 1 and
+        provider_reaches_factory(processing_service_code),
+        "production camera sources contain no processing backend alias or implementation, use exactly one null provider, and wire it once into ProcessingSessionFactoryBinder",
     )
 
     jni_dir = root / "hardware/oneplus/camera/processor/jni"

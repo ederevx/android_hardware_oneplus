@@ -31,10 +31,6 @@ import org.lineageos.opcamera.processor.IProcessingSessionFactory
  * unchanged and exclusively reserved until [awaitReleased] returns true.
  * The request and its contents must also remain unchanged.
  *
- * [timeoutMillis] bounds the caller's wait. A synchronous Binder call
- * already in progress may finish after timeout, interruption or [close].
- * Neither cancellation nor a returned outcome establishes release.
- *
  * A failed remote close can leave release unconfirmed indefinitely.
  * The client never closes the caller's handles.
  */
@@ -74,6 +70,12 @@ class ProcessingSessionClient internal constructor(
     @Volatile
     private var lastBindFailure = "CLIENT_STOPPED"
 
+    /**
+     * Submits the single request. [timeoutMillis] bounds the caller's wait.
+     * A synchronous Binder call already in progress may finish after timeout,
+     * interruption or [close]. Neither cancellation nor a returned outcome
+     * establishes release.
+     */
     fun process(
         request: ProcessingRequest,
         inputMemory: SharedMemory,
