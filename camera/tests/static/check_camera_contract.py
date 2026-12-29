@@ -701,18 +701,32 @@ def main() -> int:
     client_bp = (root / "hardware/oneplus/camera/client/Android.bp").read_text(encoding="utf-8")
     client_bp_block = extract_module_block(client_bp, "opcamera-processor-client")
     new_client_token = re.compile(
-        r"\b(?:ProcessingRequest|beginRequest|ProcessingMetadata|FrameSetSpec|OpCameraProcessingService)\b"
+        r"\b(?:ProcessingRequest|beginRequest|ProcessingMetadata|FrameSetSpec)\b"
     )
-    new_client_refs: list[str] = []
+    service_class_token = re.compile(r"\bOpCameraProcessingService\b")
+    extension_refs: list[str] = []
+    service_class_refs: list[str] = []
     for source_root in (
         root / "hardware/oneplus/camera/client/src",
         root / "hardware/oneplus/camera/extensions/src",
     ):
+        is_extension = "extensions" in source_root.parts
         for path in source_root.rglob("*"):
-            if path.is_file() and path.suffix in (".kt", ".java"):
-                text = strip_comments(path.read_text(encoding="utf-8"))
-                if new_client_token.search(text):
-                    new_client_refs.append(str(path.relative_to(root)))
+            if not path.is_file() or path.suffix not in (".kt", ".java"):
+                continue
+            text = strip_comments(path.read_text(encoding="utf-8"))
+            if is_extension and new_client_token.search(text):
+                extension_refs.append(str(path.relative_to(root)))
+            service_text = text
+            if path == (
+                root / "hardware/oneplus/camera/client/src/org/lineageos/"
+                "opcamera/client/ProcessingSessionClient.kt"
+            ):
+                service_text = text.replace(
+                    '"$PACKAGE.OpCameraProcessingService"', '""', 1
+                )
+            if service_class_token.search(service_text):
+                service_class_refs.append(str(path.relative_to(root)))
     legacy_aidl_block = extract_module_block(processor_bp, "opcamera-processor-aidl")
     processing_aidl_block = extract_module_block(processor_bp, "opcamera-processing-aidl")
     require(
@@ -739,13 +753,14 @@ def main() -> int:
             for name in new_parcelables
         ) and
         re.search(
-            r'static_libs\s*:\s*\[\s*"opcamera-processor-aidl"\s*,?\s*\]',
+            r'static_libs\s*:\s*\[\s*"opcamera-processor-aidl"\s*,\s*'
+            r'"opcamera-processing-aidl"\s*,\s*"opcamera-processing"\s*,?\s*\]',
             client_bp_block,
         ) is not None and
-        "opcamera-processing" not in client_bp_block and
         not processing_refs and
-        not new_client_refs,
-        "extension client retains only the original processor AIDL dependency and processing classes stay isolated",
+        not extension_refs and
+        not service_class_refs,
+        "the client library alone bridges the processing contract and no source directly references the service class",
     )
 
     aidl_base = "aidl/org/lineageos/opcamera"
