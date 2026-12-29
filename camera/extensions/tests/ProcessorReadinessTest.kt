@@ -25,6 +25,8 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import org.lineageos.opcamera.client.ProcessingSelfCheckFrame
+import org.lineageos.opcamera.client.ProcessingSessionClient
 import org.lineageos.opcamera.client.ProcessorConnection
 import org.lineageos.opcamera.processor.IOpCameraProcessor
 
@@ -248,6 +250,7 @@ private fun testAndroidProbeCloseBeforeProbeDoesNotBind() {
 
 private fun resetReadinessSingleton() {
     ProcessorReadiness.stop()
+    ProcessingSessionClient.reset()
     ProcessorConnection.reset()
 }
 
@@ -723,6 +726,104 @@ private fun testInitializerRejectingExecutorDoesNotReportSuccess() {
     }
 }
 
+private fun testSelfCheckRunsOnceAfterReady() {
+    resetReadinessSingleton()
+    try {
+        val frame = ProcessingSelfCheckFrame
+        val output = frame.luma()
+        val expected = "OK_IN_" + java.lang.Long.toHexString(frame.activeDigest(frame.luma())) +
+            "_OUT_" + java.lang.Long.toHexString(frame.activeDigest(output)) +
+            "_PAD_" + frame.paddingIntact(output)
+        ProcessingSessionClient.nextOutcome =
+            ProcessingSessionClient.Outcome.Completed(0, output)
+        val releases = AtomicInteger()
+        ProcessorReadiness.startForInitialization(proxyContext(), Runnable {
+            releases.incrementAndGet()
+        })
+        val connection = ProcessorConnection.instances.single()
+        check(connection.bindCount == 1)
+        connection.result(IOpCameraProcessor.API_VERSION, IOpCameraProcessor.STATUS_READY)
+        check(releases.get() == 1)
+        check(ProcessingSessionClient.created.await(2, TimeUnit.SECONDS))
+        val client = ProcessingSessionClient.instances.single()
+        check(client.roundTripFinished.await(2, TimeUnit.SECONDS))
+        client.worker?.join(2000)
+        check(ProcessingSessionClient.instances.size == 1)
+        check(client.roundTripCount == 1)
+        check(client.width == 64)
+        check(client.height == 64)
+        check(client.lumaLength == 4608)
+        check(client.lumaStride == 72)
+        check(client.timeoutMillis == 2000L)
+        val snapshot = ProcessorReadiness.snapshot()
+        check(snapshot.state == ProcessorReadinessCoordinator.State.READY)
+        check(snapshot.selfCheck == expected)
+    } finally {
+        ProcessorReadiness.stop()
+        ProcessingSessionClient.reset()
+        ProcessorConnection.reset()
+    }
+}
+
+private fun testSelfCheckSkippedWhenReadinessFails() {
+    resetReadinessSingleton()
+    try {
+        val releases = AtomicInteger()
+        ProcessorReadiness.startForInitialization(proxyContext(), Runnable {
+            releases.incrementAndGet()
+        })
+        val connection = ProcessorConnection.instances.single()
+        connection.result(
+            IOpCameraProcessor.API_VERSION,
+            IOpCameraProcessor.STATUS_LIBRARY_FAILED
+        )
+        check(releases.get() == 1)
+        check(ProcessingSessionClient.instances.isEmpty())
+        val snapshot = ProcessorReadiness.snapshot()
+        check(snapshot.state == ProcessorReadinessCoordinator.State.FAILED)
+        check(snapshot.selfCheck == null)
+    } finally {
+        ProcessorReadiness.stop()
+        ProcessingSessionClient.reset()
+        ProcessorConnection.reset()
+    }
+}
+
+private fun testStaleSelfCheckIsDropped() {
+    resetReadinessSingleton()
+    val gate = CountDownLatch(1)
+    try {
+        ProcessingSessionClient.holdRoundTrip = gate
+        ProcessingSessionClient.nextOutcome =
+            ProcessingSessionClient.Outcome.Failed("LATE")
+        val releases = AtomicInteger()
+        ProcessorReadiness.startForInitialization(proxyContext(), Runnable {
+            releases.incrementAndGet()
+        })
+        val connection = ProcessorConnection.instances.single()
+        connection.result(IOpCameraProcessor.API_VERSION, IOpCameraProcessor.STATUS_READY)
+        check(releases.get() == 1)
+        check(ProcessingSessionClient.created.await(2, TimeUnit.SECONDS))
+        val client = ProcessingSessionClient.instances.single()
+        check(client.roundTripStarted.await(2, TimeUnit.SECONDS))
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.READY)
+        ProcessorReadiness.stop()
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+        check(ProcessorReadiness.snapshot().selfCheck == null)
+        gate.countDown()
+        check(client.roundTripFinished.await(2, TimeUnit.SECONDS))
+        client.worker?.join(2000)
+        check(ProcessorReadiness.snapshot().state == ProcessorReadinessCoordinator.State.IDLE)
+        check(ProcessorReadiness.snapshot().selfCheck == null)
+    } finally {
+        gate.countDown()
+        ProcessingSessionClient.holdRoundTrip = null
+        ProcessorReadiness.stop()
+        ProcessingSessionClient.reset()
+        ProcessorConnection.reset()
+    }
+}
+
 private fun runCase(name: String, block: () -> Unit): Boolean {
     return try {
         block()
@@ -771,7 +872,10 @@ fun main() {
         "initializerDeinitCancelsPendingProbeOnce" to ::testInitializerDeinitCancelsPendingProbeOnce,
         "initializerReleasesOnTerminalLoaderFailure" to ::testInitializerReleasesOnTerminalLoaderFailure,
         "initializerRejectingExecutorDoesNotReportSuccess" to
-            ::testInitializerRejectingExecutorDoesNotReportSuccess
+            ::testInitializerRejectingExecutorDoesNotReportSuccess,
+        "selfCheckRunsOnceAfterReady" to ::testSelfCheckRunsOnceAfterReady,
+        "selfCheckSkippedWhenReadinessFails" to ::testSelfCheckSkippedWhenReadinessFails,
+        "staleSelfCheckIsDropped" to ::testStaleSelfCheckIsDropped
     ) + onePlusSessionConfigCases() + sessionLifecycleStateCases() +
         sessionLifecycleRequestCases() + sessionLifecycleCallbackCases()
     var passed = 0
