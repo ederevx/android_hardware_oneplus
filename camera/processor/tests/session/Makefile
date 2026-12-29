@@ -18,6 +18,7 @@ PROCESSOR_SRCS := \
 	../../src/org/lineageos/opcamera/processor/ProcessingSessionBinder.kt \
 	../../src/org/lineageos/opcamera/processor/ProcessingSessionFactoryBinder.kt \
 	../../src/org/lineageos/opcamera/processor/OpCameraProcessingService.kt \
+	../../src/org/lineageos/opcamera/processor/LumaSmoothFrameProcessor.kt \
 	../../src/org/lineageos/opcamera/processor/ProxyCallerPolicy.kt \
 	../../src/org/lineageos/opcamera/processor/ProxyCallerAuthorizer.kt
 LOCAL_STUBS := $(shell find stubs -type f -name '*.kt' | sort)

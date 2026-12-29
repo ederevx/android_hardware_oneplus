@@ -754,7 +754,7 @@ private fun testServiceReturnsFactoryAndGatesAction() {
             validSpec(),
             firstOutput,
             FakeToken()
-        ) == ProcessingStatus.BACKEND_UNAVAILABLE.code
+        ) == ProcessingStatus.OK.code
     )
     val secondInput = SharedMemory(REGION_BYTES)
     val secondOutput = SharedMemory(REGION_BYTES)
@@ -765,14 +765,22 @@ private fun testServiceReturnsFactoryAndGatesAction() {
             validSpec(),
             secondOutput,
             FakeToken()
-        ) == ProcessingStatus.BACKEND_UNAVAILABLE.code
+        ) == ProcessingStatus.OK.code
     )
+    check(firstInput.closeCount == 0)
+    check(firstOutput.closeCount == 0)
+    check(secondInput.closeCount == 0)
+    check(secondOutput.closeCount == 0)
+
+    firstSession.close()
     check(firstInput.closeCount == 1)
     check(firstOutput.closeCount == 1)
+    check(secondInput.closeCount == 0)
+    check(secondOutput.closeCount == 0)
+
+    secondSession.close()
     check(secondInput.closeCount == 1)
     check(secondOutput.closeCount == 1)
-    firstSession.close()
-    secondSession.close()
     service.onUnbind(null)
 }
 
@@ -791,12 +799,16 @@ private fun testServiceUnbindDoesNotCloseFactorySessions() {
     val output = SharedMemory(REGION_BYTES)
     check(
         secondSession.begin(validSpec(), input, validSpec(), output, FakeToken()) ==
-            ProcessingStatus.BACKEND_UNAVAILABLE.code
+            ProcessingStatus.OK.code
     )
+    check(input.closeCount == 0)
+    check(output.closeCount == 0)
+    firstSession.close()
+    check(input.closeCount == 0)
+    check(output.closeCount == 0)
+    secondSession.close()
     check(input.closeCount == 1)
     check(output.closeCount == 1)
-    firstSession.close()
-    secondSession.close()
 }
 
 private fun testUnauthorizedBeginProcessCloseThrowSecurityException() {
