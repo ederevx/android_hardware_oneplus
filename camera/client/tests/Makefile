@@ -7,7 +7,8 @@ TEST_LOCK := $(HOME)/.tmp/opcamera-client-test.harness.lock
 COMPILE_TIMEOUT_SECONDS ?= 120
 RUN_TIMEOUT_SECONDS ?= 120
 LOCK_TIMEOUT_SECONDS ?= $(COMPILE_TIMEOUT_SECONDS)
-TEST_TIMEOUT_MILLIS ?= 5000
+TEST_TIMEOUT_SECONDS ?= 5
+# Short Binder timeout intentionally remains in milliseconds.
 REQUEST_TIMEOUT_MILLIS ?= 250
 JAVA_HOME := $(TOP)/prebuilts/jdk/jdk21/linux-x86
 KOTLINC := $(TOP)/external/kotlinc/bin/kotlinc
@@ -35,7 +36,7 @@ run: clean-unlocked
 	timeout "$(COMPILE_TIMEOUT_SECONDS)" "$(KOTLINC)" $(PROCESSING_SRCS) $(CLIENT_SRCS) $(SHARED_STUBS) $(STUBS) $(TEST_SRCS) -include-runtime -d "$(TEST_OUT)/client-test.jar"
 	timeout "$(RUN_TIMEOUT_SECONDS)" "$(JAVA_HOME)/bin/java" -cp "$(TEST_OUT)/client-test.jar" org.lineageos.opcamera.client.ProcessorConnectionTestKt
 	timeout "$(RUN_TIMEOUT_SECONDS)" "$(JAVA_HOME)/bin/java" \
-	    -Dopcamera.test.timeoutMillis="$(TEST_TIMEOUT_MILLIS)" \
+	    -Dopcamera.test.timeoutSeconds="$(TEST_TIMEOUT_SECONDS)" \
 	    -Dopcamera.request.timeoutMillis="$(REQUEST_TIMEOUT_MILLIS)" \
 	    -cp "$(TEST_OUT)/client-test.jar" \
 	    org.lineageos.opcamera.client.ProcessingSessionClientTestKt
