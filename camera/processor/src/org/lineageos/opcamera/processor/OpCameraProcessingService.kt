@@ -28,7 +28,7 @@ class OpCameraProcessingService : Service() {
     }
 
     private val registry = ProcessingSessionRegistry()
-    private val backends = FrameProcessorProvider { null }
+    private val backends = FrameProcessorProvider { LumaSmoothFrameProcessor() }
     private val factory by lazy {
         ProcessingSessionFactoryBinder(authorizer, registry, backends)
     }

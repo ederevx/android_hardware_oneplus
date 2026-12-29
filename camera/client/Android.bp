@@ -22,6 +22,10 @@ java_library {
     name: "opcamera-processor-client",
     srcs: ["src/**/*.kt"],
     sdk_version: "current",
-    static_libs: ["opcamera-processor-aidl"],
+    static_libs: [
+        "opcamera-processor-aidl",
+        "opcamera-processing-aidl",
+        "opcamera-processing",
+    ],
     installable: false,
 }
