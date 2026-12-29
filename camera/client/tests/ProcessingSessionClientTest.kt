@@ -74,19 +74,18 @@ private class FixtureFailures {
     }
 }
 
-private val FIXTURE_FAILURES = FixtureFailures()
-
 private fun awaitGate(
     latch: CountDownLatch,
     operation: String,
-    timeoutMillis: Long
+    timeoutMillis: Long,
+    failures: FixtureFailures
 ) {
     val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
     while (true) {
         val remaining = deadline - System.nanoTime()
         if (remaining <= 0L) {
             val error = IllegalStateException("$operation timed out")
-            FIXTURE_FAILURES.record(error)
+            failures.record(error)
             throw error
         }
         try {
@@ -112,6 +111,7 @@ private class EventLog {
 }
 
 private class TransportContext(
+    private val failures: FixtureFailures,
     private val bindResult: Boolean = true,
     private val bindFailure: RuntimeException? = null,
     private val blockBind: Boolean = false,
@@ -155,7 +155,7 @@ private class TransportContext(
         bindCount.incrementAndGet()
         bindEntered.countDown()
         if (blockBind) {
-            awaitGate(releaseBind, "bindService", gateTimeoutMillis)
+            awaitGate(releaseBind, "bindService", gateTimeoutMillis, failures)
         }
         bindFailure?.let { throw it }
         onBind(connection, component)
@@ -173,6 +173,7 @@ private class TransportContext(
 }
 
 private class FakeSessionFactory(
+    private val failures: FixtureFailures,
     private val session: IProcessingSession,
     private val createError: Throwable? = null,
     private val createGate: CountDownLatch? = null,
@@ -188,7 +189,9 @@ private class FakeSessionFactory(
         events?.add("create")
         createEntered?.countDown()
         try {
-            createGate?.let { awaitGate(it, "createSession", gateTimeoutMillis) }
+            createGate?.let {
+                awaitGate(it, "createSession", gateTimeoutMillis, failures)
+            }
             createError?.let { throw it }
             return session
         } finally {
@@ -198,6 +201,7 @@ private class FakeSessionFactory(
 }
 
 private class FakeSession(
+    private val failures: FixtureFailures,
     private val beginStatus: Int = ProcessingStatus.OK.code,
     private val processStatus: Int = ProcessingStatus.OK.code,
     private val beginError: Throwable? = null,
@@ -248,7 +252,7 @@ private class FakeSession(
         events?.add("process")
         processEntered?.countDown()
         try {
-            processGate?.let { awaitGate(it, "process", gateTimeoutMillis) }
+            processGate?.let { awaitGate(it, "process", gateTimeoutMillis, failures) }
             processError?.let { throw it }
             return processStatus
         } finally {
@@ -261,7 +265,7 @@ private class FakeSession(
         events?.add("close")
         closeEntered?.countDown()
         try {
-            closeGate?.let { awaitGate(it, "close", gateTimeoutMillis) }
+            closeGate?.let { awaitGate(it, "close", gateTimeoutMillis, failures) }
             closeError?.let { throw it }
         } finally {
             closeReturned?.countDown()
@@ -282,7 +286,7 @@ private class FakeSession(
         lastToken = clientToken
         beginEntered?.countDown()
         try {
-            beginGate?.let { awaitGate(it, "beginRequest", gateTimeoutMillis) }
+            beginGate?.let { awaitGate(it, "beginRequest", gateTimeoutMillis, failures) }
             beginError?.let { throw it }
             return beginStatus
         } finally {
@@ -292,9 +296,10 @@ private class FakeSession(
 }
 
 private fun connectedContext(
+    failures: FixtureFailures,
     factory: FakeSessionFactory,
     events: EventLog? = null
-): TransportContext = TransportContext(events = events, onBind = { connection, component ->
+): TransportContext = TransportContext(failures, events = events, onBind = { connection, component ->
     connection.onServiceConnected(component, factory)
 })
 
@@ -367,10 +372,10 @@ private fun expectCompleted(
     }
 }
 
-private fun testForwardsMultiFrameRequest() {
-    val session = FakeSession()
-    val factory = FakeSessionFactory(session)
-    val context = connectedContext(factory)
+private fun testForwardsMultiFrameRequest(failures: FixtureFailures) {
+    val session = FakeSession(failures)
+    val factory = FakeSessionFactory(failures, session)
+    val context = connectedContext(failures, factory)
     val client = ProcessingSessionClient(context)
     val request = multiFrameRequest()
     val input = SharedMemory(3 * REGION_BYTES)
@@ -394,9 +399,12 @@ private fun testForwardsMultiFrameRequest() {
     }
 }
 
-private fun testUnavailableBackendStatus() {
-    val session = FakeSession(beginStatus = ProcessingStatus.BACKEND_UNAVAILABLE.code)
-    val context = connectedContext(FakeSessionFactory(session))
+private fun testUnavailableBackendStatus(failures: FixtureFailures) {
+    val session = FakeSession(
+        failures,
+        beginStatus = ProcessingStatus.BACKEND_UNAVAILABLE.code
+    )
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(3 * REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -416,7 +424,7 @@ private fun testUnavailableBackendStatus() {
     }
 }
 
-private fun testInvalidRequestDoesNotBind() {
+private fun testInvalidRequestDoesNotBind(failures: FixtureFailures) {
     val overMetadata = ProcessingMetadata(
         (0 until ProcessingLimits.MAX_METADATA_ENTRIES + 1).map {
             MetadataEntry(
@@ -464,7 +472,10 @@ private fun testInvalidRequestDoesNotBind() {
     )
     for ((scenario, expectedReason) in cases) {
         val (request, input, output) = scenario
-        val context = connectedContext(FakeSessionFactory(FakeSession()))
+        val context = connectedContext(
+            failures,
+            FakeSessionFactory(failures, FakeSession(failures))
+        )
         val client = ProcessingSessionClient(context)
         try {
             expectFailed(client.process(request, input, output, WAIT_MILLIS), expectedReason)
@@ -478,8 +489,11 @@ private fun testInvalidRequestDoesNotBind() {
     }
 }
 
-private fun testSameMemoryRejected() {
-    val context = connectedContext(FakeSessionFactory(FakeSession()))
+private fun testSameMemoryRejected(failures: FixtureFailures) {
+    val context = connectedContext(
+        failures,
+        FakeSessionFactory(failures, FakeSession(failures))
+    )
     val client = ProcessingSessionClient(context)
     val memory = SharedMemory(REGION_BYTES)
     try {
@@ -492,8 +506,11 @@ private fun testSameMemoryRejected() {
     }
 }
 
-private fun testUnreadableMemoryRejected() {
-    val context = connectedContext(FakeSessionFactory(FakeSession()))
+private fun testUnreadableMemoryRejected(failures: FixtureFailures) {
+    val context = connectedContext(
+        failures,
+        FakeSessionFactory(failures, FakeSession(failures))
+    )
     val client = ProcessingSessionClient(context)
     val input = UnreadableMemory()
     val output = SharedMemory(REGION_BYTES)
@@ -507,11 +524,11 @@ private fun testUnreadableMemoryRejected() {
     }
 }
 
-private fun testSuccessCleanup() {
+private fun testSuccessCleanup(failures: FixtureFailures) {
     val events = EventLog()
-    val session = FakeSession(events = events)
-    val factory = FakeSessionFactory(session, events = events)
-    val context = connectedContext(factory, events)
+    val session = FakeSession(failures, events = events)
+    val factory = FakeSessionFactory(failures, session, events = events)
+    val context = connectedContext(failures, factory, events)
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -537,9 +554,9 @@ private fun testSuccessCleanup() {
     }
 }
 
-private fun testNonOkBeginSkipsProcess() {
-    val session = FakeSession(beginStatus = ProcessingStatus.INVALID_FRAME.code)
-    val context = connectedContext(FakeSessionFactory(session))
+private fun testNonOkBeginSkipsProcess(failures: FixtureFailures) {
+    val session = FakeSession(failures, beginStatus = ProcessingStatus.INVALID_FRAME.code)
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -557,10 +574,10 @@ private fun testNonOkBeginSkipsProcess() {
     }
 }
 
-private fun testUnknownBeginStatusSuccessfulClose() {
+private fun testUnknownBeginStatusSuccessfulClose(failures: FixtureFailures) {
     val status = 99
-    val session = FakeSession(beginStatus = status)
-    val context = connectedContext(FakeSessionFactory(session))
+    val session = FakeSession(failures, beginStatus = status)
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -581,13 +598,14 @@ private fun testUnknownBeginStatusSuccessfulClose() {
     }
 }
 
-private fun testUnknownBeginStatusFailedClose() {
+private fun testUnknownBeginStatusFailedClose(failures: FixtureFailures) {
     val status = 99
     val session = FakeSession(
+        failures,
         beginStatus = status,
         closeError = RemoteException("close failed")
     )
-    val context = connectedContext(FakeSessionFactory(session))
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -608,9 +626,12 @@ private fun testUnknownBeginStatusFailedClose() {
     }
 }
 
-private fun testNonOkProcessPreservesStatus() {
-    val session = FakeSession(processStatus = ProcessingStatus.BACKEND_FAILURE.code)
-    val context = connectedContext(FakeSessionFactory(session))
+private fun testNonOkProcessPreservesStatus(failures: FixtureFailures) {
+    val session = FakeSession(
+        failures,
+        processStatus = ProcessingStatus.BACKEND_FAILURE.code
+    )
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -628,8 +649,11 @@ private fun testNonOkProcessPreservesStatus() {
     }
 }
 
-private fun testPermissionDenied() {
-    val bindContext = TransportContext(bindFailure = SecurityException("denied"))
+private fun testPermissionDenied(failures: FixtureFailures) {
+    val bindContext = TransportContext(
+        failures,
+        bindFailure = SecurityException("denied")
+    )
     val bindClient = ProcessingSessionClient(bindContext)
     val bindInput = SharedMemory(REGION_BYTES)
     val bindOutput = SharedMemory(REGION_BYTES)
@@ -646,14 +670,16 @@ private fun testPermissionDenied() {
 
     for (stage in listOf("create", "begin", "process")) {
         val session = FakeSession(
+            failures,
             beginError = if (stage == "begin") SecurityException("denied") else null,
             processError = if (stage == "process") SecurityException("denied") else null
         )
         val factory = FakeSessionFactory(
+            failures,
             session,
             createError = if (stage == "create") SecurityException("denied") else null
         )
-        val context = connectedContext(factory)
+        val context = connectedContext(failures, factory)
         val client = ProcessingSessionClient(context)
         val input = SharedMemory(REGION_BYTES)
         val output = SharedMemory(REGION_BYTES)
@@ -670,24 +696,26 @@ private fun testPermissionDenied() {
     }
 }
 
-private fun testServiceDied() {
+private fun testServiceDied(failures: FixtureFailures) {
     for (failureStage in listOf("disconnect", "bindingDied", "create", "begin", "process")) {
         val session = FakeSession(
+            failures,
             beginError = if (failureStage == "begin") RemoteException("dead") else null,
             processError = if (failureStage == "process") RemoteException("dead") else null
         )
         val factory = FakeSessionFactory(
+            failures,
             session,
             createError = if (failureStage == "create") RemoteException("dead") else null
         )
         val context = when (failureStage) {
-            "disconnect" -> TransportContext(onBind = { connection, component ->
+            "disconnect" -> TransportContext(failures, onBind = { connection, component ->
                 connection.onServiceDisconnected(component)
             })
-            "bindingDied" -> TransportContext(onBind = { connection, component ->
+            "bindingDied" -> TransportContext(failures, onBind = { connection, component ->
                 connection.onBindingDied(component)
             })
-            else -> connectedContext(factory)
+            else -> connectedContext(failures, factory)
         }
         val client = ProcessingSessionClient(context)
         val input = SharedMemory(REGION_BYTES)
@@ -705,12 +733,12 @@ private fun testServiceDied() {
     }
 }
 
-private fun testNullBinding() {
+private fun testNullBinding(failures: FixtureFailures) {
     val contexts = listOf(
-        TransportContext(onBind = { connection, component ->
+        TransportContext(failures, onBind = { connection, component ->
             connection.onNullBinding(component)
         }),
-        TransportContext(onBind = { connection, component ->
+        TransportContext(failures, onBind = { connection, component ->
             connection.onServiceConnected(component, object : IBinder {})
         })
     )
@@ -731,10 +759,11 @@ private fun testNullBinding() {
     }
 }
 
-private fun testRejectedBind() {
-    val session = FakeSession()
-    val factory = FakeSessionFactory(session)
+private fun testRejectedBind(failures: FixtureFailures) {
+    val session = FakeSession(failures)
+    val factory = FakeSessionFactory(failures, session)
     val context = TransportContext(
+        failures,
         bindResult = false,
         onBind = { connection, component ->
             connection.onServiceConnected(component, factory)
@@ -756,10 +785,10 @@ private fun testRejectedBind() {
     }
 }
 
-private fun testTimeoutWaitingForBinding() {
-    val session = FakeSession()
-    val factory = FakeSessionFactory(session)
-    val context = TransportContext()
+private fun testTimeoutWaitingForBinding(failures: FixtureFailures) {
+    val session = FakeSession(failures)
+    val factory = FakeSessionFactory(failures, session)
+    val context = TransportContext(failures)
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -781,8 +810,8 @@ private fun testTimeoutWaitingForBinding() {
     }
 }
 
-private fun testTimeoutDuringBindCall() {
-    val context = TransportContext(blockBind = true)
+private fun testTimeoutDuringBindCall(failures: FixtureFailures) {
+    val context = TransportContext(failures, blockBind = true)
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -805,18 +834,19 @@ private fun testTimeoutDuringBindCall() {
     }
 }
 
-private fun testTimeoutDuringCreate() {
+private fun testTimeoutDuringCreate(failures: FixtureFailures) {
     val gate = CountDownLatch(1)
     val entered = CountDownLatch(1)
     val returned = CountDownLatch(1)
-    val session = FakeSession()
+    val session = FakeSession(failures)
     val factory = FakeSessionFactory(
+        failures,
         session,
         createGate = gate,
         createEntered = entered,
         createReturned = returned
     )
-    val context = connectedContext(factory)
+    val context = connectedContext(failures, factory)
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -839,16 +869,17 @@ private fun testTimeoutDuringCreate() {
     }
 }
 
-private fun testTimeoutDuringBegin() {
+private fun testTimeoutDuringBegin(failures: FixtureFailures) {
     val gate = CountDownLatch(1)
     val entered = CountDownLatch(1)
     val returned = CountDownLatch(1)
     val session = FakeSession(
+        failures,
         beginGate = gate,
         beginEntered = entered,
         beginReturned = returned
     )
-    val context = connectedContext(FakeSessionFactory(session))
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(3 * REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -871,16 +902,17 @@ private fun testTimeoutDuringBegin() {
     }
 }
 
-private fun testTimeoutDuringProcess() {
+private fun testTimeoutDuringProcess(failures: FixtureFailures) {
     val gate = CountDownLatch(1)
     val entered = CountDownLatch(1)
     val returned = CountDownLatch(1)
     val session = FakeSession(
+        failures,
         processGate = gate,
         processEntered = entered,
         processReturned = returned
     )
-    val context = connectedContext(FakeSessionFactory(session))
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -906,16 +938,17 @@ private fun testTimeoutDuringProcess() {
     }
 }
 
-private fun testCloseDuringProcess() {
+private fun testCloseDuringProcess(failures: FixtureFailures) {
     val gate = CountDownLatch(1)
     val entered = CountDownLatch(1)
     val returned = CountDownLatch(1)
     val session = FakeSession(
+        failures,
         processGate = gate,
         processEntered = entered,
         processReturned = returned
     )
-    val context = connectedContext(FakeSessionFactory(session))
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -951,16 +984,17 @@ private fun testCloseDuringProcess() {
     }
 }
 
-private fun testTimeoutDuringSessionClose() {
+private fun testTimeoutDuringSessionClose(failures: FixtureFailures) {
     val gate = CountDownLatch(1)
     val entered = CountDownLatch(1)
     val returned = CountDownLatch(1)
     val session = FakeSession(
+        failures,
         closeGate = gate,
         closeEntered = entered,
         closeReturned = returned
     )
-    val context = connectedContext(FakeSessionFactory(session))
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -982,16 +1016,17 @@ private fun testTimeoutDuringSessionClose() {
     }
 }
 
-private fun testConcurrentSecondAttempt() {
+private fun testConcurrentSecondAttempt(failures: FixtureFailures) {
     val gate = CountDownLatch(1)
     val entered = CountDownLatch(1)
     val returned = CountDownLatch(1)
     val session = FakeSession(
+        failures,
         processGate = gate,
         processEntered = entered,
         processReturned = returned
     )
-    val context = connectedContext(FakeSessionFactory(session))
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -1025,10 +1060,10 @@ private fun testConcurrentSecondAttempt() {
     }
 }
 
-private fun testSecondAttemptAfterCompletion() {
-    val session = FakeSession()
-    val factory = FakeSessionFactory(session)
-    val context = connectedContext(factory)
+private fun testSecondAttemptAfterCompletion(failures: FixtureFailures) {
+    val session = FakeSession(failures)
+    val factory = FakeSessionFactory(failures, session)
+    val context = connectedContext(failures, factory)
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -1049,8 +1084,11 @@ private fun testSecondAttemptAfterCompletion() {
     }
 }
 
-private fun testClosedBeforeProcess() {
-    val context = connectedContext(FakeSessionFactory(FakeSession()))
+private fun testClosedBeforeProcess(failures: FixtureFailures) {
+    val context = connectedContext(
+        failures,
+        FakeSessionFactory(failures, FakeSession(failures))
+    )
     val client = ProcessingSessionClient(context)
     client.close()
     try {
@@ -1070,8 +1108,11 @@ private fun testClosedBeforeProcess() {
     }
 }
 
-private fun testInvalidAttemptConsumesClient() {
-    val context = connectedContext(FakeSessionFactory(FakeSession()))
+private fun testInvalidAttemptConsumesClient(failures: FixtureFailures) {
+    val context = connectedContext(
+        failures,
+        FakeSessionFactory(failures, FakeSession(failures))
+    )
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -1093,8 +1134,11 @@ private fun testInvalidAttemptConsumesClient() {
     }
 }
 
-private fun testWorkerStartFailure() {
-    val context = connectedContext(FakeSessionFactory(FakeSession()))
+private fun testWorkerStartFailure(failures: FixtureFailures) {
+    val context = connectedContext(
+        failures,
+        FakeSessionFactory(failures, FakeSession(failures))
+    )
     val client = ProcessingSessionClient(context) {
         throw IllegalStateException("worker start")
     }
@@ -1114,16 +1158,17 @@ private fun testWorkerStartFailure() {
     }
 }
 
-private fun testCallerInterrupted() {
+private fun testCallerInterrupted(failures: FixtureFailures) {
     val gate = CountDownLatch(1)
     val entered = CountDownLatch(1)
     val returned = CountDownLatch(1)
     val session = FakeSession(
+        failures,
         processGate = gate,
         processEntered = entered,
         processReturned = returned
     )
-    val context = connectedContext(FakeSessionFactory(session))
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -1154,16 +1199,17 @@ private fun testCallerInterrupted() {
     }
 }
 
-private fun testReleaseWaitInterrupted() {
+private fun testReleaseWaitInterrupted(failures: FixtureFailures) {
     val gate = CountDownLatch(1)
     val entered = CountDownLatch(1)
     val returned = CountDownLatch(1)
     val session = FakeSession(
+        failures,
         processGate = gate,
         processEntered = entered,
         processReturned = returned
     )
-    val context = connectedContext(FakeSessionFactory(session))
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -1211,9 +1257,9 @@ private fun testReleaseWaitInterrupted() {
     }
 }
 
-private fun testAmbiguousCloseFailure() {
-    val session = FakeSession(closeError = RemoteException("close failed"))
-    val context = connectedContext(FakeSessionFactory(session))
+private fun testAmbiguousCloseFailure(failures: FixtureFailures) {
+    val session = FakeSession(failures, closeError = RemoteException("close failed"))
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -1241,12 +1287,13 @@ private fun testAmbiguousCloseFailure() {
     }
 }
 
-private fun testAmbiguousBeginAndCloseFailure() {
+private fun testAmbiguousBeginAndCloseFailure(failures: FixtureFailures) {
     val session = FakeSession(
+        failures,
         beginError = RemoteException("begin dead"),
         closeError = RemoteException("close failed")
     )
-    val context = connectedContext(FakeSessionFactory(session))
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -1266,18 +1313,19 @@ private fun testAmbiguousBeginAndCloseFailure() {
     }
 }
 
-private fun testCloseFailureBeforeMemoryTransfer() {
+private fun testCloseFailureBeforeMemoryTransfer(failures: FixtureFailures) {
     val createGate = CountDownLatch(1)
     val createEntered = CountDownLatch(1)
     val createReturned = CountDownLatch(1)
-    val session = FakeSession(closeError = RemoteException("close failed"))
+    val session = FakeSession(failures, closeError = RemoteException("close failed"))
     val factory = FakeSessionFactory(
+        failures,
         session,
         createGate = createGate,
         createEntered = createEntered,
         createReturned = createReturned
     )
-    val context = connectedContext(factory)
+    val context = connectedContext(failures, factory)
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -1311,7 +1359,7 @@ private fun testCloseFailureBeforeMemoryTransfer() {
     }
 }
 
-private fun testGateExpiryMessages() {
+private fun testGateExpiryMessages(failures: FixtureFailures) {
     for (operation in listOf(
         "bindService",
         "createSession",
@@ -1321,29 +1369,30 @@ private fun testGateExpiryMessages() {
     )) {
         val latch = CountDownLatch(1)
         try {
-            awaitGate(latch, operation, 25L)
+            awaitGate(latch, operation, TIMEOUT_MILLIS, failures)
             error("expected $operation gate expiration")
         } catch (error: IllegalStateException) {
             check(error.message == "$operation timed out")
         }
-        val recorded = FIXTURE_FAILURES.take()
+        val recorded = failures.take()
         check(recorded is IllegalStateException)
         check(recorded.message == "$operation timed out")
     }
-    FIXTURE_FAILURES.assertNone()
+    failures.assertNone()
 }
 
-private fun testGateExpiryPropagatesFromWorker() {
+private fun testGateExpiryPropagatesFromWorker(failures: FixtureFailures) {
     val gate = CountDownLatch(1)
     val entered = CountDownLatch(1)
     val returned = CountDownLatch(1)
     val session = FakeSession(
+        failures,
         processGate = gate,
         processEntered = entered,
         processReturned = returned,
-        gateTimeoutMillis = 50L
+        gateTimeoutMillis = TIMEOUT_MILLIS
     )
-    val context = connectedContext(FakeSessionFactory(session))
+    val context = connectedContext(failures, FakeSessionFactory(failures, session))
     val client = ProcessingSessionClient(context)
     val input = SharedMemory(REGION_BYTES)
     val output = SharedMemory(REGION_BYTES)
@@ -1353,9 +1402,10 @@ private fun testGateExpiryPropagatesFromWorker() {
             "ERROR"
         )
         check(entered.await(WAIT_MILLIS, TimeUnit.MILLISECONDS)) { "processEntered" }
-        val failure = FIXTURE_FAILURES.take()
+        val failure = failures.take()
         check(failure is IllegalStateException) { "gate failure not recorded" }
         check(failure.message == "process timed out")
+        failures.assertNone()
         check(returned.await(WAIT_MILLIS, TimeUnit.MILLISECONDS)) { "processReturned" }
         check(session.processCalls.get() == 1)
         check(session.closeCalls.get() == 1)
@@ -1367,15 +1417,15 @@ private fun testGateExpiryPropagatesFromWorker() {
     }
 }
 
-private fun runCase(name: String, block: () -> Unit): Boolean {
-    FIXTURE_FAILURES.take()
+private fun runCase(name: String, block: (FixtureFailures) -> Unit): Boolean {
+    val failures = FixtureFailures()
     return try {
-        block()
-        FIXTURE_FAILURES.assertNone()
+        block(failures)
+        failures.assertNone()
         println("PASS $name")
         true
     } catch (error: Throwable) {
-        val fixtureError = FIXTURE_FAILURES.take()
+        val fixtureError = failures.take()
         val report = if (fixtureError != null && fixtureError !== error) {
             IllegalStateException(
                 "${error.message}; fixture: ${fixtureError.message}",
@@ -1392,7 +1442,7 @@ private fun runCase(name: String, block: () -> Unit): Boolean {
 fun main() {
     val failures = mutableListOf<String>()
     var passed = 0
-    fun run(name: String, block: () -> Unit) {
+    fun run(name: String, block: (FixtureFailures) -> Unit) {
         if (runCase(name, block)) {
             passed += 1
         } else {
@@ -1400,39 +1450,39 @@ fun main() {
         }
     }
 
-    run("forwardsMultiFrameRequest") { testForwardsMultiFrameRequest() }
-    run("unavailableBackendStatus") { testUnavailableBackendStatus() }
-    run("invalidRequestDoesNotBind") { testInvalidRequestDoesNotBind() }
-    run("sameMemoryRejected") { testSameMemoryRejected() }
-    run("unreadableMemoryRejected") { testUnreadableMemoryRejected() }
-    run("successCleanup") { testSuccessCleanup() }
-    run("nonOkBeginSkipsProcess") { testNonOkBeginSkipsProcess() }
-    run("unknownBeginStatusSuccessfulClose") { testUnknownBeginStatusSuccessfulClose() }
-    run("unknownBeginStatusFailedClose") { testUnknownBeginStatusFailedClose() }
-    run("nonOkProcessPreservesStatus") { testNonOkProcessPreservesStatus() }
-    run("permissionDenied") { testPermissionDenied() }
-    run("serviceDied") { testServiceDied() }
-    run("nullBinding") { testNullBinding() }
-    run("rejectedBind") { testRejectedBind() }
-    run("timeoutWaitingForBinding") { testTimeoutWaitingForBinding() }
-    run("timeoutDuringBindCall") { testTimeoutDuringBindCall() }
-    run("timeoutDuringCreate") { testTimeoutDuringCreate() }
-    run("timeoutDuringBegin") { testTimeoutDuringBegin() }
-    run("timeoutDuringProcess") { testTimeoutDuringProcess() }
-    run("closeDuringProcess") { testCloseDuringProcess() }
-    run("timeoutDuringSessionClose") { testTimeoutDuringSessionClose() }
-    run("concurrentSecondAttempt") { testConcurrentSecondAttempt() }
-    run("secondAttemptAfterCompletion") { testSecondAttemptAfterCompletion() }
-    run("closedBeforeProcess") { testClosedBeforeProcess() }
-    run("invalidAttemptConsumesClient") { testInvalidAttemptConsumesClient() }
-    run("workerStartFailure") { testWorkerStartFailure() }
-    run("callerInterrupted") { testCallerInterrupted() }
-    run("releaseWaitInterrupted") { testReleaseWaitInterrupted() }
-    run("ambiguousCloseFailure") { testAmbiguousCloseFailure() }
-    run("ambiguousBeginAndCloseFailure") { testAmbiguousBeginAndCloseFailure() }
-    run("closeFailureBeforeMemoryTransfer") { testCloseFailureBeforeMemoryTransfer() }
-    run("gateExpiryMessages") { testGateExpiryMessages() }
-    run("gateExpiryPropagatesFromWorker") { testGateExpiryPropagatesFromWorker() }
+    run("forwardsMultiFrameRequest") { testForwardsMultiFrameRequest(it) }
+    run("unavailableBackendStatus") { testUnavailableBackendStatus(it) }
+    run("invalidRequestDoesNotBind") { testInvalidRequestDoesNotBind(it) }
+    run("sameMemoryRejected") { testSameMemoryRejected(it) }
+    run("unreadableMemoryRejected") { testUnreadableMemoryRejected(it) }
+    run("successCleanup") { testSuccessCleanup(it) }
+    run("nonOkBeginSkipsProcess") { testNonOkBeginSkipsProcess(it) }
+    run("unknownBeginStatusSuccessfulClose") { testUnknownBeginStatusSuccessfulClose(it) }
+    run("unknownBeginStatusFailedClose") { testUnknownBeginStatusFailedClose(it) }
+    run("nonOkProcessPreservesStatus") { testNonOkProcessPreservesStatus(it) }
+    run("permissionDenied") { testPermissionDenied(it) }
+    run("serviceDied") { testServiceDied(it) }
+    run("nullBinding") { testNullBinding(it) }
+    run("rejectedBind") { testRejectedBind(it) }
+    run("timeoutWaitingForBinding") { testTimeoutWaitingForBinding(it) }
+    run("timeoutDuringBindCall") { testTimeoutDuringBindCall(it) }
+    run("timeoutDuringCreate") { testTimeoutDuringCreate(it) }
+    run("timeoutDuringBegin") { testTimeoutDuringBegin(it) }
+    run("timeoutDuringProcess") { testTimeoutDuringProcess(it) }
+    run("closeDuringProcess") { testCloseDuringProcess(it) }
+    run("timeoutDuringSessionClose") { testTimeoutDuringSessionClose(it) }
+    run("concurrentSecondAttempt") { testConcurrentSecondAttempt(it) }
+    run("secondAttemptAfterCompletion") { testSecondAttemptAfterCompletion(it) }
+    run("closedBeforeProcess") { testClosedBeforeProcess(it) }
+    run("invalidAttemptConsumesClient") { testInvalidAttemptConsumesClient(it) }
+    run("workerStartFailure") { testWorkerStartFailure(it) }
+    run("callerInterrupted") { testCallerInterrupted(it) }
+    run("releaseWaitInterrupted") { testReleaseWaitInterrupted(it) }
+    run("ambiguousCloseFailure") { testAmbiguousCloseFailure(it) }
+    run("ambiguousBeginAndCloseFailure") { testAmbiguousBeginAndCloseFailure(it) }
+    run("closeFailureBeforeMemoryTransfer") { testCloseFailureBeforeMemoryTransfer(it) }
+    run("gateExpiryMessages") { testGateExpiryMessages(it) }
+    run("gateExpiryPropagatesFromWorker") { testGateExpiryPropagatesFromWorker(it) }
 
     if (failures.isNotEmpty()) {
         println("${failures.size} failed: ${failures.joinToString()}")
