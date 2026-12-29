@@ -747,32 +747,45 @@ private fun testServiceReturnsFactoryAndGatesAction() {
     check(firstSession !== secondSession)
     val firstInput = SharedMemory(REGION_BYTES)
     val firstOutput = SharedMemory(REGION_BYTES)
+    val firstToken = FakeToken()
     check(
         firstSession.begin(
             validSpec(),
             firstInput,
             validSpec(),
             firstOutput,
-            FakeToken()
+            firstToken
         ) == ProcessingStatus.BACKEND_UNAVAILABLE.code
     )
-    val secondInput = SharedMemory(REGION_BYTES)
+    val secondInput = SharedMemory(3 * REGION_BYTES)
     val secondOutput = SharedMemory(REGION_BYTES)
+    val secondToken = FakeToken()
     check(
-        secondSession.begin(
-            validSpec(),
+        secondSession.beginRequest(
+            threeFrameRequest(),
             secondInput,
-            validSpec(),
             secondOutput,
-            FakeToken()
+            secondToken
         ) == ProcessingStatus.BACKEND_UNAVAILABLE.code
     )
     check(firstInput.closeCount == 1)
     check(firstOutput.closeCount == 1)
     check(secondInput.closeCount == 1)
     check(secondOutput.closeCount == 1)
+    check(firstInput.mapCount == 0)
+    check(firstOutput.mapCount == 0)
+    check(secondInput.mapCount == 0)
+    check(secondOutput.mapCount == 0)
+    check(firstToken.linkCount == 0)
+    check(secondToken.linkCount == 0)
+    check(secondSession.process() == ProcessingStatus.NOT_OPEN.code)
+
     firstSession.close()
     secondSession.close()
+    check(firstInput.closeCount == 1)
+    check(firstOutput.closeCount == 1)
+    check(secondInput.closeCount == 1)
+    check(secondOutput.closeCount == 1)
     service.onUnbind(null)
 }
 
@@ -796,7 +809,11 @@ private fun testServiceUnbindDoesNotCloseFactorySessions() {
     check(input.closeCount == 1)
     check(output.closeCount == 1)
     firstSession.close()
+    check(input.closeCount == 1)
+    check(output.closeCount == 1)
     secondSession.close()
+    check(input.closeCount == 1)
+    check(output.closeCount == 1)
 }
 
 private fun testUnauthorizedBeginProcessCloseThrowSecurityException() {

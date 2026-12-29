@@ -51,6 +51,45 @@ def strip_comments(text: str) -> str:
     return re.sub(r"//[^\n]*", "", text)
 
 
+def implements_frame_contract(code: str) -> bool:
+    target = r"\bFrameProcessor(?:Provider)?\b"
+    if re.search(
+        rf"\bimplements\b[^{{}};]*?{target}"
+        rf"|\bnew\s+(?:[\w.]+\.)?{target}\s*\(",
+        code,
+    ):
+        return True
+
+    for declaration in re.finditer(r"\b(?:class|object)\b", code):
+        depth = 0
+        for index in range(declaration.end(), len(code)):
+            char = code[index]
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0 and char in "{};":
+                break
+            elif depth == 0 and char == ":":
+                header = re.split(r"[{};]", code[index + 1:], 1)[0]
+                if re.search(target, header):
+                    return True
+                break
+    return False
+
+
+def exact_sources(block: str, expected: list[str]) -> bool:
+    if re.search(r"\b(?:defaults|generated_sources)\s*:", block):
+        return False
+    if len(re.findall(r"\bsrcs\s*:", block)) != 1:
+        return False
+    values = r"\s*,\s*".join(re.escape(f'"{value}"') for value in expected)
+    return re.search(
+        r"\bsrcs\s*:\s*\[\s*" + values + r"\s*,?\s*\]\s*(?:,|$)",
+        block,
+    ) is not None
+
+
 def service_actions(service: ET.Element) -> set[str]:
     return {
         action.attrib[ANDROID + "name"]
@@ -541,45 +580,85 @@ def main() -> int:
         "OpCameraProcessingService is exported with BIND_SESSION only, no VENDOR_ACTION, factory onBind gate, and independent session creation",
     )
 
+    camera = root / "hardware/oneplus/camera"
     production_roots = [
-        root / "hardware/oneplus/camera/processing/src",
-        root / "hardware/oneplus/camera/processor/src",
-        root / "hardware/oneplus/camera/extensions/src",
+        camera / "processing/src",
+        camera / "processor/src",
+        camera / "extensions/src",
+        camera / "client/src",
     ]
-    production_sources = [
+    for source_root in production_roots:
+        require(
+            source_root.is_dir(),
+            f"production source root exists: {source_root.relative_to(root)}",
+        )
+    production_sources = sorted(
         path
-        for source_root in production_roots if source_root.exists()
+        for source_root in production_roots
         for path in source_root.rglob("*")
         if path.is_file() and path.suffix in (".kt", ".java")
-    ]
+    )
     offending_names: list[str] = []
     frame_implementors: list[str] = []
     forbidden_tokens: list[str] = []
+    provider_sites: list[str] = []
+    synthetic_names: list[str] = []
+    frame_aliases: list[str] = []
+    synthetic = re.compile(r"LumaSmoothFrameProcessor|ProcessingSelfCheck")
+    provider_use = re.compile(r"\bFrameProcessorProvider\s*(?=[{(])")
+    frame_alias = re.compile(
+        r"\btypealias\s+\w+\s*=\s*[^\n]*\bFrameProcessor(?:Provider)?\b"
+        r"|\bimport\s+[^\n]*\bFrameProcessor(?:Provider)?\b[^\n]*\bas\b"
+    )
     forbidden_token = re.compile(r"\b(?:do_|init_op_)\w*|\bblob\w*\b")
     for path in production_sources:
-        text = strip_comments(path.read_text(encoding="utf-8"))
+        raw_text = path.read_text(encoding="utf-8")
+        text = strip_comments(raw_text)
+        relative = str(path.relative_to(root))
         if re.search(
             r"\b(?:Synthetic|Mock|Fake|Failing|Throwing)\w*",
             text,
             flags=re.IGNORECASE,
         ):
-            offending_names.append(str(path.relative_to(root)))
-        if (
-            re.search(
-                r"\b(?:class|object)\s+\w+\s*(?:\([^)]*\))?\s*:\s*[^{\n]*\bFrameProcessor\b",
-                text,
-            ) or
-            re.search(r"\bobject\s*:\s*[^{\n]*\bFrameProcessor\b", text) or
-            re.search(r"\bimplements\s+[^{]*\bFrameProcessor\b", text)
-        ):
-            frame_implementors.append(str(path.relative_to(root)))
+            offending_names.append(relative)
+        if implements_frame_contract(text):
+            frame_implementors.append(relative)
         if forbidden_token.search(text):
-            forbidden_tokens.append(str(path.relative_to(root)))
+            forbidden_tokens.append(relative)
+        if synthetic.search(relative) or synthetic.search(raw_text):
+            synthetic_names.append(relative)
+        if frame_alias.search(text):
+            frame_aliases.append(relative)
+        provider_code = text
+        if path == (
+            camera / "processor/src/org/lineageos/opcamera/"
+            "processor/FrameProcessorProvider.kt"
+        ):
+            provider_code = re.sub(
+                r"\bfun\s+interface\s+FrameProcessorProvider\b",
+                "",
+                text,
+                count=1,
+            )
+        provider_sites.extend(
+            relative for _ in provider_use.finditer(provider_code)
+        )
+    synthetic_names = sorted(set(synthetic_names))
+    service_path = (
+        "hardware/oneplus/camera/processor/src/org/lineageos/opcamera/processor/"
+        "OpCameraProcessingService.kt"
+    )
+    null_provider = re.compile(
+        r"\bprivate\s+val\s+backends\s*=\s*FrameProcessorProvider\s*\{\s*null\s*\}"
+    )
     require(
         not offending_names and
         not frame_implementors and
-        "FrameProcessorProvider { null }" in processing_service_code,
-        "production camera sources keep FrameProcessor unimplemented and ship a null provider",
+        not synthetic_names and
+        not frame_aliases and
+        provider_sites == [service_path] and
+        len(null_provider.findall(processing_service_code)) == 1,
+        "production camera sources contain no processing backend alias or implementation and use exactly one null provider",
     )
 
     jni_dir = root / "hardware/oneplus/camera/processor/jni"
@@ -629,8 +708,6 @@ def main() -> int:
         root / "hardware/oneplus/camera/client/src",
         root / "hardware/oneplus/camera/extensions/src",
     ):
-        if not source_root.exists():
-            continue
         for path in source_root.rglob("*"):
             if path.is_file() and path.suffix in (".kt", ".java"):
                 text = strip_comments(path.read_text(encoding="utf-8"))
@@ -669,6 +746,54 @@ def main() -> int:
         not processing_refs and
         not new_client_refs,
         "extension client retains only the original processor AIDL dependency and processing classes stay isolated",
+    )
+
+    aidl_base = "aidl/org/lineageos/opcamera"
+    require(
+        exact_sources(
+            legacy_aidl_block,
+            [f"{aidl_base}/processor/IOpCameraProcessor.aidl"],
+        ) and
+        exact_sources(
+            processing_aidl_block,
+            [
+                f"{aidl_base}/processing/FrameSetSpec.aidl",
+                f"{aidl_base}/processing/FrameSpec.aidl",
+                f"{aidl_base}/processing/MetadataEntry.aidl",
+                f"{aidl_base}/processing/PlaneSpec.aidl",
+                f"{aidl_base}/processing/ProcessingMetadata.aidl",
+                f"{aidl_base}/processing/ProcessingRequest.aidl",
+                f"{aidl_base}/processor/IProcessingSession.aidl",
+                f"{aidl_base}/processor/IProcessingSessionFactory.aidl",
+            ],
+        ),
+        "production AIDL modules contain only their declared interfaces",
+    )
+
+    require(
+        exact_sources(
+            extract_module_block(processor_bp, "OpCameraProcessor"),
+            ["src/**/*.kt"],
+        ) and
+        exact_sources(
+            extract_module_block(
+                (camera / "processing/Android.bp").read_text(encoding="utf-8"),
+                "opcamera-processing",
+            ),
+            ["src/**/*.kt"],
+        ) and
+        exact_sources(
+            client_bp_block,
+            ["src/**/*.kt"],
+        ) and
+        exact_sources(
+            extract_module_block(
+                (camera / "extensions/Android.bp").read_text(encoding="utf-8"),
+                "androidx.camera.extensions.impl.oneplus",
+            ),
+            ["src/java/**/*.java", "src/java/**/*.kt"],
+        ),
+        "production modules keep exact source lists with no defaults or generated sources",
     )
 
     if failures:
