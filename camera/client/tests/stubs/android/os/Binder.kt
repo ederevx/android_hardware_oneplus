@@ -19,6 +19,8 @@ package android.os
 
 interface IBinder
 
+open class Binder : IBinder
+
 open class RemoteException : Exception {
     constructor() : super()
     constructor(message: String?) : super(message)
