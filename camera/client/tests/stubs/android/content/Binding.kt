@@ -51,6 +51,12 @@ abstract class Context {
         connection: ServiceConnection
     ): Boolean
 
+    open fun bindService(
+        intent: Intent,
+        connection: ServiceConnection,
+        flags: Int
+    ): Boolean = bindService(intent, flags, Executor { it.run() }, connection)
+
     abstract fun unbindService(connection: ServiceConnection)
 
     companion object {
