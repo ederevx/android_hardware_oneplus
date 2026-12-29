@@ -70,6 +70,40 @@ bool IsChromaV(uint8_t value) {
            value <= kChromaVRangeMax;
 }
 
+enum class ChromaChannel : uint8_t {
+    U,
+    V,
+    OTHER,
+};
+
+void ObserveChromaByte(ChromaMap &map,
+                       ChromaWindow &window,
+                       ChromaChannel &previous_channel,
+                       size_t offset,
+                       bool is_u,
+                       bool is_v) {
+    const ChromaChannel channel = is_u ? ChromaChannel::U :
+            (is_v ? ChromaChannel::V : ChromaChannel::OTHER);
+    window.u += is_u ? 1 : 0;
+    window.v += is_v ? 1 : 0;
+    window.other += (!is_u && !is_v) ? 1 : 0;
+
+    if (offset != 0 && channel != previous_channel) {
+        ++map.transitions;
+    }
+    previous_channel = channel;
+
+    const bool expected =
+            offset < SuperPhotoFixture::kChromaBytes ? is_u : is_v;
+    if (!expected) {
+        if (map.exceptions == 0) {
+            map.first_exception = offset;
+        }
+        map.last_exception = offset;
+        ++map.exceptions;
+    }
+}
+
 // Spatial chroma stimulus: 320 columns cover five complete 64-value
 // cycles per row, with odd column coefficients. The pattern is periodic
 // and non-injective; coordinate shifts can preserve values, so layout
@@ -130,6 +164,69 @@ void PrintChromaStatistics(const char *buffer,
            "uv=%zu vu=%zu other=%zu\n",
            buffer, stats.uu, stats.vv,
            stats.uv, stats.vu, stats.other);
+    const ChromaMap &map = stats.map;
+    const size_t emitted = map.run_count < ChromaMap::kMaxRuns
+            ? map.run_count : ChromaMap::kMaxRuns;
+    const bool has_exceptions = map.exceptions != 0;
+    printf("SUPERPHOTO MAP buffer=%s window_bytes=%zu "
+           "windows=%zu u=%zu v=%zu other=%zu "
+           "pure_u=%zu pure_v=%zu mixed=%zu other_windows=%zu "
+           "transitions=%zu exceptions=%zu first=%lld last=%lld "
+           "runs=%zu emitted=%zu truncated=%d\n",
+           buffer, SuperPhotoFixture::kMapWindowBytes,
+           SuperPhotoFixture::kMapWindows,
+           map.u, map.v, map.other,
+           map.pure_u, map.pure_v, map.mixed,
+           map.other_windows, map.transitions,
+           map.exceptions,
+           has_exceptions
+                   ? static_cast<long long>(map.first_exception)
+                   : -1LL,
+           has_exceptions
+                   ? static_cast<long long>(map.last_exception)
+                   : -1LL,
+           map.run_count, emitted,
+           map.run_count > ChromaMap::kMaxRuns ? 1 : 0);
+    for (size_t index = 0; index < emitted; ++index) {
+        const ChromaRun &run = map.runs[index];
+        printf("SUPERPHOTO RUN buffer=%s index=%zu start=%zu "
+               "length=%zu u=%zu v=%zu other=%zu\n",
+               buffer, index, run.start, run.length,
+               run.population.u, run.population.v,
+               run.population.other);
+    }
+}
+
+void PrintWorkingSplit(size_t frame,
+                       const InputObservation &observation) {
+    if (!observation.split.reference_valid) {
+        printf("SUPERPHOTO SPLIT buffer=working%zu source=%zu "
+               "reference_valid=0\n",
+               frame, frame);
+        return;
+    }
+
+    const char *orders[] = {"EVEN_ODD", "ODD_EVEN"};
+    const SplitDifference *differences[] = {
+        &observation.split.even_odd,
+        &observation.split.odd_even,
+    };
+    for (size_t index = 0; index < 2; ++index) {
+        const SplitDifference &difference = *differences[index];
+        const size_t chroma_diff = difference.Total();
+        const bool chroma_equal = chroma_diff == 0;
+        const bool frame_equal =
+                chroma_equal && observation.working_changes.y == 0;
+        printf("SUPERPHOTO SPLIT buffer=working%zu source=%zu "
+               "order=%s reference_valid=1 y_diff=%zu "
+               "first_diff=%zu second_diff=%zu "
+               "chroma_diff=%zu chroma_equal=%d frame_equal=%d\n",
+               frame, frame, orders[index],
+               observation.working_changes.y,
+               difference.first, difference.second,
+               chroma_diff, chroma_equal ? 1 : 0,
+               frame_equal ? 1 : 0);
+    }
 }
 
 void PrintLayoutComparisons(const char *buffer,
@@ -211,6 +308,36 @@ bool WritePointer(uint8_t *base, size_t size,
 
     return WriteWord(base, size, offset,
                      static_cast<uint32_t>(address));
+}
+
+void ChromaMap::AddWindow(size_t index,
+                          const ChromaWindow &window,
+                          bool new_run) {
+    u += window.u;
+    v += window.v;
+    other += window.other;
+
+    if (window.other != 0) {
+        ++other_windows;
+    } else if (window.v == 0) {
+        ++pure_u;
+    } else if (window.u == 0) {
+        ++pure_v;
+    } else {
+        ++mixed;
+    }
+
+    if (new_run) {
+        ++run_count;
+        if (run_count <= kMaxRuns) {
+            ChromaRun &run = runs[run_count - 1];
+            run.start = index;
+            run.length = 1;
+            run.population = window;
+        }
+    } else if (run_count != 0 && run_count <= kMaxRuns) {
+        ++runs[run_count - 1].length;
+    }
 }
 
 GuardedBuffer::~GuardedBuffer() {
@@ -599,7 +726,9 @@ InputObservation SuperPhotoFixture::ObserveInput(
     const GuardedBuffer &working = working_inputs_[index];
     const uint8_t *source_data = source.Data();
     const uint8_t *working_data = working.Data();
-    if (source_data == nullptr || working_data == nullptr) {
+    if (source_data == nullptr || working_data == nullptr ||
+        source.Size() < kFrameBytes ||
+        working.Size() < kFrameBytes) {
         return observation;
     }
 
@@ -630,8 +759,11 @@ InputObservation SuperPhotoFixture::ObserveInput(
                                  u_end, v_end);
         observation.output_equals_source =
                 output_.Data() != nullptr &&
+                output_.Size() >= kFrameBytes &&
                 memcmp(output_.Data(), source_data,
                        kFrameBytes) == 0;
+        observation.split = CompareWorkingSplit(
+                working_data, source_data);
     }
     return observation;
 }
@@ -680,6 +812,33 @@ ChromaDifference SuperPhotoFixture::CompareChroma(
     return difference;
 }
 
+WorkingSplitComparison SuperPhotoFixture::CompareWorkingSplit(
+        const uint8_t *working,
+        const uint8_t *source) {
+    WorkingSplitComparison result;
+    if (working == nullptr || source == nullptr) {
+        return result;
+    }
+
+    const uint8_t *chroma = source + kYBytes;
+    const uint8_t *first = working + kYBytes;
+    const uint8_t *second = first + kChromaBytes;
+
+    const ChromaDifference even_odd = CompareChroma(
+            DecodeChroma(chroma, ChromaLayout::UV_INTERLEAVED),
+            first, second);
+    const ChromaDifference odd_even = CompareChroma(
+            DecodeChroma(chroma, ChromaLayout::VU_INTERLEAVED),
+            first, second);
+
+    result.reference_valid = true;
+    result.even_odd.first = even_odd.u;
+    result.even_odd.second = even_odd.v;
+    result.odd_even.first = odd_even.u;
+    result.odd_even.second = odd_even.v;
+    return result;
+}
+
 LayoutComparison SuperPhotoFixture::CompareLayouts(
         const uint8_t *actual,
         const uint8_t *source,
@@ -721,6 +880,9 @@ ChromaStatistics SuperPhotoFixture::AnalyzeChroma(
     bool seen[256] = {};
     uint8_t minimum = 255;
     uint8_t maximum = 0;
+    ChromaWindow window;
+    ChromaWindow previous;
+    ChromaChannel previous_channel = ChromaChannel::OTHER;
     for (size_t i = 0; i < 2 * kChromaBytes; i += 2) {
         const uint8_t a = chroma[i];
         const uint8_t b = chroma[i + 1];
@@ -750,6 +912,20 @@ ChromaStatistics SuperPhotoFixture::AnalyzeChroma(
         const bool a_v = IsChromaV(a);
         const bool b_u = IsChromaU(b);
         const bool b_v = IsChromaV(b);
+        ObserveChromaByte(stats.map, window, previous_channel,
+                          i, a_u, a_v);
+        ObserveChromaByte(stats.map, window, previous_channel,
+                          i + 1, b_u, b_v);
+        if ((i + 2) % kMapWindowBytes == 0) {
+            const size_t index =
+                    (i + 2) / kMapWindowBytes - 1;
+            const bool new_run =
+                    index == 0 ||
+                    !window.SamePopulation(previous);
+            stats.map.AddWindow(index, window, new_run);
+            previous = window;
+            window = ChromaWindow{};
+        }
         if (a_u) {
             ++stats.even_u;
         }
@@ -926,6 +1102,8 @@ int SuperPhotoFixture::Report(int status) {
                            CompareWorkingToSource(0));
     PrintLayoutComparisons("working1", 1,
                            CompareWorkingToSource(1));
+    PrintWorkingSplit(0, observations[0]);
+    PrintWorkingSplit(1, observations[1]);
 
     int code = 0;
     const char *classification = "success";
