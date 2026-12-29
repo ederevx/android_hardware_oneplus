@@ -19,6 +19,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <initializer_list>
@@ -320,9 +321,16 @@ std::string CaptureReport(opcamera::SuperPhotoFixture &fixture,
         *code = -1;
     }
     std::cout.flush();
-    fflush(stdout);
-    FILE *capture = tmpfile();
+    if (fflush(stdout) != 0) {
+        return std::string();
+    }
+    const int fd = memfd_create("superphoto-report", MFD_CLOEXEC);
+    if (fd < 0) {
+        return std::string();
+    }
+    FILE *capture = fdopen(fd, "w+");
     if (capture == nullptr) {
+        close(fd);
         return std::string();
     }
     const int saved = dup(STDOUT_FILENO);
@@ -336,13 +344,17 @@ std::string CaptureReport(opcamera::SuperPhotoFixture &fixture,
         return std::string();
     }
     const int result = fixture.Report(status);
-    fflush(stdout);
+    const bool flush_ok = fflush(stdout) == 0;
     if (dup2(saved, STDOUT_FILENO) < 0) {
         close(saved);
         fclose(capture);
         return std::string();
     }
     close(saved);
+    if (!flush_ok) {
+        fclose(capture);
+        return std::string();
+    }
     rewind(capture);
     std::string output;
     char buffer[4096];
@@ -354,7 +366,11 @@ std::string CaptureReport(opcamera::SuperPhotoFixture &fixture,
         }
         output.append(buffer, count);
     }
+    const bool read_ok = ferror(capture) == 0;
     fclose(capture);
+    if (!read_ok) {
+        return std::string();
+    }
     if (code != nullptr) {
         *code = result;
     }
