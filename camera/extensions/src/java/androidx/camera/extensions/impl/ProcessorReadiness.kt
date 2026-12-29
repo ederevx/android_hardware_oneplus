@@ -64,7 +64,8 @@ internal class ProcessorReadinessCoordinator(
         val state: State,
         val apiVersion: Int?,
         val loaderStatus: Int?,
-        val failure: String?
+        val failure: String?,
+        val selfCheck: String?
     )
 
     private val lock = Any()
@@ -73,6 +74,7 @@ internal class ProcessorReadinessCoordinator(
     private var apiVersion: Int? = null
     private var loaderStatus: Int? = null
     private var failure: String? = null
+    private var selfCheck: String? = null
     private var activeProbe: ReadinessProbe? = null
     private var activeAttempt: Attempt? = null
 
@@ -99,6 +101,7 @@ internal class ProcessorReadinessCoordinator(
             apiVersion = null
             loaderStatus = null
             failure = null
+            selfCheck = null
             probe = try {
                 probeFactory(bindContext)
             } catch (_: RuntimeException) {
@@ -151,6 +154,7 @@ internal class ProcessorReadinessCoordinator(
             apiVersion = null
             loaderStatus = null
             failure = null
+            selfCheck = null
         }
         if (probe != null) {
             closeQuietly(probe)
@@ -163,7 +167,16 @@ internal class ProcessorReadinessCoordinator(
     }
 
     fun snapshot(): Snapshot = synchronized(lock) {
-        Snapshot(generation, state, apiVersion, loaderStatus, failure)
+        Snapshot(generation, state, apiVersion, loaderStatus, failure, selfCheck)
+    }
+
+    fun recordSelfCheck(generation: Long, result: String) {
+        synchronized(lock) {
+            if (this.generation != generation) {
+                return
+            }
+            selfCheck = result
+        }
     }
 
     internal fun observeInitialization(
@@ -289,6 +302,14 @@ object ProcessorReadiness {
                     "ready-init-release generation=${attempt.generation}" +
                         " outcome=$outcome exception=$exception"
                 )
+                val bindContext = context?.let { it.applicationContext ?: it }
+                if (outcome == ProcessorReadinessCoordinator.Outcome.READY &&
+                    bindContext != null
+                ) {
+                    ProcessingSelfCheck.run(bindContext) { result ->
+                        coordinator.recordSelfCheck(attempt.generation, result)
+                    }
+                }
                 completion.run()
             }
     }
