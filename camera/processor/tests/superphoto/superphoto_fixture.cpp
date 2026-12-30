@@ -201,7 +201,7 @@ void PrintWorkingSplit(size_t frame,
                        const InputObservation &observation) {
     if (!observation.split.reference_valid) {
         printf("SUPERPHOTO SPLIT buffer=working%zu source=%zu "
-               "reference_valid=0\n",
+               "reference=SUBMITTED reference_valid=0\n",
                frame, frame);
         return;
     }
@@ -218,8 +218,8 @@ void PrintWorkingSplit(size_t frame,
         const bool frame_equal =
                 chroma_equal && observation.working_changes.y == 0;
         printf("SUPERPHOTO SPLIT buffer=working%zu source=%zu "
-               "order=%s reference_valid=1 y_diff=%zu "
-               "first_diff=%zu second_diff=%zu "
+               "reference=SUBMITTED order=%s reference_valid=1 "
+               "y_diff=%zu first_diff=%zu second_diff=%zu "
                "chroma_diff=%zu chroma_equal=%d frame_equal=%d\n",
                frame, frame, orders[index],
                observation.working_changes.y,
@@ -443,6 +443,20 @@ void SuperPhotoFixture::GenerateFrame(uint8_t *frame,
     }
 }
 
+void SuperPhotoFixture::PackWorkingVU(
+        uint8_t *working, const uint8_t *source) {
+    memcpy(working, source, kYBytes);
+
+    const uint8_t *u = source + kYBytes;
+    const uint8_t *v = u + kChromaBytes;
+    uint8_t *chroma = working + kYBytes;
+
+    for (size_t i = 0; i < kChromaBytes; ++i) {
+        chroma[2 * i] = v[i];
+        chroma[2 * i + 1] = u[i];
+    }
+}
+
 bool SuperPhotoFixture::PrepareBuffers() {
     prepared_ = false;
     abi_ready_ = false;
@@ -452,6 +466,8 @@ bool SuperPhotoFixture::PrepareBuffers() {
         !input1_.Allocate(kFrameBytes) ||
         !working_inputs_[0].Allocate(kFrameBytes) ||
         !working_inputs_[1].Allocate(kFrameBytes) ||
+        !submitted_inputs_[0].Allocate(kFrameBytes) ||
+        !submitted_inputs_[1].Allocate(kFrameBytes) ||
         !output_.Allocate(kOutputBytes) ||
         !context_.Allocate(kContextBytes) ||
         !descriptor_.Allocate(kDescriptorBytes) ||
@@ -466,16 +482,32 @@ bool SuperPhotoFixture::PrepareBuffers() {
     for (size_t i = 0; i < kFrames; ++i) {
         const uint8_t *source = InputBuffer(i).Data();
         uint8_t *working = working_inputs_[i].Data();
+        uint8_t *submitted = submitted_inputs_[i].Data();
 
-        if (source == nullptr || working == nullptr) {
+        if (source == nullptr || working == nullptr ||
+            submitted == nullptr) {
             return false;
         }
-        memcpy(working, source, kFrameBytes);
-        working_checksums_[i] = Checksum(working, kFrameBytes);
+        PackWorkingVU(working, source);
 
-        if (memcmp(working, source, kFrameBytes) != 0) {
+        if (memcmp(working, source, kYBytes) != 0) {
             return false;
         }
+        const uint8_t *source_u = source + kYBytes;
+        const uint8_t *source_v = source_u + kChromaBytes;
+        const uint8_t *working_chroma = working + kYBytes;
+        for (size_t j = 0; j < kChromaBytes; ++j) {
+            if (working_chroma[2 * j] != source_v[j] ||
+                working_chroma[2 * j + 1] != source_u[j]) {
+                return false;
+            }
+        }
+
+        memcpy(submitted, working, kFrameBytes);
+        if (memcmp(submitted, working, kFrameBytes) != 0) {
+            return false;
+        }
+        working_checksums_[i] = Checksum(submitted, kFrameBytes);
     }
     memset(output_.Data(), kOutputFill, kOutputBytes);
     memset(context_.Data(), 0, kContextBytes);
@@ -573,19 +605,40 @@ bool SuperPhotoFixture::Prepare() {
 
     const uint8_t *working0 = working_inputs_[0].Data();
     const uint8_t *working1 = working_inputs_[1].Data();
+    const uint8_t *submitted0 = submitted_inputs_[0].Data();
+    const uint8_t *submitted1 = submitted_inputs_[1].Data();
     const uint8_t *source0 = input0_.Data();
     const uint8_t *source1 = input1_.Data();
     const uint8_t *output = output_.Data();
     if (working0 == nullptr || working1 == nullptr ||
+        submitted0 == nullptr || submitted1 == nullptr ||
         source0 == nullptr || source1 == nullptr ||
         output == nullptr ||
         working0 == working1 ||
         working0 == source0 || working0 == source1 ||
         working0 == output ||
         working1 == source0 || working1 == source1 ||
-        working1 == output) {
+        working1 == output ||
+        submitted0 == submitted1 ||
+        submitted0 == source0 || submitted0 == source1 ||
+        submitted0 == working0 || submitted0 == working1 ||
+        submitted0 == output ||
+        submitted1 == source0 || submitted1 == source1 ||
+        submitted1 == working0 || submitted1 == working1 ||
+        submitted1 == output) {
         abi_ready_ = false;
         return false;
+    }
+    const void *occupied[] = {
+            source0, source1, working0, working1, output,
+            context_.Data(), descriptor_.Data(), argument_.Data(),
+            input_records_[0].Data(), input_records_[1].Data(),
+    };
+    for (const void *pointer : occupied) {
+        if (pointer == submitted0 || pointer == submitted1) {
+            abi_ready_ = false;
+            return false;
+        }
     }
 
     for (size_t i = 0; i < kFrames; ++i) {
@@ -662,6 +715,11 @@ const GuardedBuffer &SuperPhotoFixture::WorkingInputBuffer(
     return working_inputs_[index == 0 ? 0 : 1];
 }
 
+const GuardedBuffer &SuperPhotoFixture::SubmittedInputBuffer(
+        size_t index) const {
+    return submitted_inputs_[index == 0 ? 0 : 1];
+}
+
 const GuardedBuffer &SuperPhotoFixture::InputRecord(
         size_t index) const {
     return index == 0 ? input_records_[0] : input_records_[1];
@@ -716,6 +774,124 @@ bool SuperPhotoFixture::SourceIntact(size_t index) const {
     return true;
 }
 
+bool SuperPhotoFixture::SubmittedIntact(size_t index) const {
+    if (index >= kFrames || !prepared_ ||
+        !SourceIntact(index)) {
+        return false;
+    }
+    const GuardedBuffer &source_buffer = InputBuffer(index);
+    const GuardedBuffer &submitted_buffer = submitted_inputs_[index];
+    const uint8_t *source = source_buffer.Data();
+    const uint8_t *submitted = submitted_buffer.Data();
+    if (source == nullptr || submitted == nullptr ||
+        source_buffer.Size() < kFrameBytes ||
+        submitted_buffer.Size() < kFrameBytes) {
+        return false;
+    }
+    if (memcmp(submitted, source, kYBytes) != 0) {
+        return false;
+    }
+    const uint8_t *source_u = source + kYBytes;
+    const uint8_t *source_v = source_u + kChromaBytes;
+    const uint8_t *chroma = submitted + kYBytes;
+    for (size_t i = 0; i < kChromaBytes; ++i) {
+        if (chroma[2 * i] != source_v[i] ||
+            chroma[2 * i + 1] != source_u[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SuperPhotoFixture::GuardsIntact() const {
+    return input0_.PaddingIntact() &&
+           input1_.PaddingIntact() &&
+           working_inputs_[0].PaddingIntact() &&
+           working_inputs_[1].PaddingIntact() &&
+           submitted_inputs_[0].PaddingIntact() &&
+           submitted_inputs_[1].PaddingIntact() &&
+           output_.PaddingIntact() &&
+           context_.PaddingIntact() &&
+           descriptor_.PaddingIntact() &&
+           argument_.PaddingIntact() &&
+           input_records_[0].PaddingIntact() &&
+           input_records_[1].PaddingIntact();
+}
+
+SubmissionObservation SuperPhotoFixture::ObserveSubmission(
+        size_t index) const {
+    SubmissionObservation result;
+    if (index >= kFrames || !prepared_ || !abi_ready_) {
+        return result;
+    }
+    const GuardedBuffer &source_buffer = InputBuffer(index);
+    const GuardedBuffer &working_buffer = working_inputs_[index];
+    const GuardedBuffer &submitted_buffer = submitted_inputs_[index];
+    const uint8_t *source = source_buffer.Data();
+    const uint8_t *working = working_buffer.Data();
+    const uint8_t *submitted = submitted_buffer.Data();
+    if (source == nullptr || working == nullptr ||
+        submitted == nullptr ||
+        source_buffer.Size() < kFrameBytes ||
+        working_buffer.Size() < kFrameBytes ||
+        submitted_buffer.Size() < kFrameBytes) {
+        return result;
+    }
+
+    result.reference_valid = true;
+    result.source_intact = SourceIntact(index);
+    result.record_intact =
+            input_records_[index].Data() != nullptr &&
+            memcmp(input_records_[index].Data(),
+                   record_snapshots_[index],
+                   kFrameRecordBytes) == 0;
+    result.padding_intact =
+            working_buffer.PaddingIntact() &&
+            submitted_buffer.PaddingIntact();
+    result.snapshot_equal =
+            memcmp(working, submitted, kFrameBytes) == 0;
+    result.checksum = Checksum(working, kFrameBytes);
+    result.y_diff = CountDifferences(
+            working, source, 0, kYBytes);
+
+    const uint8_t *chroma = working + kYBytes;
+    const uint8_t *source_u = source + kYBytes;
+    const uint8_t *source_v = source_u + kChromaBytes;
+    for (size_t i = 0; i < kChromaBytes; ++i) {
+        result.even_v_diff += chroma[2 * i] != source_v[i];
+        result.odd_u_diff += chroma[2 * i + 1] != source_u[i];
+    }
+    return result;
+}
+
+bool SuperPhotoFixture::VerifyAndReportSubmission() const {
+    bool all_valid = prepared_ && abi_ready_ && GuardsIntact() &&
+                     BufferArgument() == 0;
+    for (size_t i = 0; i < kFrames; ++i) {
+        const SubmissionObservation observation =
+                ObserveSubmission(i);
+        const bool verified =
+                observation.Valid() &&
+                observation.checksum == working_checksums_[i] &&
+                SubmittedIntact(i);
+        all_valid = all_valid && verified;
+        printf("SUPERPHOTO SUBMIT frame=%zu checksum=0x%08x "
+               "y_diff=%zu even_v_diff=%zu odd_u_diff=%zu "
+               "source_intact=%d record_intact=%d "
+               "padding_intact=%d snapshot_equal=%d "
+               "verified=%d\n",
+               i, static_cast<unsigned>(observation.checksum),
+               observation.y_diff, observation.even_v_diff,
+               observation.odd_u_diff,
+               observation.source_intact ? 1 : 0,
+               observation.record_intact ? 1 : 0,
+               observation.padding_intact ? 1 : 0,
+               observation.snapshot_equal ? 1 : 0,
+               verified ? 1 : 0);
+    }
+    return all_valid;
+}
+
 InputObservation SuperPhotoFixture::ObserveInput(
         size_t index) const {
     InputObservation observation;
@@ -744,26 +920,44 @@ InputObservation SuperPhotoFixture::ObserveInput(
             memcmp(input_records_[index].Data(),
                    record_snapshots_[index],
                    kFrameRecordBytes) == 0;
+    observation.submitted_intact = SubmittedIntact(index);
     if (source_intact) {
         const size_t y_end = kYBytes;
         const size_t u_end = kYBytes + kChromaBytes;
         const size_t v_end = kFrameBytes;
-        observation.working_changes.y =
-                CountDifferences(working_data, source_data,
-                                 0, y_end);
-        observation.working_changes.u =
-                CountDifferences(working_data, source_data,
-                                 y_end, u_end);
-        observation.working_changes.v =
-                CountDifferences(working_data, source_data,
-                                 u_end, v_end);
         observation.output_equals_source =
                 output_.Data() != nullptr &&
                 output_.Size() >= kFrameBytes &&
                 memcmp(output_.Data(), source_data,
                        kFrameBytes) == 0;
-        observation.split = CompareWorkingSplit(
-                working_data, source_data);
+        if (observation.submitted_intact) {
+            const uint8_t *submitted =
+                    submitted_inputs_[index].Data();
+            if (submitted != nullptr) {
+                observation.working_changes.y =
+                        CountDifferences(working_data, submitted,
+                                         0, y_end);
+                observation.working_changes.u =
+                        CountDifferences(working_data, submitted,
+                                         y_end, u_end);
+                observation.working_changes.v =
+                        CountDifferences(working_data, submitted,
+                                         u_end, v_end);
+                observation.canonical_changes.y =
+                        CountDifferences(working_data, source_data,
+                                         0, y_end);
+                observation.canonical_changes.u =
+                        CountDifferences(working_data, source_data,
+                                         y_end, u_end);
+                observation.canonical_changes.v =
+                        CountDifferences(working_data, source_data,
+                                         u_end, v_end);
+                observation.canonical_equal =
+                        observation.canonical_changes.Total() == 0;
+                observation.split = CompareWorkingSplit(
+                        working_data, submitted);
+            }
+        }
     }
     return observation;
 }
@@ -814,13 +1008,13 @@ ChromaDifference SuperPhotoFixture::CompareChroma(
 
 WorkingSplitComparison SuperPhotoFixture::CompareWorkingSplit(
         const uint8_t *working,
-        const uint8_t *source) {
+        const uint8_t *submitted) {
     WorkingSplitComparison result;
-    if (working == nullptr || source == nullptr) {
+    if (working == nullptr || submitted == nullptr) {
         return result;
     }
 
-    const uint8_t *chroma = source + kYBytes;
+    const uint8_t *chroma = submitted + kYBytes;
     const uint8_t *first = working + kYBytes;
     const uint8_t *second = first + kChromaBytes;
 
@@ -1036,17 +1230,7 @@ int SuperPhotoFixture::Report(int status) {
     const bool records_intact =
             observations[0].record_intact &&
             observations[1].record_intact;
-    const bool guards =
-            input0_.PaddingIntact() &&
-            input1_.PaddingIntact() &&
-            working_inputs_[0].PaddingIntact() &&
-            working_inputs_[1].PaddingIntact() &&
-            output_.PaddingIntact() &&
-            context_.PaddingIntact() &&
-            descriptor_.PaddingIntact() &&
-            argument_.PaddingIntact() &&
-            input_records_[0].PaddingIntact() &&
-            input_records_[1].PaddingIntact();
+    const bool guards = GuardsIntact();
 
     printf("SUPERPHOTO OUTPUT changed=%zu y=%zu u=%zu v=%zu\n",
            changed, y_changed, u_changed, v_changed);
@@ -1072,8 +1256,9 @@ int SuperPhotoFixture::Report(int status) {
     for (size_t i = 0; i < kFrames; ++i) {
         printf("SUPERPHOTO WORK_INPUT frame=%zu "
                "before=0x%08x after=0x%08x "
-               "changed=%zu y=%zu u=%zu v=%zu "
-               "reference_valid=%d padding_intact=%d\n",
+               "changed=%zu y=%zu first=%zu second=%zu "
+               "reference_valid=%d padding_intact=%d "
+               "submitted_intact=%d\n",
                i,
                static_cast<unsigned>(working_checksums_[i]),
                static_cast<unsigned>(
@@ -1082,8 +1267,53 @@ int SuperPhotoFixture::Report(int status) {
                observations[i].working_changes.y,
                observations[i].working_changes.u,
                observations[i].working_changes.v,
-               observations[i].source_mutated ? 0 : 1,
-               working_inputs_[i].PaddingIntact() ? 1 : 0);
+               observations[i].split.reference_valid ? 1 : 0,
+               working_inputs_[i].PaddingIntact() ? 1 : 0,
+               observations[i].submitted_intact ? 1 : 0);
+    }
+    for (size_t i = 0; i < kFrames; ++i) {
+        const bool reference_valid =
+                observations[i].split.reference_valid;
+        if (!reference_valid) {
+            printf("SUPERPHOTO RECOVERY frame=%zu source=%zu "
+                   "reference_valid=0\n",
+                   i, i);
+            continue;
+        }
+        const size_t chroma_diff =
+                observations[i].canonical_changes.u +
+                observations[i].canonical_changes.v;
+        const size_t frame_diff =
+                observations[i].canonical_changes.y + chroma_diff;
+        const bool chroma_equal = chroma_diff == 0;
+        const bool frame_equal =
+                chroma_equal &&
+                observations[i].canonical_changes.y == 0;
+        bool other_frame_equal = false;
+        const GuardedBuffer &other_buffer =
+                InputBuffer(1 - i);
+        const uint8_t *working_data =
+                working_inputs_[i].Data();
+        if (SourceIntact(1 - i) &&
+            other_buffer.Data() != nullptr &&
+            working_data != nullptr) {
+            other_frame_equal =
+                    memcmp(working_data, other_buffer.Data(),
+                           kFrameBytes) == 0;
+        }
+        printf("SUPERPHOTO RECOVERY frame=%zu source=%zu "
+               "reference_valid=1 y_diff=%zu u_diff=%zu "
+               "v_diff=%zu chroma_diff=%zu frame_diff=%zu "
+               "chroma_equal=%d frame_equal=%d "
+               "other_frame_equal=%d\n",
+               i, i,
+               observations[i].canonical_changes.y,
+               observations[i].canonical_changes.u,
+               observations[i].canonical_changes.v,
+               chroma_diff, frame_diff,
+               chroma_equal ? 1 : 0,
+               frame_equal ? 1 : 0,
+               other_frame_equal ? 1 : 0);
     }
     printf("SUPERPHOTO INPUT_RECORD intact=%d "
            "frame0=%d frame1=%d\n",
@@ -1107,7 +1337,9 @@ int SuperPhotoFixture::Report(int status) {
 
     int code = 0;
     const char *classification = "success";
-    if (!guards || mutated || !records_intact) {
+    if (!guards || mutated || !records_intact ||
+        !observations[0].submitted_intact ||
+        !observations[1].submitted_intact) {
         code = 12;
         classification = "integrity-failed";
     } else if (status != 0) {
