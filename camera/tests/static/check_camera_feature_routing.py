@@ -57,9 +57,39 @@ APPROVED_AVAILABILITY_BODY = (
     'Log.i(TAG,getClass().getSimpleName()+" camera="+cameraId+" '
     'available=false");returnfalse;'
 )
+CAMERA_DIR = "hardware/oneplus/camera"
+SCAN_SUFFIXES = (".h", ".cpp", ".java", ".kt", ".aidl")
+
+# Tokens that turn HDR on. Only the preserved extension availability wiring may
+# name any of them; every other source under CAMERA_DIR must stay HDR-free.
+# `DynamicRangeProfiles.X` is flagged for every member except the STANDARD
+# default that the extension output-config stubs return.
+HDR_ENABLEMENT = (
+    r"SCENE_MODE_HDR|EXTENSION_MODE_HDR|EXTENSION_HDR|"
+    r"HdrAdvancedExtender|setDynamicRangeProfile|"
+    r"DynamicRangeProfiles?\s*\.\s*(?!\s*STANDARD\b)|"
+    r"getSupportedDynamicRangeProfiles|"
+    r"REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES|DYNAMIC_RANGE_TEN_BIT|"
+    r"\bHDR10\b|\bHLG\b|\bDOLBY_VISION\b|"
+    r"\bHDR_MODE\b|\bhdr_mode\b|\bHdrMode\b|"
+    r"\benableHdr\b|\bsetHdr\b|\buseHdr\b|\bhdrMode\b|"
+    r"HDRLive|hdr_live"
+)
+HDR_TOKEN_ALLOWED_PATHS = (
+    EXTENDER_FILE,
+    EXTENSION_CREATOR,
+) + tuple(
+    EXTENSIONS_DIR
+    + "/src/java/androidx/camera/extensions/impl/advanced/"
+    + f"{name}.java"
+    for _, name in EXTENSION_AVAILABILITY_PATHS
+)
 
 # Routes describe processing ownership, not runtime availability.
 # Vendor controls pass through unchanged.
+# `passive` is the default-on correction family; `dedicated_hdr_api` is the
+# only route HDR may take and it is reached solely through a platform HDR
+# API; `deferred` features have no OpCamera backend.
 FEATURE_ROUTING = {
     "deterministic_single_frame_corrections": "passive",
     "calibrated_single_frame_color_lut": "passive",
@@ -68,7 +98,7 @@ FEATURE_ROUTING = {
     "video_frame_corrections": "passive",
     "portrait_bokeh": "camerax_extensions",
     "beauty": "camerax_extensions",
-    "hdr": "camerax_extensions",
+    "hdr": "dedicated_hdr_api",
     "nightscape": "camerax_extensions",
     "superphoto_clear_image": "camerax_extensions",
     "multi_frame_denoise": "camerax_extensions",
@@ -77,8 +107,33 @@ FEATURE_ROUTING = {
     "pro_manual": "camera2_ui",
     "raw": "deferred",
     "eis": "deferred",
-    "general_color_lut": "deferred",
+    "general_color_lut": "passive",
     "protected": "bypass",
+}
+
+# How a feature may become active, independent of who owns the processing.
+# `default_on` is the passive correction family with no API opt-in; `api_only`
+# requires an explicit platform API request; `withheld` has no active path;
+# `never` passes through untouched.
+FEATURE_ENABLEMENT = {
+    "deterministic_single_frame_corrections": "default_on",
+    "calibrated_single_frame_color_lut": "default_on",
+    "measured_dotfix": "withheld",
+    "sensor_fpn_color_shading_noise": "default_on",
+    "video_frame_corrections": "default_on",
+    "portrait_bokeh": "api_only",
+    "beauty": "api_only",
+    "hdr": "api_only",
+    "nightscape": "api_only",
+    "superphoto_clear_image": "api_only",
+    "multi_frame_denoise": "api_only",
+    "deblur_burst": "api_only",
+    "computational_auto": "api_only",
+    "pro_manual": "api_only",
+    "raw": "withheld",
+    "eis": "withheld",
+    "general_color_lut": "default_on",
+    "protected": "never",
 }
 
 BANNED = [
@@ -103,26 +158,35 @@ ROUTING_CATEGORIES = {
     "passive_deferred",
     "camerax_extensions",
     "camera2_ui",
+    "dedicated_hdr_api",
     "deferred",
     "bypass",
 }
 
+ENABLEMENT_CATEGORIES = {"default_on", "api_only", "withheld", "never"}
 
-def check_matrix(routing: dict[str, str], failures: list[str]) -> None:
+
+def check_matrix(
+    routing: dict[str, str],
+    enablement: dict[str, str],
+    failures: list[str],
+) -> None:
     required_passive = {
         "deterministic_single_frame_corrections",
         "calibrated_single_frame_color_lut",
+        "general_color_lut",
         "sensor_fpn_color_shading_noise",
         "video_frame_corrections",
     }
     required_extension = {
-        "portrait_bokeh", "beauty", "hdr", "nightscape",
+        "portrait_bokeh", "beauty", "nightscape",
         "superphoto_clear_image", "multi_frame_denoise", "deblur_burst",
         "computational_auto",
     }
-    required_deferred = {"raw", "eis", "general_color_lut"}
+    required_deferred = {"raw", "eis"}
     required_features = required_passive | required_extension | \
-        required_deferred | {"measured_dotfix", "pro_manual", "protected"}
+        required_deferred | {"hdr", "measured_dotfix", "pro_manual",
+                             "protected"}
     unknown = sorted(set(routing.values()) - ROUTING_CATEGORIES)
     if unknown:
         failures.append(
@@ -144,6 +208,32 @@ def check_matrix(routing: dict[str, str], failures: list[str]) -> None:
     if routing.get("pro_manual") != "camera2_ui" or \
        routing.get("protected") != "bypass":
         failures.append("pro/manual or protected routing changed")
+    if routing.get("hdr") != "dedicated_hdr_api":
+        failures.append("HDR must route only through the dedicated HDR API")
+
+    unknown_enablement = sorted(
+        set(enablement.values()) - ENABLEMENT_CATEGORIES)
+    if unknown_enablement:
+        failures.append(
+            "unknown feature enablement category: " +
+            ", ".join(unknown_enablement))
+    if set(enablement) != set(routing):
+        failures.append("feature enablement matrix entries changed")
+    default_on = {k for k, v in enablement.items() if v == "default_on"}
+    if default_on != required_passive:
+        failures.append(
+            "default-on feature matrix must stay the passive correction set")
+    if enablement.get("hdr") != "api_only":
+        failures.append("HDR enablement must remain explicit API only")
+    for feature in ("measured_dotfix", "raw", "eis"):
+        if enablement.get(feature) != "withheld":
+            failures.append(f"{feature} enablement must remain withheld")
+    if enablement.get("protected") != "never":
+        failures.append("protected enablement must remain never")
+    for feature in sorted(required_extension | {"pro_manual"}):
+        if enablement.get(feature) != "api_only":
+            failures.append(
+                f"{feature} enablement must remain explicit API only")
 
 
 def check_sources(root: Path, failures: list[str]) -> None:
@@ -160,6 +250,25 @@ def check_sources(root: Path, failures: list[str]) -> None:
             for name, pattern in BANNED:
                 if re.search(pattern, code):
                     failures.append(f"{path.relative_to(root)} contains {name}")
+
+
+def check_hdr_enablement(root: Path, failures: list[str]) -> None:
+    base = root / CAMERA_DIR
+    if not base.is_dir():
+        failures.append("camera directory is missing")
+        return
+    for path in sorted(base.rglob("*")):
+        if not path.is_file() or path.suffix not in SCAN_SUFFIXES:
+            continue
+        if "tests" in path.relative_to(base).parts:
+            continue
+        relative = path.relative_to(root).as_posix()
+        if relative in HDR_TOKEN_ALLOWED_PATHS:
+            continue
+        code = strip_comments(path.read_text(encoding="utf-8"))
+        if re.search(HDR_ENABLEMENT, code):
+            failures.append(
+                f"{relative} enables HDR outside the dedicated HDR API")
 
 
 def check_dependency_selection(root: Path, failures: list[str]) -> None:
@@ -323,8 +432,9 @@ def check_preserved_contracts(root: Path, failures: list[str]) -> None:
 
 def check_contract(root: Path) -> list[str]:
     failures: list[str] = []
-    check_matrix(FEATURE_ROUTING, failures)
+    check_matrix(FEATURE_ROUTING, FEATURE_ENABLEMENT, failures)
     check_sources(root, failures)
+    check_hdr_enablement(root, failures)
     check_dependency_selection(root, failures)
     check_preserved_contracts(root, failures)
     return failures
@@ -333,9 +443,16 @@ def check_contract(root: Path) -> list[str]:
 def run_self_test() -> int:
     cases = []
 
-    def matrix_case(routing: dict[str, str]) -> bool:
+    def matrix_case(
+        routing: dict[str, str],
+        enablement: dict[str, str] | None = None,
+    ) -> bool:
         failures: list[str] = []
-        check_matrix(routing, failures)
+        check_matrix(
+            routing,
+            dict(FEATURE_ENABLEMENT) if enablement is None else enablement,
+            failures,
+        )
         return bool(failures)
 
     cases.append(("accepts the routing matrix",
@@ -343,6 +460,11 @@ def run_self_test() -> int:
     mutated = dict(FEATURE_ROUTING)
     mutated["hdr"] = "passive"
     cases.append(("rejects HDR routed to passive", matrix_case(mutated)))
+    for category in ("passive_deferred", "camerax_extensions",
+                     "deferred", "bypass", "camera2_ui"):
+        mutated = dict(FEATURE_ROUTING)
+        mutated["hdr"] = category
+        cases.append((f"rejects {category} hdr", matrix_case(mutated)))
     mutated = dict(FEATURE_ROUTING)
     mutated["deterministic_single_frame_corrections"] = "camerax_extensions"
     cases.append(("rejects deterministic corrections routed to CameraX",
@@ -365,6 +487,7 @@ def run_self_test() -> int:
     for feature in (
         "deterministic_single_frame_corrections",
         "calibrated_single_frame_color_lut",
+        "general_color_lut",
         "sensor_fpn_color_shading_noise",
         "video_frame_corrections",
     ):
@@ -375,7 +498,8 @@ def run_self_test() -> int:
         ("eis", "passive"),
         ("eis", "passive_deferred"),
         ("eis", "camerax_extensions"),
-        ("general_color_lut", "passive"),
+        ("general_color_lut", "deferred"),
+        ("general_color_lut", "passive_deferred"),
         ("general_color_lut", "camerax_extensions"),
         ("calibrated_single_frame_color_lut", "camerax_extensions"),
     ):
@@ -390,6 +514,39 @@ def run_self_test() -> int:
         mutated = dict(FEATURE_ROUTING)
         del mutated[feature]
         cases.append((f"rejects missing {feature}", matrix_case(mutated)))
+
+    def enablement_case(enablement: dict[str, str]) -> bool:
+        failures: list[str] = []
+        check_matrix(dict(FEATURE_ROUTING), enablement, failures)
+        return bool(failures)
+
+    cases.append(("accepts the enablement matrix",
+                  not enablement_case(dict(FEATURE_ENABLEMENT))))
+    for value in ("default_on", "withheld", "never"):
+        mutated = dict(FEATURE_ENABLEMENT)
+        mutated["hdr"] = value
+        cases.append((f"rejects {value} hdr enablement",
+                      enablement_case(mutated)))
+    for feature, value in (
+        ("general_color_lut", "withheld"),
+        ("general_color_lut", "api_only"),
+        ("measured_dotfix", "default_on"),
+        ("eis", "default_on"),
+        ("portrait_bokeh", "default_on"),
+        ("protected", "api_only"),
+    ):
+        mutated = dict(FEATURE_ENABLEMENT)
+        mutated[feature] = value
+        cases.append((f"rejects {value} {feature} enablement",
+                      enablement_case(mutated)))
+    mutated = dict(FEATURE_ENABLEMENT)
+    del mutated["hdr"]
+    cases.append(("rejects missing enablement feature",
+                  enablement_case(mutated)))
+    mutated = dict(FEATURE_ENABLEMENT)
+    mutated["raw"] = "unclassified"
+    cases.append(("rejects unknown enablement category",
+                  enablement_case(mutated)))
     quoted_line = 'const char* p = "// keep";\n'
     cases.append(("preserves quoted // comments",
                   strip_comments(quoted_line) == quoted_line))
@@ -465,6 +622,139 @@ def run_self_test() -> int:
         failures = []
         check_dependency_selection(root, failures)
         cases.append(("rejects product static-module selection", bool(failures)))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        camera = root / CAMERA_DIR
+        passive = camera / "passive"
+        passive.mkdir(parents=True)
+        (passive / "camera_device.cpp").write_text("int x;\n", encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append(("accepts passive source without HDR", not failures))
+        (passive / "camera_device.cpp").write_text(
+            "int mode = CONTROL_SCENE_MODE_HDR;\n", encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append((
+            "rejects passive scene-mode HDR activation",
+            failures == [
+                f"{PASSIVE_DIR}/camera_device.cpp enables HDR outside the "
+                "dedicated HDR API"],
+        ))
+        (passive / "camera_device.cpp").write_text(
+            'const char* p = "// HDR10";\n', encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append(("rejects quoted HDR token outside the API",
+                      bool(failures)))
+        (passive / "camera_device.cpp").write_text(
+            "// SCENE_MODE_HDR\nint x;\n", encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append(("ignores commented HDR token", not failures))
+        (passive / "camera_device.cpp").write_text("int x;\n", encoding="utf-8")
+        advanced = camera / (
+            "extensions/src/java/androidx/camera/extensions/impl/advanced")
+        advanced.mkdir(parents=True)
+        (advanced / "AdvancedExtenderCreator.java").write_text(
+            "case CameraExtensionCharacteristics.EXTENSION_HDR ->\n"
+            "    new HdrAdvancedExtenderImpl();\n",
+            encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append(("allows the extension HDR availability wiring",
+                      not failures))
+        (camera / "tests").mkdir()
+        (camera / "tests" / "fixture.cpp").write_text(
+            "int mode = SCENE_MODE_HDR;\n", encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append(("ignores test fixtures", not failures))
+        (passive / "camera_device.cpp").write_text(
+            "long profile = DynamicRangeProfiles.STANDARD;\n",
+            encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append(("accepts the STANDARD dynamic range default",
+                      not failures))
+        (passive / "camera_device.cpp").write_text(
+            "long profile = DynamicRangeProfiles . STANDARD;\n",
+            encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append(("accepts spaced STANDARD dynamic range default",
+                      not failures))
+        (passive / "camera_device.cpp").write_text(
+            "import android.hardware.camera2.params.DynamicRangeProfiles;\n",
+            encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append(("accepts the DynamicRangeProfiles import", not failures))
+        (passive / "camera_device.cpp").write_text(
+            "long profile = DynamicRangeProfiles.PUBLIC_MAX;\n",
+            encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append((
+            "rejects an unlisted dynamic range profile member",
+            failures == [
+                f"{PASSIVE_DIR}/camera_device.cpp enables HDR outside the "
+                "dedicated HDR API"],
+        ))
+        (passive / "camera_device.cpp").write_text(
+            "config->setDynamicRangeProfile(DynamicRangeProfiles.STANDARD);\n",
+            encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append((
+            "rejects a setDynamicRangeProfile call",
+            failures == [
+                f"{PASSIVE_DIR}/camera_device.cpp enables HDR outside the "
+                "dedicated HDR API"],
+        ))
+        (passive / "camera_device.cpp").write_text(
+            "auto profiles = info->getSupportedDynamicRangeProfiles();\n",
+            encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append((
+            "rejects a supported dynamic range profile query",
+            failures == [
+                f"{PASSIVE_DIR}/camera_device.cpp enables HDR outside the "
+                "dedicated HDR API"],
+        ))
+        (passive / "camera_device.cpp").write_text("int x;\n", encoding="utf-8")
+        advanced.mkdir(parents=True, exist_ok=True)
+        (advanced / "Camera2OutputConfigImpl.java").write_text(
+            "import android.hardware.camera2.params.DynamicRangeProfiles;\n"
+            "class Camera2OutputConfigImpl {\n"
+            "    public long getDynamicRangeProfile() {\n"
+            "        return DynamicRangeProfiles.STANDARD;\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append(("accepts the STANDARD output config default",
+                      not failures))
+        (advanced / "Camera2OutputConfigImpl.java").write_text(
+            "import android.hardware.camera2.params.DynamicRangeProfiles;\n"
+            "class Camera2OutputConfigImpl {\n"
+            "    public long getDynamicRangeProfile() {\n"
+            "        return DynamicRangeProfiles.HDR10;\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8")
+        failures = []
+        check_hdr_enablement(root, failures)
+        cases.append((
+            "rejects an HDR10 output config default",
+            failures == [
+                f"{CAMERA_DIR}/extensions/src/java/androidx/camera/extensions/"
+                "impl/advanced/Camera2OutputConfigImpl.java enables HDR "
+                "outside the dedicated HDR API"],
+        ))
 
     repo_root = Path(__file__).resolve().parents[5]
     preserved_files = (
