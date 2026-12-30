@@ -701,13 +701,508 @@ def check_contract(root: Path, diagnostic: bool = False,
     return failures
 
 
+def build_fixture(temp_root: Path, source_script: Path) -> Path:
+    fixture = temp_root / "fixture"
+    repo_root = source_script.resolve().parents[5]
+    for relative in (
+        WRAPPER_BP, WRAPPER_MAP, WRAPPER_SRC, LOADER_H, LOADER_SRC,
+        EXISTING_CHECKER,
+    ):
+        target = fixture / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo_root / relative, target)
+    owner = fixture / SELECTOR_OWNER
+    owner.parent.mkdir(parents=True, exist_ok=True)
+    owner.write_text(
+        "cc_prebuilt_library_shared {\n"
+        '    name: "oneplus5_cheeseburger_camera.msm8998",\n'
+        '    stem: "camera.msm8998",\n'
+        '    compile_multilib: "32",\n'
+        '    relative_install_path: "hw/oneplus/cheeseburger",\n'
+        "    target: {\n"
+        "        android_arm: {\n"
+        '            srcs: ["//vendor/oneplus/msm8998-common/proprietary/vendor/'
+        'oneplus5/cheeseburger:camera.msm8998{unstripped}"],\n'
+        "        },\n"
+        "    },\n"
+        "}\n\n"
+        'install_symlink {\n'
+        '    name: "oneplus5_cheeseburger_camera.msm8998_stage",\n'
+        '    installed_location: "oneplus/cheeseburger/lib/hw/camera.msm8998.so",\n'
+        '    symlink_target: "/vendor/lib/hw/opcamera/libopcamera_hal_cheeseburger.so",\n'
+        '    required: ["oneplus5_cheeseburger_camera.msm8998"],\n'
+        "}\n\n"
+        "cc_prebuilt_library_shared {\n"
+        '    name: "oneplus5_dumpling_camera.msm8998",\n'
+        '    stem: "camera.msm8998",\n'
+        '    compile_multilib: "32",\n'
+        '    relative_install_path: "hw/oneplus/dumpling",\n'
+        "    target: {\n"
+        "        android_arm: {\n"
+        '            srcs: ["//vendor/oneplus/msm8998-common/proprietary/vendor/'
+        'oneplus5/dumpling:camera.msm8998{unstripped}"],\n'
+        "        },\n"
+        "    },\n"
+        "}\n\n"
+        'install_symlink {\n'
+        '    name: "oneplus5_dumpling_camera.msm8998_stage",\n'
+        '    installed_location: "oneplus/dumpling/lib/hw/camera.msm8998.so",\n'
+        '    symlink_target: "/vendor/lib/hw/opcamera/libopcamera_hal_dumpling.so",\n'
+        '    required: ["oneplus5_dumpling_camera.msm8998"],\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    product_owner = fixture / PRODUCT_OWNER
+    product_owner.parent.mkdir(parents=True, exist_ok=True)
+    product_owner.write_text(
+        "ONEPLUS5_VARIANT_LIBRARIES := \\\n"
+        "    oneplus5_cheeseburger_camera.msm8998 \\\n"
+        "    oneplus5_dumpling_camera.msm8998\n\n"
+        "PRODUCT_PACKAGES += \\\n"
+        "    $(ONEPLUS5_VARIANT_LIBRARIES) \\\n"
+        "    $(addsuffix _stage,$(ONEPLUS5_VARIANT_LIBRARIES))\n\n"
+        "PRODUCT_PACKAGES += \\\n"
+        "    libopcamera_hal_dumpling \\\n"
+        "    libopcamera_hal_cheeseburger\n",
+        encoding="utf-8",
+    )
+    common = fixture / COMMON_MK
+    common.parent.mkdir(parents=True, exist_ok=True)
+    common.write_text("PRODUCT_PACKAGES += OpCameraProcessor\n", encoding="utf-8")
+    for relative, _, _ in ORIGINALS.values():
+        target = fixture / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(repo_root / relative)
+    return fixture
+
+
+def build_elf32(path: Path, soname: str, needed: list[str],
+                exports: list[tuple[str, int, int, int]],
+                machine: int = 40) -> None:
+    dynstr = bytearray(b"\0")
+
+    def add_string(value: str) -> int:
+        offset = len(dynstr)
+        dynstr.extend(value.encode("utf-8") + b"\0")
+        return offset
+
+    needed_offsets = [add_string(name) for name in needed]
+    soname_offset = add_string(soname)
+    symbol_entries = [bytes(ELF_SYMBOL.size)]
+    for name, bind, visibility, symbol_type in exports:
+        symbol_entries.append(ELF_SYMBOL.pack(
+            add_string(name), 0x1000, 4,
+            (bind << 4) | (symbol_type & 0xf),
+            visibility, 1,
+        ))
+    dynamic_entries = [ELF_DYNAMIC.pack(DT_NEEDED, offset)
+                       for offset in needed_offsets]
+    dynamic_entries.append(ELF_DYNAMIC.pack(DT_SONAME, soname_offset))
+    dynamic_entries.append(ELF_DYNAMIC.pack(0, 0))
+    shstr = bytearray(b"\0")
+    sh_names = []
+    for name in (".dynstr", ".dynsym", ".dynamic", ".shstrtab"):
+        sh_names.append(len(shstr))
+        shstr.extend(name.encode("utf-8") + b"\0")
+    layout = bytearray(52)
+
+    def align() -> None:
+        while len(layout) % 4:
+            layout.append(0)
+
+    align()
+    dynstr_offset = len(layout)
+    layout.extend(dynstr)
+    align()
+    dynsym_offset = len(layout)
+    layout.extend(b"".join(symbol_entries))
+    align()
+    dynamic_offset = len(layout)
+    layout.extend(b"".join(dynamic_entries))
+    align()
+    shstr_offset = len(layout)
+    layout.extend(shstr)
+    align()
+    shoff = len(layout)
+    sections = [
+        bytes(40),
+        ELF_SECTION.pack(sh_names[0], ELF_STRTAB, 2, 0, dynstr_offset,
+                         len(dynstr), 0, 0, 1, 0),
+        ELF_SECTION.pack(sh_names[1], ELF_DYN_SYMTAB, 2, 0, dynsym_offset,
+                         ELF_SYMBOL.size * len(symbol_entries), 1, 1, 4,
+                         ELF_SYMBOL.size),
+        ELF_SECTION.pack(sh_names[2], ELF_DYNAMIC_SECTION, 2, 0,
+                         dynamic_offset,
+                         ELF_DYNAMIC.size * len(dynamic_entries), 1, 0, 4,
+                         ELF_DYNAMIC.size),
+        ELF_SECTION.pack(sh_names[3], ELF_STRTAB, 0, 0, shstr_offset,
+                         len(shstr), 0, 0, 1, 0),
+    ]
+    layout.extend(b"".join(sections))
+    ident = b"\x7fELF" + bytes([1, 1, 1, 0]) + bytes(8)
+    header = ELF_HEADER.pack(
+        ident, 3, machine, 1, 0, 0, shoff, 0, 52, 0, 0, 40, len(sections), 4,
+    )
+    layout[:52] = header
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(layout)
+
+
+def build_product_fixture(temp_root: Path, source_script: Path) -> Path:
+    repo_root = source_script.resolve().parents[5]
+    product = temp_root / "product"
+    vendor = product / "vendor"
+    wrapper_dir = vendor / "lib/hw/opcamera"
+    wrapper_dir.mkdir(parents=True, exist_ok=True)
+    for variant in ("dumpling", "cheeseburger"):
+        build_elf32(
+            wrapper_dir / f"libopcamera_hal_{variant}.so",
+            f"libopcamera_hal_{variant}.so",
+            ["liblog.so", "libc++.so", "libc.so", "libm.so", "libdl.so"],
+            [("HMI", STB_GLOBAL, STV_DEFAULT, STT_OBJECT)],
+        )
+        selector = vendor / f"oneplus/{variant}/lib/hw/camera.msm8998.so"
+        selector.parent.mkdir(parents=True, exist_ok=True)
+        selector.symlink_to(
+            f"/vendor/lib/hw/opcamera/libopcamera_hal_{variant}.so")
+        original = (
+            vendor / f"lib/hw/oneplus/{variant}/camera.msm8998.so"
+        )
+        original.parent.mkdir(parents=True, exist_ok=True)
+        relative = ORIGINALS[variant][0]
+        original.symlink_to(repo_root / relative)
+    return product
+
+
+def run_self_test() -> int:
+    script = Path(__file__).resolve()
+    cases: list[tuple[str, bool]] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        base = build_fixture(Path(tmp), script)
+        cases.append(("accepts the valid wrapper contract fixture",
+                      not check_contract(base, diagnostic=True)))
+        quoted_line = 'const char* p = "// keep";\n'
+        cases.append(("preserves quoted // comments",
+                      strip_comments(quoted_line) == quoted_line))
+        quoted_block = 'const char* p = "/* keep */";\n'
+        cases.append(("preserves quoted /* */ comments",
+                      strip_comments(quoted_block) == quoted_block))
+        escaped = 'const char* p = "escaped \\\" // keep";\n'
+        cases.append(("preserves escaped quotes before comment text",
+                      strip_comments(escaped) == escaped))
+        real_comments = 'int x; // gone\nint y; /* gone */\n'
+        cases.append(("strips real line and block comments",
+                      strip_comments(real_comments) == 'int x; \nint y;  \n'))
+        cases.append(("preserves token separation across block comments",
+                      strip_comments("int/**/do_op();") == "int do_op();"))
+
+        def mutation_case(name: str, mutate) -> None:
+            target = Path(tmp) / ("case-" + str(len(cases)))
+            shutil.copytree(base, target, symlinks=True)
+            mutate(target)
+            cases.append((name, bool(check_contract(target, diagnostic=True))))
+
+        def replace(target: Path, relative: str, old: str, new: str) -> None:
+            path = target / relative
+            path.write_text(path.read_text(encoding="utf-8").replace(old, new, 1),
+                            encoding="utf-8")
+
+        mutation_case(
+            "rejects an extra wrapper shared dependency",
+            lambda t: replace(t, WRAPPER_BP, '"liblog",', '"liblog", "libbinder",'),
+        )
+        mutation_case(
+            "rejects direct accounting static dependency",
+            lambda t: replace(
+                t, WRAPPER_BP,
+                'static_libs: ["libopcamera_hal_forwarder"],',
+                'static_libs: ["libopcamera_hal_forwarder", '
+                '"libopcamera_output_accounting"],',
+            ),
+        )
+        mutation_case(
+            "rejects extra static dependency",
+            lambda t: replace(
+                t, WRAPPER_BP,
+                'static_libs: ["libopcamera_hal_forwarder"],',
+                'static_libs: ["libopcamera_hal_forwarder", "libextra"],',
+            ),
+        )
+        mutation_case(
+            "rejects concatenated static dependency",
+            lambda t: replace(
+                t, WRAPPER_BP,
+                'static_libs: ["libopcamera_hal_forwarder"],',
+                'static_libs: ["libopcamera_hal_forwarder"] + '
+                '["libextra"],',
+            ),
+        )
+        mutation_case(
+            "rejects variable static dependency",
+            lambda t: (
+                replace(
+                    t, WRAPPER_BP, "cc_defaults {",
+                    'extra_dep = "libopcamera_output_accounting"\n\n'
+                    "cc_defaults {",
+                ),
+                replace(
+                    t, WRAPPER_BP,
+                    'static_libs: ["libopcamera_hal_forwarder"],',
+                    'static_libs: ["libopcamera_hal_forwarder", extra_dep],',
+                ),
+            ),
+        )
+        mutation_case(
+            "rejects concatenated variant defaults",
+            lambda t: replace(
+                t, WRAPPER_BP,
+                'defaults: ["opcamera_hal_wrapper_defaults"],',
+                'defaults: ["opcamera_hal_wrapper_defaults"] + '
+                '["extra_defaults"],',
+            ),
+        )
+        mutation_case(
+            "rejects product selection of a static module",
+            lambda t: (t / "device/oneplus").mkdir(parents=True, exist_ok=True) or
+            (t / "device/oneplus/common.mk").write_text(
+                "PRODUCT_PACKAGES += libopcamera_hal_forwarder\n",
+                encoding="utf-8"),
+        )
+        mutation_case(
+            "rejects exporting a second symbol",
+            lambda t: replace(t, WRAPPER_MAP, "HMI;", "HMI;\n        extra;"),
+        )
+        mutation_case(
+            "rejects RTLD_GLOBAL loading",
+            lambda t: replace(t, LOADER_SRC, "RTLD_LOCAL", "RTLD_GLOBAL"),
+        )
+        mutation_case(
+            "rejects JNI linkage in wrapper",
+            lambda t: replace(t, WRAPPER_SRC, "OutputAccounting",
+                              "JNIEnv; OutputAccounting"),
+        )
+        mutation_case(
+            "rejects a missing public failure id",
+            lambda t: replace(t, WRAPPER_SRC, "opcamera-invalid", "camera"),
+        )
+        mutation_case(
+            "rejects tampered existing checker",
+            lambda t: (t / EXISTING_CHECKER).write_text(
+                (t / EXISTING_CHECKER).read_text(encoding="utf-8") + "\n# tampered\n",
+                encoding="utf-8"),
+        )
+        mutation_case(
+            "rejects a swapped selector target",
+            lambda t: replace(
+                t, SELECTOR_OWNER,
+                'symlink_target: "/vendor/lib/hw/opcamera/'
+                'libopcamera_hal_cheeseburger.so"',
+                'symlink_target: "/vendor/lib/hw/opcamera/'
+                'libopcamera_hal_dumpling.so"',
+            ),
+        )
+        mutation_case(
+            "rejects an unauthorized selector owner",
+            lambda t: (
+                (t / "device/oneplus/msm8998-common/prebuilts/other").mkdir(
+                    parents=True, exist_ok=True) or
+                (t / "device/oneplus/msm8998-common/prebuilts/other/Android.bp")
+                .write_text(
+                    'install_symlink {\n'
+                    '    name: "other_stage",\n'
+                    '    installed_location: "oneplus/dumpling/lib/hw/'
+                    'camera.msm8998.so",\n'
+                    '    symlink_target: "/vendor/lib/hw/opcamera/'
+                    'libopcamera_hal_dumpling.so",\n'
+                    '}\n', encoding="utf-8")
+            ),
+        )
+        mutation_case(
+            "rejects wrapper packaging outside the variant owner",
+            lambda t: (t / COMMON_MK).write_text(
+                (t / COMMON_MK).read_text(encoding="utf-8")
+                + "PRODUCT_PACKAGES += libopcamera_hal_dumpling\n",
+                encoding="utf-8"),
+        )
+        mutation_case(
+            "rejects an unauthorized product owner",
+            lambda t: (t / PRODUCT_OWNER).write_text(
+                (t / PRODUCT_OWNER).read_text(encoding="utf-8")
+                + "PRODUCT_PACKAGES += libopcamera_hal_dumpling\n",
+                encoding="utf-8"),
+        )
+        def original_mutation(t: Path) -> None:
+            path = t / ORIGINALS["dumpling"][0]
+            path.unlink()
+            path.write_bytes(b"replaced original")
+        mutation_case("rejects a modified original digest", original_mutation)
+        mutation_case(
+            "rejects duplicate installed output",
+            lambda t: (
+                (t / "device/oneplus/msm8998-common/prebuilts/oneplus5/dup.bp")
+                .write_text(
+                    'cc_library_shared {\n'
+                    '    name: "duplicate_camera",\n'
+                    '    relative_install_path: "hw/opcamera",\n'
+                    '}\n', encoding="utf-8")
+            ),
+        )
+        mutation_case(
+            "rejects init/overlay intervention",
+            lambda t: (
+                (t / "device/oneplus/msm8998-common/rootdir/etc").mkdir(
+                    parents=True, exist_ok=True) or
+                (t / "device/oneplus/msm8998-common/rootdir/etc/init.test.rc")
+                .write_text("on boot\n    setprop x libopcamera_hal_dumpling\n",
+                            encoding="utf-8")
+            ),
+        )
+        mutation_case(
+            "rejects forbidden token inside quoted // string",
+            lambda t: replace(
+                t, WRAPPER_SRC, "using opcamera::OutputAccounting;",
+                'using opcamera::OutputAccounting;\nstatic const char* p = '
+                '"// JNIEnv";'),
+        )
+        mutation_case(
+            "rejects forbidden token inside quoted /* */ string",
+            lambda t: replace(
+                t, WRAPPER_SRC, "using opcamera::OutputAccounting;",
+                'using opcamera::OutputAccounting;\nstatic const char* p = '
+                '"/* JNIEnv */";'),
+        )
+        mutation_case(
+            "rejects forbidden declaration after comments",
+            lambda t: replace(
+                t, WRAPPER_SRC, "using opcamera::OutputAccounting;",
+                "// comment\n/* block */\nstatic const char* p = JNIEnv;\n"
+                "using opcamera::OutputAccounting;"),
+        )
+        mutation_case(
+            "rejects forbidden declaration split by block comment",
+            lambda t: replace(
+                t, WRAPPER_SRC, "using opcamera::OutputAccounting;",
+                "int/**/do_op();\nusing opcamera::OutputAccounting;"),
+        )
+        mutation_case(
+            "rejects wrapper package reference in hardware/oneplus",
+            lambda t: (
+                (t / "hardware/oneplus").mkdir(parents=True, exist_ok=True) or
+                (t / "hardware/oneplus/other.mk").write_text(
+                    "PRODUCT_PACKAGES += libopcamera_hal_dumpling\n",
+                    encoding="utf-8")
+            ),
+        )
+        mutation_case(
+            "rejects wrapper module redefinition",
+            lambda t: (
+                (t / "hardware/oneplus").mkdir(parents=True, exist_ok=True) or
+                (t / "hardware/oneplus/dup.bp").write_text(
+                    'cc_library_shared { name: "libopcamera_hal_dumpling" }\n',
+                    encoding="utf-8")
+            ),
+        )
+        comments_only = Path(tmp) / "comments-only"
+        shutil.copytree(base, comments_only, symlinks=True)
+        replace(
+            comments_only, WRAPPER_SRC,
+            "using opcamera::OutputAccounting;",
+            "// JNIEnv dlopen\nusing opcamera::OutputAccounting;")
+        cases.append(("ignores forbidden words in real comments",
+                      not check_contract(comments_only, diagnostic=True)))
+
+        elf_dir = Path(tmp) / "elf"
+        build_elf32(
+            elf_dir / "good.so", "libopcamera_hal_dumpling.so",
+            ["liblog.so", "libc.so"],
+            [("HMI", STB_GLOBAL, STV_DEFAULT, STT_OBJECT)],
+        )
+        failures: list[str] = []
+        check_wrapper_elf(elf_dir / "good.so", "dumpling", failures)
+        cases.append(("accepts a valid synthetic wrapper ELF", not failures))
+        build_elf32(
+            elf_dir / "wrong_arch.so", "libopcamera_hal_dumpling.so",
+            ["liblog.so"], [("HMI", STB_GLOBAL, STV_DEFAULT, STT_OBJECT)],
+            machine=3,
+        )
+        failures = []
+        check_wrapper_elf(elf_dir / "wrong_arch.so", "dumpling", failures)
+        cases.append(("rejects wrong ELF architecture", bool(failures)))
+        build_elf32(
+            elf_dir / "hidden_hmi.so", "libopcamera_hal_dumpling.so",
+            ["liblog.so"], [("HMI", STB_GLOBAL, 2, STT_OBJECT)],
+        )
+        failures = []
+        check_wrapper_elf(elf_dir / "hidden_hmi.so", "dumpling", failures)
+        cases.append(("rejects non-default HMI visibility", bool(failures)))
+        build_elf32(
+            elf_dir / "extra_export.so", "libopcamera_hal_dumpling.so",
+            ["liblog.so"],
+            [("HMI", STB_GLOBAL, STV_DEFAULT, STT_OBJECT),
+             ("extra", STB_GLOBAL, STV_DEFAULT, STT_OBJECT)],
+        )
+        failures = []
+        check_wrapper_elf(elf_dir / "extra_export.so", "dumpling", failures)
+        cases.append(("rejects additional public export", bool(failures)))
+        build_elf32(
+            elf_dir / "soname_collision.so", "libopcamera_hal_dumpling.so",
+            ["liblog.so"], [("HMI", STB_GLOBAL, STV_DEFAULT, STT_OBJECT)],
+        )
+        failures = []
+        check_wrapper_elf(elf_dir / "soname_collision.so", "cheeseburger", failures)
+        cases.append(("rejects SONAME collision", bool(failures)))
+        build_elf32(
+            elf_dir / "proprietary_needed.so",
+            "libopcamera_hal_dumpling.so",
+            ["camera.msm8998.so"],
+            [("HMI", STB_GLOBAL, STV_DEFAULT, STT_OBJECT)],
+        )
+        failures = []
+        check_wrapper_elf(elf_dir / "proprietary_needed.so", "dumpling", failures)
+        cases.append(("rejects proprietary HAL dependency", bool(failures)))
+
+        product = build_product_fixture(Path(tmp), script)
+        failures = []
+        check_product_out(product, failures)
+        cases.append(("accepts valid product output fixture", not failures))
+        swapped = Path(tmp) / "product-swapped"
+        shutil.copytree(product, swapped, symlinks=True)
+        selector = swapped / "vendor/oneplus/dumpling/lib/hw/camera.msm8998.so"
+        selector.unlink()
+        selector.symlink_to("/vendor/lib/hw/opcamera/libopcamera_hal_cheeseburger.so")
+        failures = []
+        check_product_out(swapped, failures)
+        cases.append(("rejects swapped installed selector", bool(failures)))
+        duplicate = Path(tmp) / "product-duplicate"
+        shutil.copytree(product, duplicate, symlinks=True)
+        (duplicate / "vendor/lib/hw/opcamera/libopcamera_hal_extra.so").write_bytes(
+            b"x")
+        failures = []
+        check_product_out(duplicate, failures)
+        cases.append(("rejects duplicate installed wrapper output", bool(failures)))
+
+    failures = 0
+    for name, passed in cases:
+        print(f"{'PASS' if passed else 'FAIL'} {name}")
+        if not passed:
+            failures += 1
+    if failures:
+        print(f"{failures} failed")
+        return 1
+    print("ALL PASS")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rom-root", type=Path)
     parser.add_argument("--diagnostic-selection", action="store_true")
     parser.add_argument("--product-out", type=Path)
     parser.add_argument("--wrapper-dir", type=Path)
+    parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
+    if args.self_test:
+        return run_self_test()
     if args.rom_root is None and args.product_out is None and \
             args.wrapper_dir is None:
         parser.error("--rom-root, --product-out, or --wrapper-dir is required")
