@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 The LineageOS Project
+# Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+import argparse
+import hashlib
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+PASSIVE_BP = "hardware/oneplus/camera/passive/Android.bp"
+PASSIVE_DIR = "hardware/oneplus/camera/passive"
+EXISTING_CHECKER = "hardware/oneplus/camera/tests/static/check_camera_contract.py"
+EXISTING_CHECKER_SHA256 = "0dd4472560f0f1108c4c60fe8b5a12a30a05945755cf987d81c88f06f58c50bb"
+
+ACCOUNTING_SRCS = ["output_accounting.cpp"]
+FORWARDER_SRCS = [
+    "camera_callbacks.cpp",
+    "camera_device.cpp",
+    "camera_module.cpp",
+]
+MODULE_NAMES = ["libopcamera_output_accounting", "libopcamera_hal_forwarder"]
+DEVICE_OPS = [
+    "initialize",
+    "configure_streams",
+    "register_stream_buffers",
+    "construct_default_request_settings",
+    "process_capture_request",
+    "get_metadata_vendor_tag_ops",
+    "dump",
+    "flush",
+    "signal_stream_flush",
+    "is_reconfiguration_required",
+]
+BANNED = [
+    ("HAL entry point", r"HAL_MODULE_INFO_SYM|hw_get_module"),
+    ("dynamic loading", r"dlfcn|\bdl(?:open|sym|error|addr)\b"),
+    ("Binder/JNI", r"binder|Binder|JNIEnv|jni\.h|JNIEXPORT"),
+    ("mapper/gralloc/fences",
+     r"IMapper|GraphicBufferMapper|gralloc_module_t|->lock\(|sync_wait|"
+     r"<android/sync\.h>|release_fence|acquire_fence|\.buffer\b|->buffer\b"),
+    ("metadata reads",
+     r"find_camera_metadata|get_camera_metadata|camera_metadata_ro_entry"),
+    ("dotfix", r"dotfix"),
+    ("threads", r"std::thread|pthread_create"),
+    ("logging", r"ALOG|__android_log|printf"),
+    ("heap", r"\bnew\b|(?<!= )\bdelete\b|malloc|calloc|realloc"),
+    ("G2n/extension linkage",
+     r"opcamera-processing|androidx\.camera|libopcamera_processor_jni|"
+     r"libopcamera_native_modules|\bdo_|\binit_op_"),
+]
+BANNED_HAL_PATH = re.compile(r"/vendor/lib/hw|\blib/hw\b|camera\.msm8998|camera\.[a-z0-9_]+")
+
+
+def strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def extract_module_block(text: str, name: str) -> str:
+    marker = f'name: "{name}"'
+    index = text.find(marker)
+    if index < 0:
+        return ""
+    brace = text.rfind("{", 0, index)
+    if brace < 0:
+        return ""
+    depth = 0
+    for position in range(brace, len(text)):
+        if text[position] == "{":
+            depth += 1
+        elif text[position] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[brace + 1:position]
+    return ""
+
+
+def exact_srcs(block: str, expected: list[str]) -> bool:
+    if re.search(r"\b(?:defaults|generated_sources)\s*:", block):
+        return False
+    if len(re.findall(r"\bsrcs\s*:", block)) != 1:
+        return False
+    values = r"\s*,\s*".join(re.escape(f'"{value}"') for value in expected)
+    return re.search(
+        r"\bsrcs\s*:\s*\[\s*" + values + r"\s*,?\s*\]\s*(?:,|$)",
+        block,
+    ) is not None
+
+
+def check_bp(bp_text: str, failures: list[str]) -> None:
+    code = strip_comments(bp_text)
+    if re.search(r"\b(?:cc_library_shared|cc_binary|cc_test|cc_prebuilt_library_shared)\b", code):
+        failures.append("passive Android.bp must contain only static library modules")
+    if len(re.findall(r"\bcc_library_static\b", code)) != 2:
+        failures.append("passive Android.bp must define exactly two static library modules")
+    for name in MODULE_NAMES:
+        block = extract_module_block(code, name)
+        if not block:
+            failures.append(f"passive Android.bp missing module {name}")
+            continue
+        if "vendor: true" not in block:
+            failures.append(f"{name} must be a vendor module")
+        if 'compile_multilib: "32"' not in block:
+            failures.append(f"{name} must be 32-bit multilib")
+        if re.search(
+            r"\b(?:defaults|generated_sources|shared_libs|ldflags|whole_static_libs|"
+            r"relative_install_path|stem|prebuilt)\s*:",
+            block,
+        ):
+            failures.append(f"{name} contains forbidden module properties")
+        if name == "libopcamera_output_accounting":
+            if not exact_srcs(block, ACCOUNTING_SRCS):
+                failures.append("output accounting srcs are not the exact source list")
+            if re.search(r"\bstatic_libs\s*:", block):
+                failures.append("output accounting must not depend on static libraries")
+        else:
+            if not exact_srcs(block, FORWARDER_SRCS):
+                failures.append("hal forwarder srcs are not the exact source list")
+            if re.search(
+                r'\bstatic_libs\s*:\s*\[\s*"libopcamera_output_accounting"\s*,?\s*\]',
+                block,
+            ) is None:
+                failures.append("hal forwarder links only libopcamera_output_accounting")
+            if len(re.findall(r"\bstatic_libs\s*:", block)) != 1:
+                failures.append("hal forwarder has duplicate static_libs keys")
+
+
+def check_product_selection(root: Path, failures: list[str]) -> None:
+    hardware_root = root / "hardware/oneplus"
+    for path in hardware_root.rglob("Android.bp"):
+        if path == root / PASSIVE_BP:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for name in MODULE_NAMES:
+            if name in text:
+                failures.append(f"{path.relative_to(root)} references unselected module {name}")
+    device_root = root / "device/oneplus"
+    if device_root.is_dir():
+        for path in device_root.rglob("*"):
+            if not path.is_file() or path.suffix not in (".mk", ".bp"):
+                continue
+            text = path.read_text(encoding="utf-8")
+            for name in MODULE_NAMES:
+                if name in text:
+                    failures.append(f"{path.relative_to(root)} references unselected module {name}")
+
+
+def check_sources(root: Path, failures: list[str]) -> None:
+    passive_root = root / PASSIVE_DIR
+    production_files = [
+        path for path in sorted(passive_root.rglob("*"))
+        if path.is_file() and path.suffix in (".h", ".cpp") and
+        "tests" not in path.relative_to(passive_root).parts
+    ]
+    if not production_files:
+        failures.append("passive production sources are missing")
+        return
+    for path in production_files:
+        code = strip_comments(path.read_text(encoding="utf-8"))
+        relative = path.relative_to(root)
+        for label, pattern in BANNED:
+            if re.search(pattern, code):
+                failures.append(f"{relative} contains banned {label} construct")
+    bp_text = (root / PASSIVE_BP).read_text(encoding="utf-8")
+    if BANNED_HAL_PATH.search(strip_comments(bp_text)):
+        failures.append("passive Android.bp contains a public HAL path or module name")
+    for path in production_files:
+        if BANNED_HAL_PATH.search(strip_comments(path.read_text(encoding="utf-8"))):
+            failures.append(f"{path.relative_to(root)} contains a public HAL path or module name")
+
+
+def check_structure(root: Path, failures: list[str]) -> None:
+    header = (
+        root / PASSIVE_DIR / "include/opcamera/camera_forwarder.h"
+    ).read_text(encoding="utf-8")
+    accounting_header = (
+        root / PASSIVE_DIR / "include/opcamera/output_accounting.h"
+    ).read_text(encoding="utf-8")
+    if "is_always_lock_free" not in accounting_header:
+        failures.append("output_accounting.h missing lock-free static assertion")
+    required_header = (
+        "offsetof(CallbackShim, ops) == 0",
+        "offsetof(DeviceSlot, device) == 0",
+        "offsetof(ForwarderState, module) == 0",
+    )
+    for token in required_header:
+        if token not in header:
+            failures.append(f"camera_forwarder.h missing layout guard {token}")
+    device_code = strip_comments(
+        (root / PASSIVE_DIR / "camera_device.cpp").read_text(encoding="utf-8")
+    )
+    for op in DEVICE_OPS:
+        pattern = (
+            rf"wrapper_ops->{op}\s*=\s*vendor_ops->{op}\s*!=\s*nullptr"
+            rf"[^;]*?:\s*nullptr\s*;"
+        )
+        if re.search(pattern, device_code, re.DOTALL) is None:
+            failures.append(f"camera_device.cpp does not mirror optional pointer for {op}")
+    module_code = strip_comments(
+        (root / PASSIVE_DIR / "camera_module.cpp").read_text(encoding="utf-8")
+    )
+    if re.search(
+        r"state_\.module\.open_legacy\s*=\s*vendor\.open_legacy\s*!=\s*nullptr"
+        r"\s*\?\s*&OpenLegacyTrampoline\s*:\s*nullptr\s*;",
+        module_code,
+        re.DOTALL,
+    ) is None:
+        failures.append("camera_module.cpp does not mirror optional open_legacy pointer")
+
+
+def check_existing_checker(root: Path, failures: list[str]) -> None:
+    path = root / EXISTING_CHECKER
+    if not path.is_file():
+        failures.append("existing check_camera_contract.py is missing")
+        return
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    text = path.read_text(encoding="utf-8")
+    if digest != EXISTING_CHECKER_SHA256:
+        failures.append("existing check_camera_contract.py hash changed")
+    if "def run_self_test" not in text or "def main" not in text:
+        failures.append("existing check_camera_contract.py entry points changed")
+
+
+def check_contract(root: Path) -> list[str]:
+    failures: list[str] = []
+    bp_path = root / PASSIVE_BP
+    if not bp_path.is_file():
+        return ["passive Android.bp is missing"]
+    check_bp(bp_path.read_text(encoding="utf-8"), failures)
+    check_product_selection(root, failures)
+    check_sources(root, failures)
+    check_structure(root, failures)
+    check_existing_checker(root, failures)
+    return failures
+
+
+def build_fixture(temp_root: Path, source_script: Path) -> Path:
+    fixture = temp_root / "fixture"
+    passive = fixture / PASSIVE_DIR
+    (passive / "include/opcamera").mkdir(parents=True)
+    repo_root = source_script.resolve().parents[5]
+    for relative in (
+        "hardware/oneplus/camera/passive/Android.bp",
+        "hardware/oneplus/camera/passive/camera_callbacks.cpp",
+        "hardware/oneplus/camera/passive/camera_device.cpp",
+        "hardware/oneplus/camera/passive/camera_module.cpp",
+        "hardware/oneplus/camera/passive/output_accounting.cpp",
+        "hardware/oneplus/camera/passive/include/opcamera/camera_forwarder.h",
+        "hardware/oneplus/camera/passive/include/opcamera/output_accounting.h",
+        EXISTING_CHECKER,
+    ):
+        source = repo_root / relative
+        target = fixture / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    device = fixture / "device/oneplus/msm8998-common"
+    device.mkdir(parents=True)
+    (device / "common.mk").write_text(
+        "PRODUCT_PACKAGES += \\\n    OpCameraProcessor\n", encoding="utf-8"
+    )
+    return fixture
+
+
+def run_self_test() -> int:
+    script = Path(__file__).resolve()
+    cases: list[tuple[str, bool]] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        base = build_fixture(Path(tmp), script)
+        cases.append(("accepts the valid passive contract fixture", not check_contract(base)))
+
+        def mutation_case(name: str, mutate) -> None:
+            target = Path(tmp) / ("case-" + str(len(cases)))
+            shutil.copytree(base, target)
+            mutate(target)
+            cases.append((name, bool(check_contract(target))))
+
+        def append_file(target: Path, relative: str, text: str) -> None:
+            path = target / relative
+            path.write_text(path.read_text(encoding="utf-8") + text, encoding="utf-8")
+
+        def replace_file(target: Path, relative: str, old: str, new: str) -> None:
+            path = target / relative
+            path.write_text(path.read_text(encoding="utf-8").replace(old, new, 1),
+                            encoding="utf-8")
+
+        mutation_case(
+            "rejects a shared library module",
+            lambda t: append_file(t, PASSIVE_BP, "\ncc_library_shared { name: \"bad\" }\n"),
+        )
+        mutation_case(
+            "rejects compile_multilib both",
+            lambda t: replace_file(t, PASSIVE_BP, 'compile_multilib: "32"',
+                                   'compile_multilib: "both"'),
+        )
+        mutation_case(
+            "rejects a missing vendor flag",
+            lambda t: replace_file(t, PASSIVE_BP, "vendor: true,", ""),
+        )
+        mutation_case(
+            "rejects an install path property",
+            lambda t: replace_file(t, PASSIVE_BP, 'owner: "oneplus",',
+                                   'owner: "oneplus",\n    relative_install_path: "hw",'),
+        )
+        mutation_case(
+            "rejects PRODUCT_PACKAGES selection",
+            lambda t: append_file(t, "device/oneplus/msm8998-common/common.mk",
+                                  "\nPRODUCT_PACKAGES += libopcamera_hal_forwarder\n"),
+        )
+        mutation_case(
+            "rejects HAL_MODULE_INFO_SYM",
+            lambda t: append_file(t, "hardware/oneplus/camera/passive/camera_module.cpp",
+                                  "\nint HAL_MODULE_INFO_SYM();\n"),
+        )
+        mutation_case(
+            "rejects dlopen",
+            lambda t: append_file(t, "hardware/oneplus/camera/passive/camera_module.cpp",
+                                  "\nstatic int bad_load() { return dlopen(\"x\", 0) != 0; }\n"),
+        )
+        mutation_case(
+            "rejects heap new",
+            lambda t: append_file(t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                                  "\nstatic void bad_alloc() { new DeviceSlot(); }\n"),
+        )
+        mutation_case(
+            "rejects fence field access",
+            lambda t: append_file(t, "hardware/oneplus/camera/passive/camera_callbacks.cpp",
+                                  "\nstatic int bad_fence(const camera3_stream_buffer_t* b) "
+                                  "{ return b->release_fence; }\n"),
+        )
+        mutation_case(
+            "rejects std::thread",
+            lambda t: append_file(t, "hardware/oneplus/camera/passive/camera_module.cpp",
+                                  "\nstatic void bad_thread() { std::thread(); }\n"),
+        )
+        mutation_case(
+            "rejects logging",
+            lambda t: append_file(t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                                  "\nstatic void bad_log() { ALOGD(\"x\"); }\n"),
+        )
+        mutation_case(
+            "rejects JNI include",
+            lambda t: append_file(t, "hardware/oneplus/camera/passive/camera_module.cpp",
+                                  "\n#include <jni.h>\n"),
+        )
+        mutation_case(
+            "rejects unmirrored device op",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    wrapper_ops->flush =\n"
+                "        vendor_ops->flush != nullptr ? &FlushTrampoline : nullptr;",
+                "    wrapper_ops->flush = &FlushTrampoline;",
+            ),
+        )
+        mutation_case(
+            "rejects extra static library dependency",
+            lambda t: replace_file(
+                t, PASSIVE_BP,
+                'static_libs: ["libopcamera_output_accounting"],',
+                'static_libs: ["libopcamera_output_accounting", "libextra"],',
+            ),
+        )
+        mutation_case(
+            "rejects tampered existing checker",
+            lambda t: append_file(t, EXISTING_CHECKER, "\n# tampered\n"),
+        )
+
+    failures = 0
+    for name, passed in cases:
+        print(f"{'PASS' if passed else 'FAIL'} {name}")
+        if not passed:
+            failures += 1
+    if failures:
+        print(f"{failures} failed")
+        return 1
+    print("ALL PASS")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rom-root", type=Path)
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args()
+    if args.self_test:
+        return run_self_test()
+    if args.rom_root is None:
+        parser.error("--rom-root is required unless --self-test is used")
+    failures = check_contract(args.rom_root)
+    if failures:
+        for failure in failures:
+            print(f"FAIL {failure}")
+        print(f"{len(failures)} failed")
+        return 1
+    print("PASS passive camera contract")
+    print("ALL PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

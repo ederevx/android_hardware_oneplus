@@ -27,3 +27,31 @@ cc_library_static {
         "-Werror",
     ],
 }
+
+cc_library_static {
+    name: "libopcamera_hal_forwarder",
+    owner: "oneplus",
+    vendor: true,
+    compile_multilib: "32",
+
+    srcs: [
+        "camera_callbacks.cpp",
+        "camera_device.cpp",
+        "camera_module.cpp",
+    ],
+
+    local_include_dirs: ["include"],
+    export_include_dirs: ["include"],
+    header_libs: [
+        "libhardware_headers",
+        "libsystem_headers",
+    ],
+    include_dirs: ["system/media/camera/include"],
+    static_libs: ["libopcamera_output_accounting"],
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
