@@ -241,6 +241,146 @@ void TestOpenLegacy() {
           "open_legacy HAL1 device passes through unchanged");
 }
 
+void TestExternalModuleIdentity() {
+    g_recorder = test_hal::Recorder{};
+    camera_module_t vendor;
+    InitVendorModule(&vendor, true, true);
+    OutputAccounting accounting;
+    hw_module_t public_module{};
+    public_module.tag = HARDWARE_MODULE_TAG;
+    public_module.id = "opcamera-public";
+    CameraForwarder forwarder(vendor, accounting, &public_module);
+    FakeDevice fake;
+    fake.Init(CAMERA_DEVICE_API_VERSION_3_5, true);
+    g_recorder.next_device = &fake.device.common;
+    hw_device_t* out = nullptr;
+    Check(CallOpen(forwarder, &out) == 0, "external identity open succeeds");
+    const camera3_device_t* wrapped =
+        reinterpret_cast<const camera3_device_t*>(out);
+    Check(wrapped->common.module == &public_module,
+          "external identity is reported on wrapped device");
+    Check(g_recorder.last_open_module == &vendor.common,
+          "external identity preserves vendor open argument");
+    out->close(out);
+
+    g_recorder = test_hal::Recorder{};
+    InitVendorModule(&vendor);
+    CameraForwarder internal(vendor, accounting);
+    fake.Init(CAMERA_DEVICE_API_VERSION_3_5, true);
+    g_recorder.next_device = &fake.device.common;
+    out = nullptr;
+    Check(CallOpen(internal, &out) == 0, "internal identity open succeeds");
+    wrapped = reinterpret_cast<const camera3_device_t*>(out);
+    Check(wrapped->common.module == &internal.module().common,
+          "default constructor reports internal module identity");
+    out->close(out);
+}
+
+void TestExternalLegacyModuleIdentity() {
+    g_recorder = test_hal::Recorder{};
+    camera_module_t vendor;
+    InitVendorModule(&vendor, true, true);
+    OutputAccounting accounting;
+    hw_module_t public_module{};
+    public_module.tag = HARDWARE_MODULE_TAG;
+    public_module.id = "opcamera-public";
+    CameraForwarder forwarder(vendor, accounting, &public_module);
+    FakeDevice fake;
+    fake.Init(CAMERA_DEVICE_API_VERSION_3_5, true);
+    g_recorder.next_device = &fake.device.common;
+    hw_device_t* out = nullptr;
+    Check(forwarder.module().open_legacy(
+              &forwarder.module().common, "1",
+              CAMERA_DEVICE_API_VERSION_3_2, &out) == 0,
+          "external legacy open succeeds");
+    const camera3_device_t* wrapped =
+        reinterpret_cast<const camera3_device_t*>(out);
+    Check(wrapped->common.module == &public_module &&
+              g_recorder.last_open_legacy_module == &vendor.common,
+          "external identity is reported on legacy wrapped device");
+    out->close(out);
+}
+
+void TestExternalIdentityPassthroughs() {
+    g_recorder = test_hal::Recorder{};
+    camera_module_t vendor;
+    InitVendorModule(&vendor, false, true);
+    OutputAccounting accounting;
+    hw_module_t public_module{};
+    public_module.tag = HARDWARE_MODULE_TAG;
+    public_module.id = "opcamera-public";
+    CameraForwarder forwarder(vendor, accounting, &public_module);
+    Check(forwarder.module().open_legacy == nullptr,
+          "external identity preserves absent legacy operation");
+
+    FakeHalDevice hal1;
+    InitHalDevice(&hal1, CAMERA_DEVICE_API_VERSION_1_0);
+    g_recorder.next_device = &hal1.common;
+    hw_device_t* out = nullptr;
+    Check(CallOpen(forwarder, &out) == 0 && out == &hal1.common,
+          "external identity preserves HAL1 passthrough");
+
+    FakeHalDevice old31;
+    InitHalDevice(&old31, CAMERA_DEVICE_API_VERSION_3_1);
+    g_recorder.next_device = &old31.common;
+    out = nullptr;
+    Check(CallOpen(forwarder, &out) == 0 && out == &old31.common,
+          "external identity preserves unsupported version passthrough");
+
+    FakeDevice fakes[kMaxDevices + 1];
+    for (FakeDevice& fake : fakes) {
+        fake.Init(CAMERA_DEVICE_API_VERSION_3_5, true);
+    }
+    hw_device_t* devices[kMaxDevices + 1] = {};
+    for (size_t i = 0; i < kMaxDevices; ++i) {
+        g_recorder.next_device = &fakes[i].device.common;
+        Check(CallOpen(forwarder, &devices[i]) == 0 &&
+                  reinterpret_cast<camera3_device_t*>(devices[i])->common.module ==
+                      &public_module,
+              "external identity wraps a capacity slot");
+    }
+    g_recorder.next_device = &fakes[kMaxDevices].device.common;
+    hw_device_t* passthrough = nullptr;
+    Check(CallOpen(forwarder, &passthrough) == 0 &&
+              passthrough == &fakes[kMaxDevices].device.common,
+          "external identity preserves capacity passthrough");
+    for (size_t i = 0; i < kMaxDevices; ++i) {
+        devices[i]->close(devices[i]);
+    }
+}
+
+void TestExternalIdentityCloseAndReopen() {
+    g_recorder = test_hal::Recorder{};
+    camera_module_t vendor;
+    InitVendorModule(&vendor);
+    OutputAccounting accounting;
+    hw_module_t public_module{};
+    public_module.tag = HARDWARE_MODULE_TAG;
+    public_module.id = "opcamera-public";
+    CameraForwarder forwarder(vendor, accounting, &public_module);
+    FakeDevice first;
+    FakeDevice second;
+    first.Init(CAMERA_DEVICE_API_VERSION_3_5, true);
+    second.Init(CAMERA_DEVICE_API_VERSION_3_5, true);
+    g_recorder.next_device = &first.device.common;
+    hw_device_t* out = nullptr;
+    Check(CallOpen(forwarder, &out) == 0 && forwarder.live_sessions() == 1,
+          "external identity opens before reopen");
+    Check(out != nullptr &&
+              reinterpret_cast<camera3_device_t*>(out)->common.module ==
+                  &public_module,
+          "external identity survives first open");
+    out->close(out);
+    Check(forwarder.live_sessions() == 0, "external identity closes cleanly");
+    g_recorder.next_device = &second.device.common;
+    out = nullptr;
+    Check(CallOpen(forwarder, &out) == 0 && forwarder.live_sessions() == 1 &&
+              reinterpret_cast<camera3_device_t*>(out)->common.module ==
+                  &public_module,
+          "external identity survives close and reopen");
+    out->close(out);
+}
+
 }  // namespace
 
 int main() {
@@ -249,6 +389,10 @@ int main() {
     TestOpenErrorsAndPassthrough();
     TestAllocationFailureAndReuse();
     TestOpenLegacy();
+    TestExternalModuleIdentity();
+    TestExternalLegacyModuleIdentity();
+    TestExternalIdentityPassthroughs();
+    TestExternalIdentityCloseAndReopen();
     if (g_failures != 0) {
         std::printf("%d failed\n", g_failures);
         return 1;

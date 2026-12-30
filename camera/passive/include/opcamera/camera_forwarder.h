@@ -62,12 +62,17 @@ struct ForwarderState {
     hw_module_methods_t methods{};
     const camera_module_t* vendor = nullptr;
     OutputAccounting* accounting = nullptr;
+    hw_module_t* public_module = nullptr;
     DeviceSlot slots[kMaxDevices];
 };
 
 class CameraForwarder {
   public:
-    CameraForwarder(const camera_module_t& vendor, OutputAccounting& accounting) noexcept;
+    // The vendor, accounting and optional public module must outlive this
+    // forwarder and every outstanding device and callback.
+    CameraForwarder(const camera_module_t& vendor,
+                    OutputAccounting& accounting,
+                    hw_module_t* public_module = nullptr) noexcept;
     CameraForwarder(const CameraForwarder&) = delete;
     CameraForwarder& operator=(const CameraForwarder&) = delete;
 

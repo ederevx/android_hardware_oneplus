@@ -308,7 +308,7 @@ hw_device_t* MaybeWrapOpenedDevice(ForwarderState* state,
             ? &IsReconfigurationRequiredTrampoline
             : nullptr;
     slot->device = *vendor;
-    slot->device.common.module = &state->module.common;
+    slot->device.common.module = state->public_module;
     slot->device.common.close = &WrapperClose;
     slot->device.ops = wrapper_ops;
     slot->state.store(static_cast<uint8_t>(SlotState::Live),
