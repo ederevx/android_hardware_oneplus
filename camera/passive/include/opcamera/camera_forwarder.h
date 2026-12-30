@@ -63,8 +63,26 @@ struct ForwarderState {
     const camera_module_t* vendor = nullptr;
     OutputAccounting* accounting = nullptr;
     hw_module_t* public_module = nullptr;
+    void (*dump_observer)(int fd, const struct DumpSnapshot& snapshot,
+                          void* context) = nullptr;
+    void* dump_context = nullptr;
+    std::atomic<uint32_t> wrapped_devices{0};
+    std::atomic<uint32_t> unsupported_version_passthroughs{0};
+    std::atomic<uint32_t> session_capacity_passthroughs{0};
+    std::atomic<uint32_t> stream_config_overflow{0};
     DeviceSlot slots[kMaxDevices];
 };
+
+struct DumpSnapshot {
+    OutputSnapshot output{};
+    uint32_t wrapped_devices = 0;
+    uint32_t unsupported_version_passthroughs = 0;
+    uint32_t session_capacity_passthroughs = 0;
+    uint32_t stream_config_overflow = 0;
+};
+
+using DumpObserver = void (*)(int fd, const DumpSnapshot& snapshot,
+                              void* context);
 
 class CameraForwarder {
   public:
@@ -72,7 +90,9 @@ class CameraForwarder {
     // forwarder and every outstanding device and callback.
     CameraForwarder(const camera_module_t& vendor,
                     OutputAccounting& accounting,
-                    hw_module_t* public_module = nullptr) noexcept;
+                    hw_module_t* public_module = nullptr,
+                    DumpObserver dump_observer = nullptr,
+                    void* dump_context = nullptr) noexcept;
     CameraForwarder(const CameraForwarder&) = delete;
     CameraForwarder& operator=(const CameraForwarder&) = delete;
 
@@ -84,7 +104,8 @@ class CameraForwarder {
     ForwarderState state_;
 };
 
-bool IsWrappableDevice(const hw_device_t* device) noexcept;
+bool IsWrappableDevice(const hw_device_t* device,
+                       ForwarderState* state = nullptr) noexcept;
 const camera3_device_t* UnwrapVendorDevice(const hw_device_t* maybe_wrapper) noexcept;
 hw_device_t* MaybeWrapOpenedDevice(ForwarderState* state, hw_device_t* device) noexcept;
 

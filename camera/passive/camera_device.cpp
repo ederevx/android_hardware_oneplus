@@ -85,6 +85,10 @@ int ConfigureStreamsTrampoline(const camera3_device_t* device,
     }
     slot->stream_overflow.store(num_streams > kMaxStreams,
                                 std::memory_order_relaxed);
+    if (num_streams > kMaxStreams && slot->forwarder != nullptr) {
+        slot->forwarder->stream_config_overflow.fetch_add(
+            1, std::memory_order_relaxed);
+    }
     slot->has_input_stream.store(has_input, std::memory_order_relaxed);
     slot->stream_count.store(stored, std::memory_order_release);
     return rc;
@@ -139,11 +143,32 @@ void GetMetadataVendorTagOpsTrampoline(const camera3_device_t* device,
 
 void DumpTrampoline(const camera3_device_t* device, int fd) noexcept {
     DeviceSlot* slot = SlotFromDevice(device);
-    if (slot == nullptr || slot->vendor == nullptr ||
-        slot->vendor->ops == nullptr || slot->vendor->ops->dump == nullptr) {
+    if (slot == nullptr) {
         return;
     }
-    slot->vendor->ops->dump(slot->vendor, fd);
+    if (slot->vendor != nullptr && slot->vendor->ops != nullptr &&
+        slot->vendor->ops->dump != nullptr) {
+        slot->vendor->ops->dump(slot->vendor, fd);
+    }
+    ForwarderState* forwarder = slot->forwarder;
+    if (forwarder == nullptr || forwarder->dump_observer == nullptr) {
+        return;
+    }
+    DumpSnapshot snapshot{};
+    if (forwarder->accounting != nullptr) {
+        snapshot.output = forwarder->accounting->Snapshot();
+    }
+    snapshot.wrapped_devices =
+        forwarder->wrapped_devices.load(std::memory_order_relaxed);
+    snapshot.unsupported_version_passthroughs =
+        forwarder->unsupported_version_passthroughs.load(
+            std::memory_order_relaxed);
+    snapshot.session_capacity_passthroughs =
+        forwarder->session_capacity_passthroughs.load(
+            std::memory_order_relaxed);
+    snapshot.stream_config_overflow =
+        forwarder->stream_config_overflow.load(std::memory_order_relaxed);
+    forwarder->dump_observer(fd, snapshot, forwarder->dump_context);
 }
 
 int FlushTrampoline(const camera3_device_t* device) noexcept {
@@ -209,13 +234,18 @@ int WrapperClose(hw_device_t* hw_device) noexcept {
 
 }  // namespace
 
-bool IsWrappableDevice(const hw_device_t* device) noexcept {
+bool IsWrappableDevice(const hw_device_t* device,
+                       ForwarderState* state) noexcept {
     if (device == nullptr || device->tag != HARDWARE_DEVICE_TAG ||
         device->close == nullptr) {
         return false;
     }
     if (device->version < CAMERA_DEVICE_API_VERSION_3_2 ||
         device->version > CAMERA_DEVICE_API_VERSION_3_6) {
+        if (state != nullptr) {
+            state->unsupported_version_passthroughs.fetch_add(
+                1, std::memory_order_relaxed);
+        }
         return false;
     }
     const camera3_device_t* device3 =
@@ -234,7 +264,7 @@ const camera3_device_t* UnwrapVendorDevice(
 
 hw_device_t* MaybeWrapOpenedDevice(ForwarderState* state,
                                    hw_device_t* device) noexcept {
-    if (state == nullptr || !IsWrappableDevice(device)) {
+    if (state == nullptr || !IsWrappableDevice(device, state)) {
         return nullptr;
     }
     DeviceSlot* slot = nullptr;
@@ -248,6 +278,8 @@ hw_device_t* MaybeWrapOpenedDevice(ForwarderState* state,
         }
     }
     if (slot == nullptr) {
+        state->session_capacity_passthroughs.fetch_add(
+            1, std::memory_order_relaxed);
         return nullptr;
     }
     camera3_device_t* vendor = reinterpret_cast<camera3_device_t*>(device);
@@ -311,6 +343,7 @@ hw_device_t* MaybeWrapOpenedDevice(ForwarderState* state,
     slot->device.common.module = state->public_module;
     slot->device.common.close = &WrapperClose;
     slot->device.ops = wrapper_ops;
+    state->wrapped_devices.fetch_add(1, std::memory_order_relaxed);
     slot->state.store(static_cast<uint8_t>(SlotState::Live),
                       std::memory_order_release);
     return &slot->device.common;

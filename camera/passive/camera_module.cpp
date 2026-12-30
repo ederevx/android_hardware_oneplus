@@ -67,12 +67,20 @@ int OpenLegacyTrampoline(const hw_module_t* module, const char* id,
 
 CameraForwarder::CameraForwarder(const camera_module_t& vendor,
                                  OutputAccounting& accounting,
-                                 hw_module_t* public_module) noexcept {
+                                 hw_module_t* public_module,
+                                 DumpObserver dump_observer,
+                                 void* dump_context) noexcept {
     state_.module = vendor;
     state_.vendor = &vendor;
     state_.accounting = &accounting;
     state_.public_module =
         public_module != nullptr ? public_module : &state_.module.common;
+    state_.dump_observer = dump_observer;
+    state_.dump_context = dump_context;
+    state_.wrapped_devices.store(0, std::memory_order_relaxed);
+    state_.unsupported_version_passthroughs.store(0, std::memory_order_relaxed);
+    state_.session_capacity_passthroughs.store(0, std::memory_order_relaxed);
+    state_.stream_config_overflow.store(0, std::memory_order_relaxed);
     state_.methods = {};
     if (vendor.common.methods != nullptr) {
         state_.methods = *vendor.common.methods;

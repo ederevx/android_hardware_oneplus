@@ -8,6 +8,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <string>
+#include <unistd.h>
 
 #include <hardware/camera3.h>
 #include <hardware/camera_common.h>
@@ -227,7 +228,22 @@ void TestOpenAndCallbacks(const camera_module_t* module,
         buffer_storage->status == CAMERA3_BUFFER_STATUS_OK;
     Check(callback_ok && storage_ok,
           "vendor callback preserves result, metadata, stream and buffer pointers");
-    device->ops->dump(device, 42);
+    int pipe_fds[2] = {-1, -1};
+    Check(::pipe(pipe_fds) == 0, "dump pipe created");
+    if (pipe_fds[0] >= 0 && pipe_fds[1] >= 0) {
+        device->ops->dump(device, pipe_fds[1]);
+        ::close(pipe_fds[1]);
+        char dump_buffer[1024] = {};
+        const ssize_t dump_length =
+            ::read(pipe_fds[0], dump_buffer, sizeof(dump_buffer) - 1);
+        ::close(pipe_fds[0]);
+        const std::string dump = dump_length > 0 ? dump_buffer : "";
+        Check(dump.rfind("VENDOR_DUMP\nOpCameraHAL coverage:", 0) == 0 &&
+                  dump.find("result_callbacks=1 metadata_only=0 output=1") !=
+                      std::string::npos &&
+                  dump.find("wrapped_devices=1") != std::string::npos,
+              "vendor dump is preserved before bounded coverage counters");
+    }
     Check(device->ops->flush(device) == 0, "flush forwards");
     Check(out->close(out) == 0, "close forwards");
 

@@ -8,6 +8,8 @@
 #include <cerrno>
 #include <cstdio>
 
+#include "opcamera/camera_forwarder.h"
+
 namespace {
 
 int g_failures = 0;
@@ -250,12 +252,140 @@ void TestIndependentSessions() {
     Check(forwarder.live_sessions() == 0, "independent sessions close");
 }
 
+struct DumpCapture {
+    int calls = 0;
+    int fd = -1;
+    void* context = nullptr;
+    opcamera::DumpSnapshot snapshot{};
+};
+
+void CaptureDump(int fd, const opcamera::DumpSnapshot& snapshot,
+                 void* context) {
+    auto* capture = static_cast<DumpCapture*>(context);
+    ++capture->calls;
+    capture->fd = fd;
+    capture->context = context;
+    capture->snapshot = snapshot;
+}
+
+void TestAbsentDumpWithObserver() {
+    OpenFixture f;
+    OpenFixtureDevice(f, CAMERA_DEVICE_API_VERSION_3_5, true);
+    f.fake.ops.dump = nullptr;
+    DumpCapture capture;
+    CameraForwarder forwarder(f.vendor, f.accounting, nullptr, &CaptureDump,
+                              &capture);
+    Check(OpenWrapper(forwarder, &f.wrapper) == 0 && f.wrapper != nullptr,
+          "absent-dump fixture open");
+    if (f.wrapper != nullptr) {
+        f.device = reinterpret_cast<camera3_device_t*>(f.wrapper);
+        Check(f.device->ops->dump == nullptr,
+              "absent vendor dump remains absent with observer");
+        f.wrapper->close(f.wrapper);
+    }
+    Check(capture.calls == 0,
+          "observer is not invoked when vendor dump is absent");
+}
+
+void TestDumpObserverAndCounters() {
+    OpenFixture f;
+    OpenFixtureDevice(f, CAMERA_DEVICE_API_VERSION_3_5, true);
+    DumpCapture capture;
+    CameraForwarder forwarder(f.vendor, f.accounting, nullptr, &CaptureDump,
+                              &capture);
+    Check(OpenWrapper(forwarder, &f.wrapper) == 0, "observer fixture open");
+    f.device = reinterpret_cast<camera3_device_t*>(f.wrapper);
+    Check(f.device != nullptr && f.device->ops->initialize(f.device, &f.framework.ops) == 0,
+          "observer fixture initialize");
+
+    camera3_stream_t stream{};
+    stream.stream_type = CAMERA3_STREAM_OUTPUT;
+    stream.format = HAL_PIXEL_FORMAT_YCbCr_420_888;
+    camera3_stream_t* streams[1] = {&stream};
+    camera3_stream_configuration_t config{};
+    config.num_streams = 1;
+    config.streams = streams;
+    Check(f.device->ops->configure_streams(f.device, &config) == 0,
+          "observer fixture configure");
+
+    camera3_stream_buffer_t buffer{};
+    buffer.stream = &stream;
+    buffer.status = CAMERA3_BUFFER_STATUS_OK;
+    camera3_capture_result_t result{};
+    result.frame_number = 3;
+    result.num_output_buffers = 1;
+    result.output_buffers = &buffer;
+    f.fake.callbacks->process_capture_result(f.fake.callbacks, &result);
+
+    f.device->ops->dump(f.device, 91);
+    Check(f.fake.dump_calls == 1 && f.fake.last_fd == 91,
+          "vendor dump receives the same fd");
+    Check(capture.calls == 1 && capture.fd == 91 && capture.context == &capture,
+          "dump observer receives fd and context once");
+    Check(capture.snapshot.output.result_callbacks == 1 &&
+              capture.snapshot.output.output_buffers == 1 &&
+              capture.snapshot.output.kinds[static_cast<size_t>(
+                  opcamera::OutputKind::Yuv420)] == 1 &&
+              capture.snapshot.wrapped_devices == 1 &&
+              capture.snapshot.stream_config_overflow == 0 &&
+              capture.snapshot.session_capacity_passthroughs == 0 &&
+              capture.snapshot.unsupported_version_passthroughs == 0,
+          "dump snapshot includes accounting and wrap counters");
+
+    constexpr size_t kOverflowStreams = opcamera::kMaxStreams + 1;
+    camera3_stream_t many[kOverflowStreams]{};
+    camera3_stream_t* many_ptrs[kOverflowStreams];
+    for (size_t i = 0; i < kOverflowStreams; ++i) {
+        many[i].stream_type = CAMERA3_STREAM_OUTPUT;
+        many[i].format = HAL_PIXEL_FORMAT_YCbCr_420_888;
+        many_ptrs[i] = &many[i];
+    }
+    camera3_stream_configuration_t overflow_config{};
+    overflow_config.num_streams = kOverflowStreams;
+    overflow_config.streams = many_ptrs;
+    Check(f.device->ops->configure_streams(f.device, &overflow_config) == 0,
+          "overflow configure forwards");
+
+    FakeDevice old_fake;
+    old_fake.Init(CAMERA_DEVICE_API_VERSION_3_1, true);
+    g_recorder.next_device = &old_fake.device.common;
+    hw_device_t* old_out = nullptr;
+    Check(OpenWrapper(forwarder, &old_out) == 0 &&
+              old_out == &old_fake.device.common,
+          "unsupported version device passes through raw");
+    if (old_out != nullptr) {
+        old_out->close(old_out);
+    }
+
+    g_recorder.next_device = &f.fake.device.common;
+    hw_device_t* extras[opcamera::kMaxDevices] = {};
+    for (size_t i = 0; i < opcamera::kMaxDevices; ++i) {
+        Check(OpenWrapper(forwarder, &extras[i]) == 0 && extras[i] != nullptr,
+              "capacity open succeeds");
+    }
+    Check(extras[opcamera::kMaxDevices - 1] == &f.fake.device.common,
+          "session capacity overflow passes vendor device through");
+    for (size_t i = 0; i < opcamera::kMaxDevices; ++i) {
+        extras[i]->close(extras[i]);
+    }
+
+    f.device->ops->dump(f.device, 92);
+    Check(capture.calls == 2 && capture.snapshot.stream_config_overflow == 1 &&
+              capture.snapshot.unsupported_version_passthroughs == 1 &&
+              capture.snapshot.session_capacity_passthroughs == 1 &&
+              capture.snapshot.wrapped_devices == opcamera::kMaxDevices,
+          "dump snapshot reports overflow and passthrough counters");
+    f.wrapper->close(f.wrapper);
+}
+
 }  // namespace
 
 int main() {
     TestDeviceOperations();
     TestOptionalOpsMirroring();
     TestIndependentSessions();
+    TestAbsentDumpWithObserver();
+    TestDumpObserverAndCounters();
     if (g_failures != 0) {
         std::printf("%d failed\n", g_failures);
         return 1;
