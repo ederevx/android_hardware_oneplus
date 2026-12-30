@@ -21,9 +21,6 @@ int g_open_calls = 0;
 int g_configure_calls = 0;
 int g_process_calls = 0;
 int g_close_calls = 0;
-int g_dump_calls = 0;
-int g_dump_write_calls = 0;
-bool g_skip_dump_write = false;
 camera3_stream_configuration_t* g_last_config = nullptr;
 camera3_capture_request_t* g_last_request = nullptr;
 // Kept static so callback assertions can inspect the result after dispatch.
@@ -92,14 +89,36 @@ int DevProcess(const camera3_device_t*, camera3_capture_request_t* request) {
 
 void DevVendorTagOps(const camera3_device_t*, vendor_tag_query_ops_t*) {}
 
-void DevDump(const camera3_device_t*, int fd) {
-    ++g_dump_calls;
-    if (fd >= 0 && !g_skip_dump_write) {
-        ++g_dump_write_calls;
-        const char marker[] = "VENDOR_DUMP\n";
-        const ssize_t ignored = ::write(fd, marker, sizeof(marker) - 1);
-        (void)ignored;
+class DumpFixture final {
+  public:
+    static DumpFixture& Instance() noexcept {
+        static DumpFixture fixture;
+        return fixture;
     }
+
+    void Dump(int fd) noexcept {
+        ++calls_;
+        if (fd >= 0 && !skip_write_) {
+            ++write_calls_;
+            const char marker[] = "VENDOR_DUMP\n";
+            const ssize_t ignored =
+                ::write(fd, marker, sizeof(marker) - 1);
+            (void)ignored;
+        }
+    }
+
+    int Calls() const noexcept { return calls_; }
+    int WriteCalls() const noexcept { return write_calls_; }
+    void SetSkipWrite(bool skip) noexcept { skip_write_ = skip; }
+
+  private:
+    int calls_ = 0;
+    int write_calls_ = 0;
+    bool skip_write_ = false;
+};
+
+void DevDump(const camera3_device_t*, int fd) {
+    DumpFixture::Instance().Dump(fd);
 }
 
 int DevFlush(const camera3_device_t*) { return 0; }
@@ -135,14 +154,16 @@ __attribute__((visibility("default")))
 int WrapperFixtureCloseCalls() { return g_close_calls; }
 
 __attribute__((visibility("default")))
-int WrapperFixtureDumpCalls() { return g_dump_calls; }
+int WrapperFixtureDumpCalls() { return DumpFixture::Instance().Calls(); }
 
 __attribute__((visibility("default")))
-int WrapperFixtureDumpWriteCalls() { return g_dump_write_calls; }
+int WrapperFixtureDumpWriteCalls() {
+    return DumpFixture::Instance().WriteCalls();
+}
 
 __attribute__((visibility("default")))
 void WrapperFixtureSetSkipDumpWrite(int enabled) {
-    g_skip_dump_write = enabled != 0;
+    DumpFixture::Instance().SetSkipWrite(enabled != 0);
 }
 
 __attribute__((visibility("default")))
@@ -193,7 +214,6 @@ int FixtureOpenLegacy(const hw_module_t* module, const char*,
 
 __attribute__((constructor))
 void InitializeWrapperFixture() {
-    g_skip_dump_write = false;
     g_ops = {};
     g_ops.initialize = &DevInitialize;
     g_ops.configure_streams = &DevConfigure;
