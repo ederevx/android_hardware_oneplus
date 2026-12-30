@@ -26,6 +26,8 @@ inline constexpr size_t kMaxCallbackShims = 32;
 inline constexpr uint32_t kCallbackClosed = uint32_t{1} << 31;
 inline constexpr uint32_t kCallbackDeferred = uint32_t{1} << 30;
 inline constexpr uint32_t kCallbackCountMask = kCallbackDeferred - 1;
+// Bounds wrapper close waiting for a stalled callback.
+inline constexpr uint32_t kCallbackDrainBudgetMs = 100;
 
 enum class SlotState : uint8_t {
     Free = 0,
@@ -81,7 +83,7 @@ struct ForwarderState {
 #if defined(OPCAMERA_HOST_TEST)
     void (*on_drain_wait)(void*) = nullptr;
     void* drain_context = nullptr;
-    uint32_t drain_budget_ms = 100;
+    uint32_t drain_budget_ms = kCallbackDrainBudgetMs;
 #endif
     std::atomic<uint32_t> next_shim{0};
     CallbackShim shims[kMaxCallbackShims];
