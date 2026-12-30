@@ -21,12 +21,18 @@ namespace opcamera {
 
 inline constexpr size_t kMaxDevices = 4;
 inline constexpr size_t kMaxStreams = 16;
+inline constexpr size_t kMaxCallbackShims = 32;
+
+inline constexpr uint32_t kCallbackClosed = uint32_t{1} << 31;
+inline constexpr uint32_t kCallbackDeferred = uint32_t{1} << 30;
+inline constexpr uint32_t kCallbackCountMask = kCallbackDeferred - 1;
 
 enum class SlotState : uint8_t {
     Free = 0,
     Claimed = 1,
     Live = 2,
     Poisoned = 3,
+    Closing = 4,
 };
 
 struct StreamEntry {
@@ -36,25 +42,27 @@ struct StreamEntry {
 };
 
 struct DeviceSlot;
+struct ForwarderState;
 
 struct CallbackShim {
     camera3_callback_ops_t ops{};
     DeviceSlot* owner = nullptr;
+    ForwarderState* forwarder = nullptr;
+    std::atomic<const camera3_callback_ops_t*> downstream{nullptr};
+    std::atomic<uint32_t> gate{0};
+    std::atomic<uint32_t> stream_count{0};
+    std::atomic<bool> stream_overflow{false};
+    std::atomic<bool> has_input_stream{false};
+    StreamEntry streams[kMaxStreams];
 };
 
 struct DeviceSlot {
     camera3_device_t device{};
     camera3_device_ops_t ops{};
-    CallbackShim callbacks{};
+    CallbackShim* callbacks = nullptr;
     camera3_device_t* vendor = nullptr;
-    std::atomic<const camera3_callback_ops_t*> downstream{nullptr};
-    std::atomic<uint32_t> stream_count{0};
-    std::atomic<bool> stream_overflow{false};
-    std::atomic<bool> has_input_stream{false};
-    StreamEntry streams[kMaxStreams];
-    std::atomic<uint32_t> in_flight{0};
     std::atomic<uint8_t> state{static_cast<uint8_t>(SlotState::Free)};
-    struct ForwarderState* forwarder = nullptr;
+    ForwarderState* forwarder = nullptr;
 };
 
 struct ForwarderState {
@@ -70,6 +78,13 @@ struct ForwarderState {
     std::atomic<uint32_t> unsupported_version_passthroughs{0};
     std::atomic<uint32_t> session_capacity_passthroughs{0};
     std::atomic<uint32_t> stream_config_overflow{0};
+#if defined(OPCAMERA_HOST_TEST)
+    void (*on_drain_wait)(void*) = nullptr;
+    void* drain_context = nullptr;
+    uint32_t drain_budget_ms = 100;
+#endif
+    std::atomic<uint32_t> next_shim{0};
+    CallbackShim shims[kMaxCallbackShims];
     DeviceSlot slots[kMaxDevices];
 };
 
@@ -99,6 +114,10 @@ class CameraForwarder {
     const camera_module_t& module() const noexcept { return state_.module; }
     const camera_module_t& vendor() const noexcept { return *state_.vendor; }
     size_t live_sessions() const noexcept;
+#if defined(OPCAMERA_HOST_TEST)
+    void SetDrainWait(void (*observer)(void*), void* context) noexcept;
+    void SetDrainBudgetMs(uint32_t budget_ms) noexcept;
+#endif
 
   private:
     ForwarderState state_;
@@ -108,6 +127,8 @@ bool IsWrappableDevice(const hw_device_t* device,
                        ForwarderState* state = nullptr) noexcept;
 const camera3_device_t* UnwrapVendorDevice(const hw_device_t* maybe_wrapper) noexcept;
 hw_device_t* MaybeWrapOpenedDevice(ForwarderState* state, hw_device_t* device) noexcept;
+void ReleaseClosedSlot(CallbackShim* shim) noexcept;
+bool IsCallbackActiveOnThisThread(const CallbackShim* shim) noexcept;
 
 void ForwardProcessCaptureResult(const camera3_callback_ops_t* callbacks,
                                  const camera3_capture_result_t* result) noexcept;

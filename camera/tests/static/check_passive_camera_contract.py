@@ -189,13 +189,35 @@ def check_structure(root: Path, failures: list[str]) -> None:
         "offsetof(CallbackShim, ops) == 0",
         "offsetof(DeviceSlot, device) == 0",
         "offsetof(ForwarderState, module) == 0",
+        "CallbackShim shims[kMaxCallbackShims]",
+        "std::atomic<uint32_t> gate",
     )
     for token in required_header:
         if token not in header:
             failures.append(f"camera_forwarder.h missing layout guard {token}")
+    if re.search(r"\bCallbackShim\s+callbacks\s*\{", header):
+        failures.append("DeviceSlot embeds a reusable CallbackShim")
     device_code = strip_comments(
         (root / PASSIVE_DIR / "camera_device.cpp").read_text(encoding="utf-8")
     )
+    callbacks_code = strip_comments(
+        (root / PASSIVE_DIR / "camera_callbacks.cpp").read_text(encoding="utf-8")
+    )
+    if callbacks_code.count("CallbackLease lease(shim);") != 4:
+        failures.append("all four callback forwarders must hold a CallbackLease")
+    if "in_flight" in callbacks_code:
+        failures.append("callback admission must not use detached in_flight accounting")
+    for token in ("thread_local CallbackLease* active_callback",
+                  "IsCallbackActiveOnThisThread", "ReleaseClosedSlot",
+                  "kCallbackClosed", "kCallbackDeferred"):
+        if token not in callbacks_code and token not in device_code:
+            failures.append(f"callback lifetime guard missing {token}")
+    close_index = device_code.find("vendor->common.close(&vendor->common);")
+    closed_index = device_code.find("shim->gate.fetch_or(kCallbackClosed")
+    if close_index < 0 or closed_index < 0 or close_index > closed_index:
+        failures.append("callback retirement must follow vendor close")
+    if "ReserveCallbackShim" not in device_code:
+        failures.append("wrapped sessions must reserve a fresh CallbackShim")
     for op in DEVICE_OPS:
         condition = rf"vendor_ops->{op}\s*!=\s*nullptr"
         pattern = (
@@ -414,6 +436,33 @@ def run_self_test() -> int:
         )
         cases.append(("accepts parenthesized vendor-only dump",
                       not check_contract(parenthesized)))
+        mutation_case(
+            "rejects an embedded reusable shim",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/include/opcamera/camera_forwarder.h",
+                "struct DeviceSlot {\n",
+                "struct DeviceSlot {\n    CallbackShim callbacks{};\n",
+            ),
+        )
+        mutation_case(
+            "rejects a callback missing its lease",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_callbacks.cpp",
+                "    CallbackLease lease(shim);\n",
+                "",
+            ),
+        )
+        mutation_case(
+            "rejects callback retirement before vendor close",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    CallbackShim* shim = slot->callbacks;\n",
+                "    CallbackShim* shim = slot->callbacks;\n"
+                "    if (shim != nullptr) {\n"
+                "        shim->gate.fetch_or(kCallbackClosed, std::memory_order_seq_cst);\n"
+                "    }\n",
+            ),
+        )
         mutation_case(
             "rejects extra whole-static library dependency",
             lambda t: replace_file(

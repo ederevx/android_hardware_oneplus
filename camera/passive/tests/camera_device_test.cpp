@@ -5,8 +5,14 @@
  */
 #include "test_camera_hal.h"
 
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include "opcamera/camera_forwarder.h"
 
@@ -378,6 +384,361 @@ void TestDumpObserverAndCounters() {
     f.wrapper->close(f.wrapper);
 }
 
+void TestRetiredCallbacksCannotReachReopenedDevice() {
+    OpenFixture first;
+    OpenFixtureDevice(first, CAMERA_DEVICE_API_VERSION_3_5, true);
+    CameraForwarder forwarder(first.vendor, first.accounting);
+    Check(OpenWrapper(forwarder, &first.wrapper) == 0 &&
+              first.wrapper != nullptr,
+          "retired-callback first open succeeds");
+    first.device = reinterpret_cast<camera3_device_t*>(first.wrapper);
+    Check(first.device->ops->initialize(first.device, &first.framework.ops) == 0 &&
+              first.fake.callbacks != nullptr,
+          "retired-callback first initialize succeeds");
+    const camera3_callback_ops_t* old_callbacks = first.fake.callbacks;
+    Check(first.wrapper->close(first.wrapper) == 0 &&
+              forwarder.live_sessions() == 0,
+          "retired-callback first close succeeds");
+
+    OpenFixture second;
+    OpenFixtureDevice(second, CAMERA_DEVICE_API_VERSION_3_5, true);
+    Check(OpenWrapper(forwarder, &second.wrapper) == 0 &&
+              second.wrapper != nullptr,
+          "retired-callback reopen succeeds");
+    second.device = reinterpret_cast<camera3_device_t*>(second.wrapper);
+    Check(second.device->ops->initialize(second.device,
+                                         &second.framework.ops) == 0 &&
+              second.fake.callbacks != nullptr,
+          "retired-callback second initialize succeeds");
+    const camera3_callback_ops_t* fresh_callbacks = second.fake.callbacks;
+    Check(old_callbacks != nullptr && fresh_callbacks != nullptr &&
+              old_callbacks != fresh_callbacks,
+          "reopen installs a distinct callback shim");
+
+    camera3_capture_result_t stale_result{};
+    stale_result.result = reinterpret_cast<const camera_metadata_t*>(
+        static_cast<uintptr_t>(0x70));
+    stale_result.partial_result = 1;
+    old_callbacks->process_capture_result(old_callbacks, &stale_result);
+    camera3_notify_msg_t stale_msg{};
+    stale_msg.type = CAMERA3_MSG_SHUTTER;
+    old_callbacks->notify(old_callbacks, &stale_msg);
+    camera3_buffer_request_t request{};
+    camera3_stream_buffer_ret_t returned{};
+    uint32_t returned_count = 99;
+    const camera3_buffer_request_status_t request_status =
+        old_callbacks->request_stream_buffers(
+            old_callbacks, 1, &request, &returned_count, &returned);
+    const camera3_stream_buffer_t* buffers[1] = {nullptr};
+    old_callbacks->return_stream_buffers(old_callbacks, 1, buffers);
+    Check(second.framework.result_calls.load() == 0 &&
+              second.framework.notify_calls.load() == 0 &&
+              second.framework.request_calls == 0 &&
+              second.framework.return_calls == 0 &&
+              request_status == CAMERA3_BUF_REQ_FAILED_UNKNOWN &&
+              returned_count == 0,
+          "retired callbacks are dropped before reaching the reopened session");
+
+    camera3_capture_result_t fresh_result{};
+    fresh_result.result = reinterpret_cast<const camera_metadata_t*>(
+        static_cast<uintptr_t>(0x71));
+    fresh_result.partial_result = 1;
+    fresh_callbacks->process_capture_result(fresh_callbacks, &fresh_result);
+    fresh_callbacks->notify(fresh_callbacks, &stale_msg);
+    returned_count = 99;
+    fresh_callbacks->request_stream_buffers(
+        fresh_callbacks, 1, &request, &returned_count, &returned);
+    fresh_callbacks->return_stream_buffers(fresh_callbacks, 1, buffers);
+    Check(second.framework.result_calls.load() == 1 &&
+              second.framework.notify_calls.load() == 1 &&
+              second.framework.request_calls == 1 &&
+              second.framework.return_calls == 1 &&
+              returned_count == 7,
+          "fresh callbacks still reach their own session");
+    Check(second.wrapper->close(second.wrapper) == 0 &&
+              forwarder.live_sessions() == 0,
+          "retired-callback second close succeeds");
+}
+
+struct BlockingFramework {
+    camera3_callback_ops_t ops{};
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool release = false;
+    int result_calls = 0;
+
+    void Init() {
+        ops = camera3_callback_ops_t{};
+        ops.process_capture_result = &BlockingFramework::Result;
+        ops.notify = &BlockingFramework::Notify;
+    }
+
+    static BlockingFramework* FromOps(const camera3_callback_ops_t* ops) {
+        return reinterpret_cast<BlockingFramework*>(
+            const_cast<camera3_callback_ops_t*>(ops));
+    }
+
+    static void Result(const camera3_callback_ops_t* ops,
+                       const camera3_capture_result_t*) {
+        BlockingFramework* self = FromOps(ops);
+        std::unique_lock<std::mutex> lock(self->mutex);
+        self->entered = true;
+        self->cv.notify_all();
+        self->cv.wait(lock, [self] { return self->release; });
+        ++self->result_calls;
+    }
+
+    static void Notify(const camera3_callback_ops_t*, const camera3_notify_msg_t*) {}
+
+    void Release() {
+        std::lock_guard<std::mutex> lock(mutex);
+        release = true;
+        cv.notify_all();
+    }
+};
+
+struct CloseSync {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool drain_entered = false;
+    bool drain_release = false;
+    bool close_done = false;
+    int close_rc = -999;
+
+    static void WaitForDrain(void* context) {
+        CloseSync* self = static_cast<CloseSync*>(context);
+        std::unique_lock<std::mutex> lock(self->mutex);
+        self->drain_entered = true;
+        self->cv.notify_all();
+        self->cv.wait(lock, [self] { return self->drain_release; });
+    }
+};
+
+void TestCloseWaitsForDownstreamResult() {
+    OpenFixture f;
+    OpenFixtureDevice(f, CAMERA_DEVICE_API_VERSION_3_5, true);
+    CameraForwarder forwarder(f.vendor, f.accounting);
+    Check(OpenWrapper(forwarder, &f.wrapper) == 0 && f.wrapper != nullptr,
+          "close-wait open succeeds");
+    f.device = reinterpret_cast<camera3_device_t*>(f.wrapper);
+    BlockingFramework blocking;
+    blocking.Init();
+    Check(f.device->ops->initialize(f.device, &blocking.ops) == 0,
+          "close-wait initialize succeeds");
+    CloseSync sync;
+    forwarder.SetDrainWait(&CloseSync::WaitForDrain, &sync);
+    camera3_capture_result_t result{};
+    result.result = reinterpret_cast<const camera_metadata_t*>(
+        static_cast<uintptr_t>(0x72));
+    result.partial_result = 1;
+
+    std::thread callback_thread([&]() {
+        f.fake.callbacks->process_capture_result(f.fake.callbacks, &result);
+    });
+    {
+        std::unique_lock<std::mutex> lock(blocking.mutex);
+        blocking.cv.wait(lock, [&] { return blocking.entered; });
+    }
+    std::thread close_thread([&]() {
+        const int rc = f.wrapper->close(f.wrapper);
+        std::lock_guard<std::mutex> lock(sync.mutex);
+        sync.close_rc = rc;
+        sync.close_done = true;
+        sync.cv.notify_all();
+    });
+    bool waited_for_callback = false;
+    {
+        std::unique_lock<std::mutex> lock(sync.mutex);
+        sync.cv.wait(lock, [&] {
+            return sync.drain_entered || sync.close_done;
+        });
+        waited_for_callback = sync.drain_entered && !sync.close_done;
+    }
+    Check(waited_for_callback,
+          "close enters bounded drain while a downstream callback is active");
+    blocking.Release();
+    callback_thread.join();
+    {
+        std::lock_guard<std::mutex> lock(sync.mutex);
+        sync.drain_release = true;
+        sync.cv.notify_all();
+    }
+    close_thread.join();
+    Check(sync.close_rc == 0 && sync.close_done &&
+              f.fake.close_calls == 1 && blocking.result_calls == 1 &&
+              forwarder.live_sessions() == 0,
+          "close waits until the active downstream callback finishes");
+}
+
+struct ReentrantFramework {
+    camera3_callback_ops_t ops{};
+    CameraForwarder* forwarder = nullptr;
+    hw_device_t* device = nullptr;
+    hw_device_t* nested_out = nullptr;
+    int close_rc = -999;
+    int nested_open_rc = -999;
+    bool live_after_close = false;
+    FakeDevice other_fake{};
+
+    void Init(CameraForwarder* owner, hw_device_t* wrapper) {
+        ops = camera3_callback_ops_t{};
+        ops.process_capture_result = &ReentrantFramework::Result;
+        ops.notify = &ReentrantFramework::Notify;
+        forwarder = owner;
+        device = wrapper;
+    }
+
+    static ReentrantFramework* FromOps(const camera3_callback_ops_t* ops) {
+        return reinterpret_cast<ReentrantFramework*>(
+            const_cast<camera3_callback_ops_t*>(ops));
+    }
+
+    static void Result(const camera3_callback_ops_t* ops,
+                       const camera3_capture_result_t*) {
+        ReentrantFramework* self = FromOps(ops);
+        self->close_rc = self->device->close(self->device);
+        self->live_after_close = self->forwarder->live_sessions() == 0;
+        self->other_fake.Init(CAMERA_DEVICE_API_VERSION_3_5, true);
+        g_recorder.next_device = &self->other_fake.device.common;
+        g_recorder.next_open_rc = 0;
+        self->nested_open_rc = self->forwarder->module().common.methods->open(
+            &self->forwarder->module().common, "1", &self->nested_out);
+    }
+
+    static void Notify(const camera3_callback_ops_t*, const camera3_notify_msg_t*) {}
+};
+
+void TestReentrantCloseDefersSlotReuse() {
+    OpenFixture f;
+    OpenFixtureDevice(f, CAMERA_DEVICE_API_VERSION_3_5, true);
+    CameraForwarder forwarder(f.vendor, f.accounting);
+    Check(OpenWrapper(forwarder, &f.wrapper) == 0 && f.wrapper != nullptr,
+          "reentrant-open fixture opens");
+    f.device = reinterpret_cast<camera3_device_t*>(f.wrapper);
+    ReentrantFramework framework;
+    framework.Init(&forwarder, f.wrapper);
+    Check(f.device->ops->initialize(f.device, &framework.ops) == 0,
+          "reentrant-open initialize succeeds");
+    camera3_capture_result_t result{};
+    result.result = reinterpret_cast<const camera_metadata_t*>(
+        static_cast<uintptr_t>(0x73));
+    result.partial_result = 1;
+    f.fake.callbacks->process_capture_result(f.fake.callbacks, &result);
+    Check(framework.close_rc == 0 && framework.live_after_close &&
+              framework.nested_open_rc == 0 &&
+              framework.nested_out != nullptr &&
+              framework.nested_out != f.wrapper,
+          "reentrant close defers reuse until the callback unwinds");
+    Check(framework.nested_out != nullptr &&
+              framework.nested_out->close(framework.nested_out) == 0 &&
+              forwarder.live_sessions() == 0,
+          "nested session closes independently");
+    hw_device_t* reused = nullptr;
+    g_recorder.next_device = &f.fake.device.common;
+    g_recorder.next_open_rc = 0;
+    Check(OpenWrapper(forwarder, &reused) == 0 && reused == f.wrapper,
+          "original slot is reusable after the callback unwinds");
+    if (reused != nullptr) {
+        reused->close(reused);
+    }
+}
+
+void TestDrainTimeoutDefersSlotReuse() {
+    OpenFixture f;
+    OpenFixtureDevice(f, CAMERA_DEVICE_API_VERSION_3_5, true);
+    CameraForwarder forwarder(f.vendor, f.accounting);
+    Check(OpenWrapper(forwarder, &f.wrapper) == 0 && f.wrapper != nullptr,
+          "drain-timeout open succeeds");
+    f.device = reinterpret_cast<camera3_device_t*>(f.wrapper);
+    BlockingFramework blocking;
+    blocking.Init();
+    Check(f.device->ops->initialize(f.device, &blocking.ops) == 0,
+          "drain-timeout initialize succeeds");
+    forwarder.SetDrainBudgetMs(0);
+    camera3_capture_result_t result{};
+    result.result = reinterpret_cast<const camera_metadata_t*>(
+        static_cast<uintptr_t>(0x74));
+    result.partial_result = 1;
+    std::thread callback_thread([&]() {
+        f.fake.callbacks->process_capture_result(f.fake.callbacks, &result);
+    });
+    {
+        std::unique_lock<std::mutex> lock(blocking.mutex);
+        blocking.cv.wait(lock, [&] { return blocking.entered; });
+    }
+    Check(f.wrapper->close(f.wrapper) == 0 && f.fake.close_calls == 1 &&
+              forwarder.live_sessions() == 0,
+          "zero-budget close returns after detaching the stalled shim");
+    FakeDevice other_fake;
+    other_fake.Init(CAMERA_DEVICE_API_VERSION_3_5, true);
+    g_recorder.next_device = &other_fake.device.common;
+    g_recorder.next_open_rc = 0;
+    hw_device_t* other = nullptr;
+    Check(OpenWrapper(forwarder, &other) == 0 && other != nullptr &&
+              other != f.wrapper,
+          "timed-out deferred slot is not reused while its callback is blocked");
+    if (other != nullptr) {
+        other->close(other);
+    }
+    blocking.Release();
+    callback_thread.join();
+    Check(forwarder.live_sessions() == 0,
+          "deferred slot is released after the blocked callback exits");
+    hw_device_t* reused = nullptr;
+    g_recorder.next_device = &f.fake.device.common;
+    g_recorder.next_open_rc = 0;
+    Check(OpenWrapper(forwarder, &reused) == 0 && reused == f.wrapper,
+          "deferred slot becomes reusable after callback exit");
+    if (reused != nullptr) {
+        reused->close(reused);
+    }
+}
+
+void TestCallbackShimExhaustion() {
+    camera_module_t vendor;
+    InitVendorModule(&vendor);
+    OutputAccounting accounting;
+    CameraForwarder forwarder(vendor, accounting);
+    FakeDevice fake;
+    fake.Init(CAMERA_DEVICE_API_VERSION_3_5, true);
+    FrameworkRecorder framework;
+    framework.Init();
+    g_recorder.next_device = &fake.device.common;
+    g_recorder.next_open_rc = 0;
+    std::vector<const camera3_callback_ops_t*> callbacks;
+    bool distinct = true;
+    for (size_t i = 0; i < opcamera::kMaxCallbackShims; ++i) {
+        hw_device_t* out = nullptr;
+        Check(OpenWrapper(forwarder, &out) == 0 && out != nullptr &&
+                  out != &fake.device.common,
+              "shim exhaustion cycle wraps a device");
+        if (out != nullptr) {
+            camera3_device_t* device = reinterpret_cast<camera3_device_t*>(out);
+            Check(device->ops->initialize(device, &framework.ops) == 0 &&
+                      fake.callbacks != nullptr,
+                  "shim exhaustion cycle initializes");
+            for (const camera3_callback_ops_t* prior : callbacks) {
+                if (prior == fake.callbacks) {
+                    distinct = false;
+                }
+            }
+            callbacks.push_back(fake.callbacks);
+            Check(out->close(out) == 0 && forwarder.live_sessions() == 0,
+                  "shim exhaustion cycle closes");
+        }
+    }
+    Check(distinct, "each wrapped session retains a distinct callback shim");
+    hw_device_t* raw = nullptr;
+    g_recorder.next_device = &fake.device.common;
+    Check(OpenWrapper(forwarder, &raw) == 0 &&
+              raw == &fake.device.common && forwarder.live_sessions() == 0,
+          "callback-shim exhaustion passes the raw vendor device through");
+    if (raw != nullptr) {
+        raw->close(raw);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -386,6 +747,11 @@ int main() {
     TestIndependentSessions();
     TestAbsentDumpWithObserver();
     TestDumpObserverAndCounters();
+    TestRetiredCallbacksCannotReachReopenedDevice();
+    TestCloseWaitsForDownstreamResult();
+    TestReentrantCloseDefersSlotReuse();
+    TestDrainTimeoutDefersSlotReuse();
+    TestCallbackShimExhaustion();
     if (g_failures != 0) {
         std::printf("%d failed\n", g_failures);
         return 1;

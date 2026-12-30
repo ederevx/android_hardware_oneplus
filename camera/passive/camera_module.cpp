@@ -92,22 +92,33 @@ CameraForwarder::CameraForwarder(const camera_module_t& vendor,
     state_.module.common.methods = &state_.methods;
     state_.module.open_legacy =
         vendor.open_legacy != nullptr ? &OpenLegacyTrampoline : nullptr;
-    for (DeviceSlot& slot : state_.slots) {
-        slot.vendor = nullptr;
-        slot.downstream.store(nullptr, std::memory_order_relaxed);
-        slot.stream_count.store(0, std::memory_order_relaxed);
-        slot.stream_overflow.store(false, std::memory_order_relaxed);
-        slot.has_input_stream.store(false, std::memory_order_relaxed);
-        slot.in_flight.store(0, std::memory_order_relaxed);
-        slot.state.store(static_cast<uint8_t>(SlotState::Free),
-                         std::memory_order_relaxed);
-        slot.forwarder = &state_;
-        slot.callbacks.owner = nullptr;
-        for (StreamEntry& entry : slot.streams) {
+#if defined(OPCAMERA_HOST_TEST)
+    state_.on_drain_wait = nullptr;
+    state_.drain_context = nullptr;
+    state_.drain_budget_ms = 100;
+#endif
+    state_.next_shim.store(0, std::memory_order_relaxed);
+    for (CallbackShim& shim : state_.shims) {
+        shim.owner = nullptr;
+        shim.forwarder = nullptr;
+        shim.downstream.store(nullptr, std::memory_order_relaxed);
+        shim.gate.store(0, std::memory_order_relaxed);
+        shim.stream_count.store(0, std::memory_order_relaxed);
+        shim.stream_overflow.store(false, std::memory_order_relaxed);
+        shim.has_input_stream.store(false, std::memory_order_relaxed);
+        shim.ops = {};
+        for (StreamEntry& entry : shim.streams) {
             entry.stream.store(nullptr, std::memory_order_relaxed);
             entry.format.store(0, std::memory_order_relaxed);
             entry.stream_type.store(0, std::memory_order_relaxed);
         }
+    }
+    for (DeviceSlot& slot : state_.slots) {
+        slot.callbacks = nullptr;
+        slot.vendor = nullptr;
+        slot.state.store(static_cast<uint8_t>(SlotState::Free),
+                         std::memory_order_relaxed);
+        slot.forwarder = &state_;
     }
 }
 
@@ -121,5 +132,17 @@ size_t CameraForwarder::live_sessions() const noexcept {
     }
     return count;
 }
+
+#if defined(OPCAMERA_HOST_TEST)
+void CameraForwarder::SetDrainWait(void (*observer)(void*),
+                                   void* context) noexcept {
+    state_.on_drain_wait = observer;
+    state_.drain_context = context;
+}
+
+void CameraForwarder::SetDrainBudgetMs(uint32_t budget_ms) noexcept {
+    state_.drain_budget_ms = budget_ms;
+}
+#endif
 
 }  // namespace opcamera
