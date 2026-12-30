@@ -22,6 +22,7 @@ int g_configure_calls = 0;
 int g_process_calls = 0;
 int g_close_calls = 0;
 int g_dump_calls = 0;
+int g_dump_write_calls = 0;
 bool g_skip_dump_write = false;
 camera3_stream_configuration_t* g_last_config = nullptr;
 camera3_capture_request_t* g_last_request = nullptr;
@@ -94,6 +95,7 @@ void DevVendorTagOps(const camera3_device_t*, vendor_tag_query_ops_t*) {}
 void DevDump(const camera3_device_t*, int fd) {
     ++g_dump_calls;
     if (fd >= 0 && !g_skip_dump_write) {
+        ++g_dump_write_calls;
         const char marker[] = "VENDOR_DUMP\n";
         const ssize_t ignored = ::write(fd, marker, sizeof(marker) - 1);
         (void)ignored;
@@ -134,6 +136,9 @@ int WrapperFixtureCloseCalls() { return g_close_calls; }
 
 __attribute__((visibility("default")))
 int WrapperFixtureDumpCalls() { return g_dump_calls; }
+
+__attribute__((visibility("default")))
+int WrapperFixtureDumpWriteCalls() { return g_dump_write_calls; }
 
 __attribute__((visibility("default")))
 void WrapperFixtureSetSkipDumpWrite(int enabled) {
