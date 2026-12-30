@@ -7,7 +7,11 @@
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <signal.h>
 #include <string>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <hardware/camera3.h>
@@ -338,7 +342,110 @@ void TestInvalidInitialization(void* invalid_handle) {
 
 }  // namespace
 
+void TestDumpClosedConsumer(const char* executable,
+                            const std::string& fixture_dir) {
+    for (int mode = 0; mode < 2; ++mode) {
+        const pid_t child = ::fork();
+        Check(child >= 0, "dump child forks");
+        if (child == 0) {
+            const char* mode_text = mode == 0 ? "0" : "1";
+            char* args[] = {const_cast<char*>(executable),
+                            const_cast<char*>("--dump-child"),
+                            const_cast<char*>(mode_text),
+                            const_cast<char*>(fixture_dir.c_str()),
+                            nullptr};
+            ::execv(executable, args);
+            ::_exit(127);
+        }
+        if (child < 0) {
+            return;
+        }
+        int status = 0;
+        Check(::waitpid(child, &status, 0) == child,
+              "dump child is reaped");
+        Check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              mode == 0
+                  ? "early-closed dump consumer does not terminate provider"
+                  : "blocked dump child leaves no leaked SIGPIPE pending");
+    }
+}
+
+int RunDumpChild(int mode, const std::string& dir) {
+    struct sigaction action{};
+    action.sa_handler = SIG_DFL;
+    ::sigemptyset(&action.sa_mask);
+    if (::sigaction(SIGPIPE, &action, nullptr) != 0) {
+        return 10;
+    }
+    sigset_t pipe_set;
+    ::sigemptyset(&pipe_set);
+    ::sigaddset(&pipe_set, SIGPIPE);
+    if (mode == 0) {
+        if (::pthread_sigmask(SIG_UNBLOCK, &pipe_set, nullptr) != 0) {
+            return 11;
+        }
+    } else if (::pthread_sigmask(SIG_BLOCK, &pipe_set, nullptr) != 0) {
+        return 11;
+    }
+
+    void* wrapper_handle = OpenWrapper(dir + "/libopcamera_hal_dumpling.so");
+    const camera_module_t* hmi = LookupHmi(wrapper_handle);
+    if (wrapper_handle == nullptr || hmi == nullptr) {
+        return 12;
+    }
+    hw_device_t* out = nullptr;
+    if (CallOpen(hmi, &out) != 0 || out == nullptr) {
+        return 13;
+    }
+    camera3_device_t* device = reinterpret_cast<camera3_device_t*>(out);
+    Framework framework;
+    framework.Init();
+    if (device->ops->initialize(device, &framework.ops) != 0) {
+        return 14;
+    }
+    void* fixture = dlopen((dir + "/wrapper_vendor_a.so").c_str(),
+                           RTLD_NOLOAD | RTLD_NOW);
+    auto set_skip = fixture != nullptr
+        ? reinterpret_cast<void (*)(int)>(
+              dlsym(fixture, "WrapperFixtureSetSkipDumpWrite"))
+        : nullptr;
+    auto dump_calls = fixture != nullptr
+        ? reinterpret_cast<ControlInt>(dlsym(fixture, "WrapperFixtureDumpCalls"))
+        : nullptr;
+    if (fixture == nullptr || set_skip == nullptr || dump_calls == nullptr) {
+        return 15;
+    }
+    set_skip(1);
+    int fds[2] = {-1, -1};
+    if (::pipe(fds) != 0) {
+        return 16;
+    }
+    ::close(fds[0]);
+    device->ops->dump(device, fds[1]);
+    ::close(fds[1]);
+    if (dump_calls() != 1) {
+        return 17;
+    }
+    if (mode == 1) {
+        sigset_t pending;
+        sigset_t current;
+        if (::sigpending(&pending) != 0 ||
+            ::sigismember(&pending, SIGPIPE) != 0 ||
+            ::pthread_sigmask(SIG_BLOCK, &pipe_set, &current) != 0 ||
+            ::sigismember(&current, SIGPIPE) != 1) {
+            return 18;
+        }
+    }
+    out->close(out);
+    dlclose(fixture);
+    dlclose(wrapper_handle);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 4 && std::strcmp(argv[1], "--dump-child") == 0) {
+        return RunDumpChild(argv[2][0] == '1' ? 1 : 0, argv[3]);
+    }
     if (argc != 2) {
         std::printf("usage: %s <fixture-dir>\n", argv[0]);
         return 2;
@@ -356,6 +463,7 @@ int main(int argc, char** argv) {
         if (dumpling_hmi != nullptr) {
             TestOpenAndCallbacks(dumpling_hmi,
                                  dir + "/wrapper_vendor_a.so");
+            TestDumpClosedConsumer(argv[0], dir);
             void* fixture = dlopen((dir + "/wrapper_vendor_a.so").c_str(),
                                    RTLD_NOW | RTLD_LOCAL);
             if (fixture != nullptr) {

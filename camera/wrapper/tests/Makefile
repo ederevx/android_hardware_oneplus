@@ -9,7 +9,7 @@ COMPILE_TIMEOUT_SECONDS ?= 120
 RUN_TIMEOUT_SECONDS ?= 120
 LOCK_TIMEOUT_SECONDS ?= $(COMPILE_TIMEOUT_SECONDS)
 CXX ?= g++
-CXXFLAGS ?= -std=c++17 -Wall -Wextra -Werror -pthread
+CXXFLAGS ?= -std=c++17 -Wall -Wextra -Werror -pthread -DOPCAMERA_HOST_TEST
 ROM_INCLUDES := \
 	-I$(TOP)/hardware/libhardware/include \
 	-I$(TOP)/hardware/libhardware/include/hardware \

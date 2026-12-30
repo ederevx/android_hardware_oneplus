@@ -79,6 +79,8 @@ BANNED = [
      r"hw_get_module|LD_PRELOAD|RTLD_GLOBAL"),
     ("extension enablement",
      r"EXTENSION_MODE_|CameraExtensions|setExtensionMode|enableExtension"),
+    ("process-wide SIGPIPE policy",
+     r"signal\s*\(\s*SIGPIPE|sigaction\s*\(\s*SIGPIPE"),
 ]
 
 ELF_HEADER = struct.Struct("<16sHHIIIIIHHHHHH")
@@ -247,8 +249,16 @@ def check_sources(root: Path, failures: list[str]) -> None:
         "&AppendCoverageDump",
         "common.dso = nullptr",
         "vendor_module_loader.h",
+        "WriteCoverageLine",
         "while (offset < count)",
         "EINTR",
+        "SIGPIPE",
+        "pthread_sigmask",
+        "SIG_BLOCK",
+        "sigpending",
+        "EPIPE",
+        "sigtimedwait",
+        "SIG_UNBLOCK",
     ):
         if token not in wrapper:
             failures.append(f"wrapper source missing required construct {token}")
@@ -975,6 +985,29 @@ def run_self_test() -> int:
         mutation_case(
             "rejects RTLD_GLOBAL loading",
             lambda t: replace(t, LOADER_SRC, "RTLD_LOCAL", "RTLD_GLOBAL"),
+        )
+        mutation_case(
+            "rejects missing SIGPIPE block",
+            lambda t: replace(t, WRAPPER_SRC, "pthread_sigmask(SIG_BLOCK",
+                              "pthread_sigmask(SIG_UNBLOCK"),
+        )
+        mutation_case(
+            "rejects missing SIGPIPE consume",
+            lambda t: replace(t, WRAPPER_SRC, "errno == EPIPE", "errno == EIO"),
+        )
+        mutation_case(
+            "rejects missing signal mask restoration",
+            lambda t: replace(
+                t, WRAPPER_SRC,
+                "::pthread_sigmask(SIG_UNBLOCK, &pipe_set, nullptr);",
+                ";",
+            ),
+        )
+        mutation_case(
+            "rejects process-wide SIGPIPE disposition",
+            lambda t: replace(t, WRAPPER_SRC, "void WriteCoverageLine",
+                              "void ProcessPolicy() { signal(SIGPIPE, SIG_IGN); }\n"
+                              "void WriteCoverageLine"),
         )
         mutation_case(
             "rejects JNI linkage in wrapper",
