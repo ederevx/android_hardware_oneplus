@@ -13,6 +13,7 @@ from pathlib import Path
 
 PASSIVE_BP = "hardware/oneplus/camera/passive/Android.bp"
 PASSIVE_DIR = "hardware/oneplus/camera/passive"
+WRAPPER_BP = "hardware/oneplus/camera/wrapper/Android.bp"
 EXISTING_CHECKER = "hardware/oneplus/camera/tests/static/check_camera_contract.py"
 EXISTING_CHECKER_SHA256 = "0dd4472560f0f1108c4c60fe8b5a12a30a05945755cf987d81c88f06f58c50bb"
 
@@ -107,7 +108,7 @@ def check_bp(bp_text: str, failures: list[str]) -> None:
         if 'compile_multilib: "32"' not in block:
             failures.append(f"{name} must be 32-bit multilib")
         if re.search(
-            r"\b(?:defaults|generated_sources|shared_libs|ldflags|whole_static_libs|"
+            r"\b(?:defaults|generated_sources|shared_libs|ldflags|"
             r"relative_install_path|stem|prebuilt)\s*:",
             block,
         ):
@@ -115,24 +116,29 @@ def check_bp(bp_text: str, failures: list[str]) -> None:
         if name == "libopcamera_output_accounting":
             if not exact_srcs(block, ACCOUNTING_SRCS):
                 failures.append("output accounting srcs are not the exact source list")
-            if re.search(r"\bstatic_libs\s*:", block):
-                failures.append("output accounting must not depend on static libraries")
+            if re.search(r"\b(?:static_libs|whole_static_libs)\s*:", block):
+                failures.append(
+                    "output accounting must not depend on static libraries")
         else:
             if not exact_srcs(block, FORWARDER_SRCS):
                 failures.append("hal forwarder srcs are not the exact source list")
+            if re.search(r"\bstatic_libs\s*:", block):
+                failures.append("hal forwarder must not use static_libs directly")
             if re.search(
-                r'\bstatic_libs\s*:\s*\[\s*"libopcamera_output_accounting"\s*,?\s*\]',
+                r'\bwhole_static_libs\s*:\s*\[\s*"libopcamera_output_accounting"\s*,?\s*\]\s*(?:,|$)',
                 block,
             ) is None:
-                failures.append("hal forwarder links only libopcamera_output_accounting")
-            if len(re.findall(r"\bstatic_libs\s*:", block)) != 1:
-                failures.append("hal forwarder has duplicate static_libs keys")
+                failures.append(
+                    "hal forwarder whole-links only libopcamera_output_accounting")
+            if len(re.findall(r"\bwhole_static_libs\s*:", block)) != 1:
+                failures.append(
+                    "hal forwarder has duplicate whole_static_libs keys")
 
 
 def check_product_selection(root: Path, failures: list[str]) -> None:
     hardware_root = root / "hardware/oneplus"
     for path in hardware_root.rglob("Android.bp"):
-        if path == root / PASSIVE_BP:
+        if path == root / PASSIVE_BP or path == root / WRAPPER_BP:
             continue
         text = path.read_text(encoding="utf-8")
         for name in MODULE_NAMES:
@@ -356,11 +362,28 @@ def run_self_test() -> int:
             ),
         )
         mutation_case(
-            "rejects extra static library dependency",
+            "rejects extra whole-static library dependency",
             lambda t: replace_file(
                 t, PASSIVE_BP,
+                'whole_static_libs: ["libopcamera_output_accounting"],',
+                'whole_static_libs: ["libopcamera_output_accounting", "libextra"],',
+            ),
+        )
+        mutation_case(
+            "rejects concatenated whole-static library list",
+            lambda t: replace_file(
+                t, PASSIVE_BP,
+                'whole_static_libs: ["libopcamera_output_accounting"],',
+                'whole_static_libs: ["libopcamera_output_accounting"] + '
+                '["libextra"],',
+            ),
+        )
+        mutation_case(
+            "rejects direct static_libs forwarder dependency",
+            lambda t: replace_file(
+                t, PASSIVE_BP,
+                'whole_static_libs: ["libopcamera_output_accounting"],',
                 'static_libs: ["libopcamera_output_accounting"],',
-                'static_libs: ["libopcamera_output_accounting", "libextra"],',
             ),
         )
         mutation_case(

@@ -47,7 +47,7 @@ cc_library_static {
         "libsystem_headers",
     ],
     include_dirs: ["system/media/camera/include"],
-    static_libs: ["libopcamera_output_accounting"],
+    whole_static_libs: ["libopcamera_output_accounting"],
 
     cflags: [
         "-Wall",
