@@ -17,13 +17,19 @@ ROM_INCLUDES := \
 	-I$(TOP)/system/core/libcutils/include \
 	-I$(TOP)/system/media/camera/include
 WRAPPER_INCLUDES := -I.. -I../../passive/include -I../../passive/tests
-FIXTURES := valid24 valid25_b missing_hmi bad_tag null_id other_id bad_api \
-	missing_methods missing_open missing_enum missing_info missing_callbacks \
-	no_legacy valid_anchor
+WRAPPER_SRCS := \
+	../camera_wrapper.cpp \
+	../vendor_module_loader.cpp \
+	../../passive/camera_module.cpp \
+	../../passive/camera_device.cpp \
+	../../passive/camera_callbacks.cpp \
+	../../passive/output_accounting.cpp
 SAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -g
 TSAN_FLAGS := -fsanitize=thread -fno-omit-frame-pointer -g
+FIXTURE_FLAGS ?=
 
-.PHONY: all test test-asan-ubsan test-tsan run run-asan-ubsan run-tsan clean clean-unlocked
+.PHONY: all test test-asan-ubsan test-tsan run run-asan-ubsan run-tsan \
+	build-fixtures clean clean-unlocked
 
 all: test
 
@@ -43,13 +49,13 @@ test-tsan:
 	    $(MAKE) --no-print-directory run-tsan
 
 define BUILD_FIXTURE
-	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) $(ROM_INCLUDES) \
+	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) $(FIXTURE_FLAGS) $(ROM_INCLUDES) \
 	    -fPIC -shared -fvisibility=hidden -fno-gnu-unique \
 	    -Wl,-soname,$(1).so $(2) vendor_module_fixture.cpp \
 	    -o "$(TEST_OUT)/fixtures/$(1).so"
 endef
 
-build-fixtures:
+build-fixtures: clean-unlocked
 	mkdir -p "$(TEST_OUT)/fixtures"
 	$(call BUILD_FIXTURE,valid24,)
 	$(call BUILD_FIXTURE,valid25_b,-DFIXTURE_API_25 -DFIXTURE_VARIANT_B)
@@ -65,15 +71,38 @@ build-fixtures:
 	$(call BUILD_FIXTURE,missing_callbacks,-DFIXTURE_MISSING_CALLBACKS)
 	$(call BUILD_FIXTURE,no_legacy,-DFIXTURE_NO_LEGACY)
 	$(call BUILD_FIXTURE,valid_anchor,-DFIXTURE_EXPORT_ANCHOR)
-	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) $(ROM_INCLUDES) \
+	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) $(FIXTURE_FLAGS) $(ROM_INCLUDES) \
 	    -fPIC -shared -fvisibility=hidden -fno-gnu-unique \
 	    -Wl,-soname,dependency_only.so \
 	    -L"$(TEST_OUT)/fixtures" -Wl,--no-as-needed -l:valid_anchor.so \
 	    -Wl,-rpath,'$$ORIGIN' \
 	    vendor_module_dependency_only.cpp \
 	    -o "$(TEST_OUT)/fixtures/dependency_only.so"
+	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) $(FIXTURE_FLAGS) $(ROM_INCLUDES) \
+	    -fPIC -shared -fvisibility=hidden -fno-gnu-unique \
+	    -Wl,-soname,wrapper_vendor_a.so \
+	    wrapper_vendor_fixture.cpp \
+	    -o "$(TEST_OUT)/fixtures/wrapper_vendor_a.so"
+	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) $(FIXTURE_FLAGS) $(ROM_INCLUDES) \
+	    -fPIC -shared -fvisibility=hidden -fno-gnu-unique \
+	    -Wl,-soname,wrapper_vendor_b.so \
+	    -DWRAPPER_FIXTURE_B -DWRAPPER_FIXTURE_API_25 \
+	    wrapper_vendor_fixture.cpp \
+	    -o "$(TEST_OUT)/fixtures/wrapper_vendor_b.so"
 
-define RUN_LOADER_TEST
+define BUILD_WRAPPER_DSO
+	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) $(ROM_INCLUDES) \
+	    $(WRAPPER_INCLUDES) $(1) \
+	    -fPIC -shared -fvisibility=hidden \
+	    -Wl,--version-script=../camera_wrapper.map.txt \
+	    -Wl,-soname,$(2).so -ldl \
+	    -D$(3) \
+	    -DOPCAMERA_WRAPPER_TEST_VENDOR_PATH='"$(4)"' \
+	    $(WRAPPER_SRCS) \
+	    -o "$(TEST_OUT)/fixtures/$(2).so"
+endef
+
+define RUN_ALL_TESTS
 	mkdir -p "$(TEST_OUT)"
 	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) $(ROM_INCLUDES) \
 	    $(WRAPPER_INCLUDES) $(1) \
@@ -82,16 +111,27 @@ define RUN_LOADER_TEST
 	    -o "$(TEST_OUT)/vendor_module_loader_test$(2)"
 	timeout "$(RUN_TIMEOUT_SECONDS)" "$(TEST_OUT)/vendor_module_loader_test$(2)" \
 	    "$(TEST_OUT)/fixtures"
+	$(call BUILD_WRAPPER_DSO,$(1),libopcamera_hal_dumpling,OPCAMERA_VARIANT_DUMPLING,$(TEST_OUT)/fixtures/wrapper_vendor_a.so)
+	$(call BUILD_WRAPPER_DSO,$(1),libopcamera_hal_cheeseburger,OPCAMERA_VARIANT_CHEESEBURGER,$(TEST_OUT)/fixtures/wrapper_vendor_b.so)
+	$(call BUILD_WRAPPER_DSO,$(1),libopcamera_hal_invalid,OPCAMERA_VARIANT_DUMPLING,/nonexistent/opcamera-missing.so)
+	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) $(ROM_INCLUDES) \
+	    $(WRAPPER_INCLUDES) $(1) -ldl \
+	    camera_wrapper_test.cpp \
+	    -o "$(TEST_OUT)/camera_wrapper_test$(2)"
+	timeout "$(RUN_TIMEOUT_SECONDS)" "$(TEST_OUT)/camera_wrapper_test$(2)" \
+	    "$(TEST_OUT)/fixtures"
 endef
 
-run: clean-unlocked build-fixtures
-	$(call RUN_LOADER_TEST,,)
+run: build-fixtures
+	$(call RUN_ALL_TESTS,,)
 
-run-asan-ubsan: clean-unlocked build-fixtures
-	$(call RUN_LOADER_TEST,$(SAN_FLAGS),_asan)
+run-asan-ubsan: FIXTURE_FLAGS := $(SAN_FLAGS)
+run-asan-ubsan: build-fixtures
+	$(call RUN_ALL_TESTS,$(SAN_FLAGS),_asan)
 
-run-tsan: clean-unlocked build-fixtures
-	$(call RUN_LOADER_TEST,$(TSAN_FLAGS),_tsan)
+run-tsan: FIXTURE_FLAGS := $(TSAN_FLAGS)
+run-tsan: build-fixtures
+	$(call RUN_ALL_TESTS,$(TSAN_FLAGS),_tsan)
 
 clean:
 	mkdir -p "$(HOME)/.tmp"
