@@ -66,10 +66,13 @@ int OpenLegacyTrampoline(const hw_module_t* module, const char* id,
 }  // namespace
 
 CameraForwarder::CameraForwarder(const camera_module_t& vendor,
-                                 OutputAccounting& accounting) noexcept {
+                                 OutputAccounting& accounting,
+                                 hw_module_t* public_module) noexcept {
     state_.module = vendor;
     state_.vendor = &vendor;
     state_.accounting = &accounting;
+    state_.public_module =
+        public_module != nullptr ? public_module : &state_.module.common;
     state_.methods = {};
     if (vendor.common.methods != nullptr) {
         state_.methods = *vendor.common.methods;
