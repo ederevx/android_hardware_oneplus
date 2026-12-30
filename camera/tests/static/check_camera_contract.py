@@ -102,6 +102,57 @@ def provider_reaches_factory(code: str) -> bool:
     )
 
 
+PROCESSOR_SRC = "hardware/oneplus/camera/processor/src/org/lineageos/opcamera/processor"
+APPROVED_IMPLEMENTORS = [f"{PROCESSOR_SRC}/NativeFrameProcessor.kt"]
+ADAPTER_CLASSES = ("NativeFrameProcessor", "JniFrameBridge")
+JNI_FILES = [
+    "opcamera_frame_adapter.cpp",
+    "opcamera_frame_adapter.h",
+    "opcamera_frame_engine.cpp",
+    "opcamera_frame_jni.cpp",
+    "opcamera_loader.cpp",
+    "opcamera_loader.h",
+    "opcamera_processor_jni.cpp",
+]
+JNI_EXPORTS = {
+    "opcamera_processor_jni.cpp": [
+        "Java_org_lineageos_opcamera_processor_NativeLoader_nativeProbe",
+    ],
+    "opcamera_frame_jni.cpp": [
+        "Java_org_lineageos_opcamera_processor_JniFrameBridge_nativeOpen",
+        "Java_org_lineageos_opcamera_processor_JniFrameBridge_nativeProcess",
+        "Java_org_lineageos_opcamera_processor_JniFrameBridge_nativeClose",
+    ],
+}
+ADAPTER_NATIVE_FILES = JNI_FILES[:4]
+ADAPTER_NATIVE_FORBIDDEN = re.compile(
+    r"dlfcn|\bdl(?:open|sym|error|addr)\b|\b(?:do_|init_op_)\w*|\bblob\w*|"
+    r"libopcamera_native_modules|opcamera_loader|\bLoader\b|\b(?:new|delete)\b"
+)
+ENGINE_SHA256 = "548be5158da83eef0de6deddab7fefc7a5ae4fca158a423a515de959d4aedadf"
+
+
+def approved_implementors(found: list[str]) -> bool:
+    return sorted(found) == APPROVED_IMPLEMENTORS
+
+
+def adapter_unselected(codes: dict[str, str]) -> bool:
+    for relative, code in codes.items():
+        stem = Path(relative).stem
+        for name in ADAPTER_CLASSES:
+            if stem != name and re.search(rf"\b{name}\b", code):
+                return False
+    return True
+
+
+def jni_exports_match(sources: dict[str, str]) -> bool:
+    for name, code in sources.items():
+        exports = re.findall(r"JNIEXPORT[^;]*?\b(Java_\w+)\s*\(", code)
+        if exports != JNI_EXPORTS.get(name, []):
+            return False
+    return True
+
+
 def run_self_test() -> int:
     service = (
         "private val backends = FrameProcessorProvider { null }\n"
@@ -151,6 +202,40 @@ def run_self_test() -> int:
             "rejects duplicate factory construction with whitespace",
             not provider_reaches_factory(spaced_duplicate),
         ),
+    ]
+    adapter = APPROVED_IMPLEMENTORS[0]
+    service_rel = f"{PROCESSOR_SRC}/OpCameraProcessingService.kt"
+    selected = service.replace(
+        "FrameProcessorProvider { null }",
+        "FrameProcessorProvider { NativeFrameProcessor.open(JniFrameBridge()) }",
+    )
+    frame_jni = (
+        'extern "C" JNIEXPORT jlong JNICALL\n'
+        "Java_org_lineageos_opcamera_processor_JniFrameBridge_nativeOpen(JNIEnv *, jclass) {}\n"
+        'extern "C" JNIEXPORT jint JNICALL\n'
+        "Java_org_lineageos_opcamera_processor_JniFrameBridge_nativeProcess(JNIEnv *, jclass) {}\n"
+        'extern "C" JNIEXPORT void JNICALL\n'
+        "Java_org_lineageos_opcamera_processor_JniFrameBridge_nativeClose(JNIEnv *, jclass) {}\n"
+    )
+    extra_export = frame_jni + (
+        'extern "C" JNIEXPORT jint JNICALL\n'
+        "Java_org_lineageos_opcamera_processor_JniFrameBridge_nativeRun(JNIEnv *, jclass) {}\n"
+    )
+    cases += [
+        ("accepts only the approved native adapter implementor",
+         approved_implementors([adapter])),
+        ("rejects an additional production implementor",
+         not approved_implementors([adapter, f"{PROCESSOR_SRC}/Other.kt"])),
+        ("accepts the unselected native adapter",
+         adapter_unselected({adapter: "class NativeFrameProcessor", service_rel: service})),
+        ("rejects a provider selecting the native adapter",
+         not adapter_unselected({service_rel: selected})),
+        ("accepts the frame adapter JNI exports",
+         jni_exports_match({"opcamera_frame_jni.cpp": frame_jni})),
+        ("rejects an additional frame adapter JNI export",
+         not jni_exports_match({"opcamera_frame_jni.cpp": extra_export})),
+        ("rejects heap operators in frame adapter native sources",
+         ADAPTER_NATIVE_FORBIDDEN.search("return new opcamera::FrameAdapter();") is not None),
     ]
     failures = 0
     for name, passed in cases:
@@ -357,12 +442,17 @@ def main() -> int:
         "processor and JNI remain 32-bit embedded vendor modules",
     )
 
-    jni_source = (root / "hardware/oneplus/camera/processor/jni/opcamera_processor_jni.cpp").read_text(encoding="utf-8")
-    jni_exports = re.findall(r"JNIEXPORT[^;]*?\b(Java_\w+)\s*\(", jni_source)
+    jni_dir = root / "hardware/oneplus/camera/processor/jni"
+    jni_sources = {
+        path.name: strip_comments(path.read_text(encoding="utf-8"))
+        for path in sorted(jni_dir.iterdir())
+        if path.is_file()
+    }
     require(
-        jni_exports == ["Java_org_lineageos_opcamera_processor_NativeLoader_nativeProbe"] and
+        sorted(jni_sources) == JNI_FILES and
+        jni_exports_match(jni_sources) and
         "libopcamera_native_modules" not in processor_bp,
-        "only the existing native probe JNI entry point remains and no direct vendor linkage was added",
+        "JNI exports only the native probe and three frame adapter entry points, with no direct vendor linkage",
     )
 
     smoke_block = extract_module_block(
@@ -683,6 +773,7 @@ def main() -> int:
     provider_sites: list[str] = []
     synthetic_names: list[str] = []
     frame_aliases: list[str] = []
+    production_codes: dict[str, str] = {}
     synthetic = re.compile(r"LumaSmoothFrameProcessor|ProcessingSelfCheck")
     provider_use = re.compile(r"\bFrameProcessorProvider\s*(?=[{(])")
     frame_alias = re.compile(
@@ -694,6 +785,7 @@ def main() -> int:
         raw_text = path.read_text(encoding="utf-8")
         text = strip_comments(raw_text)
         relative = str(path.relative_to(root))
+        production_codes[relative] = text
         if re.search(
             r"\b(?:Synthetic|Mock|Fake|Failing|Throwing)\w*",
             text,
@@ -730,29 +822,32 @@ def main() -> int:
     null_provider = re.compile(
         r"\bprivate\s+val\s+backends\s*=\s*FrameProcessorProvider\s*\{\s*null\s*\}"
     )
+    approved_code = production_codes.get(APPROVED_IMPLEMENTORS[0], "")
     require(
         not offending_names and
-        not frame_implementors and
+        approved_implementors(frame_implementors) and
+        re.search(
+            r"\binternal\s+class\s+NativeFrameProcessor\s+private\s+constructor\s*\(",
+            approved_code,
+        ) is not None and
+        re.search(r"\bFrameProcessorProvider\b", approved_code) is None and
+        adapter_unselected(production_codes) and
         not synthetic_names and
         not frame_aliases and
         provider_sites == [service_path] and
         len(null_provider.findall(processing_service_code)) == 1 and
         provider_reaches_factory(processing_service_code),
-        "production camera sources contain no processing backend alias or implementation, use exactly one null provider, and wire it once into ProcessingSessionFactoryBinder",
+        "production FrameProcessor implementors are only the unselected native adapter, with exactly one null provider wired once into ProcessingSessionFactoryBinder",
     )
 
-    jni_dir = root / "hardware/oneplus/camera/processor/jni"
-    jni_files = sorted(
-        path.name for path in jni_dir.iterdir() if path.is_file()
-    )
     require(
-        jni_files == [
-            "opcamera_loader.cpp",
-            "opcamera_loader.h",
-            "opcamera_processor_jni.cpp",
-        ] and
-        not forbidden_tokens,
-        "production camera sources add no JNI source or do_/init_op_/blob tokens",
+        not forbidden_tokens and
+        all(
+            name in jni_sources and ADAPTER_NATIVE_FORBIDDEN.search(jni_sources[name]) is None
+            for name in ADAPTER_NATIVE_FILES
+        ) and
+        hashlib.sha256((jni_dir / "opcamera_frame_engine.cpp").read_bytes()).hexdigest() == ENGINE_SHA256,
+        "production sources add no do_/init_op_/blob tokens; frame adapter native sources are loader-free and the engine is the pinned unavailable engine",
     )
 
     require(
@@ -889,6 +984,20 @@ def main() -> int:
             ["src/java/**/*.java", "src/java/**/*.kt"],
         ),
         "production modules keep exact source lists with no defaults or generated sources",
+    )
+
+    require(
+        exact_sources(jni_block, [
+            "jni/opcamera_frame_adapter.cpp",
+            "jni/opcamera_frame_engine.cpp",
+            "jni/opcamera_frame_jni.cpp",
+            "jni/opcamera_loader.cpp",
+            "jni/opcamera_processor_jni.cpp",
+        ]) and
+        re.search(r'\bshared_libs\s*:\s*\[\s*"libdl"\s*,\s*"liblog"\s*,?\s*\]', jni_block) is not None and
+        re.search(r"\b(?:static_libs|whole_static_libs|ldflags)\s*:", jni_block) is None and
+        "tests/adapter/" not in processor_bp,
+        "JNI library keeps an exact source list and libdl/liblog only, and excludes adapter test sources",
     )
 
     if failures:
