@@ -128,7 +128,7 @@ void WriteCoverageLine(int fd, const char* line, size_t count) noexcept {
             }
         }
     }
-    if (was_blocked != 1) {
+    if (was_blocked == 0) {
         ::pthread_sigmask(SIG_UNBLOCK, &pipe_set, nullptr);
     }
     errno = saved_errno;

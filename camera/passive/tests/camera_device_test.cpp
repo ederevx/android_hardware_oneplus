@@ -19,6 +19,7 @@
 namespace {
 
 int g_failures = 0;
+constexpr auto kTestWaitBudget = std::chrono::seconds(5);
 
 void Check(bool condition, const char* message) {
     if (!condition) {
@@ -536,9 +537,17 @@ void TestCloseWaitsForDownstreamResult() {
     std::thread callback_thread([&]() {
         f.fake.callbacks->process_capture_result(f.fake.callbacks, &result);
     });
+    bool callback_entered = false;
     {
         std::unique_lock<std::mutex> lock(blocking.mutex);
-        blocking.cv.wait(lock, [&] { return blocking.entered; });
+        callback_entered = blocking.cv.wait_for(
+            lock, kTestWaitBudget, [&] { return blocking.entered; });
+    }
+    Check(callback_entered, "close-wait callback enters within test deadline");
+    if (!callback_entered) {
+        blocking.Release();
+        callback_thread.join();
+        return;
     }
     std::thread close_thread([&]() {
         const int rc = f.wrapper->close(f.wrapper);
@@ -550,10 +559,12 @@ void TestCloseWaitsForDownstreamResult() {
     bool waited_for_callback = false;
     {
         std::unique_lock<std::mutex> lock(sync.mutex);
-        sync.cv.wait(lock, [&] {
-            return sync.drain_entered || sync.close_done;
-        });
-        waited_for_callback = sync.drain_entered && !sync.close_done;
+        const bool progressed = sync.cv.wait_for(
+            lock, kTestWaitBudget, [&] {
+                return sync.drain_entered || sync.close_done;
+            });
+        waited_for_callback =
+            progressed && sync.drain_entered && !sync.close_done;
     }
     Check(waited_for_callback,
           "close enters bounded drain while a downstream callback is active");
@@ -644,6 +655,113 @@ void TestReentrantCloseDefersSlotReuse() {
     }
 }
 
+struct NestedCloseFramework {
+    camera3_callback_ops_t ops{};
+    CameraForwarder* forwarder = nullptr;
+    hw_device_t* device_a = nullptr;
+    const camera3_callback_ops_t* vendor_callbacks_b = nullptr;
+    FakeDevice fake_c{};
+    hw_device_t* nested_c = nullptr;
+    int close_a_rc = -999;
+    int open_c_rc = -999;
+    bool a_closing = false;
+
+    void Init(CameraForwarder* owner, hw_device_t* a) {
+        ops = camera3_callback_ops_t{};
+        ops.process_capture_result = &NestedCloseFramework::OnResult;
+        ops.notify = &NestedCloseFramework::OnNotify;
+        forwarder = owner;
+        device_a = a;
+    }
+
+    static NestedCloseFramework* FromOps(const camera3_callback_ops_t* ops) {
+        return reinterpret_cast<NestedCloseFramework*>(
+            const_cast<camera3_callback_ops_t*>(ops));
+    }
+
+    static void OnResult(const camera3_callback_ops_t* ops,
+                         const camera3_capture_result_t*) {
+        NestedCloseFramework* self = FromOps(ops);
+        camera3_notify_msg_t msg{};
+        msg.type = CAMERA3_MSG_SHUTTER;
+        self->vendor_callbacks_b->notify(self->vendor_callbacks_b, &msg);
+    }
+
+    static void OnNotify(const camera3_callback_ops_t* ops,
+                         const camera3_notify_msg_t*) {
+        NestedCloseFramework* self = FromOps(ops);
+        self->close_a_rc = self->device_a->close(self->device_a);
+        self->a_closing = self->forwarder->live_sessions() == 1;
+        self->fake_c.Init(CAMERA_DEVICE_API_VERSION_3_5, true);
+        g_recorder.next_device = &self->fake_c.device.common;
+        g_recorder.next_open_rc = 0;
+        self->open_c_rc = self->forwarder->module().common.methods->open(
+            &self->forwarder->module().common, "1", &self->nested_c);
+    }
+};
+
+void TestNestedSessionCloseDefersActiveCallback() {
+    camera_module_t vendor;
+    g_recorder = test_hal::Recorder{};
+    InitVendorModule(&vendor);
+    OutputAccounting accounting;
+    CameraForwarder forwarder(vendor, accounting);
+    FakeDevice fake_a;
+    fake_a.Init(CAMERA_DEVICE_API_VERSION_3_5, true);
+    g_recorder.next_device = &fake_a.device.common;
+    hw_device_t* wrapper_a = nullptr;
+    Check(OpenWrapper(forwarder, &wrapper_a) == 0 && wrapper_a != nullptr,
+          "nested-close opens A");
+    camera3_device_t* device_a =
+        reinterpret_cast<camera3_device_t*>(wrapper_a);
+    NestedCloseFramework nested;
+    nested.Init(&forwarder, wrapper_a);
+    Check(device_a != nullptr &&
+              device_a->ops->initialize(device_a, &nested.ops) == 0,
+          "nested-close initializes A");
+    FakeDevice fake_b;
+    fake_b.Init(CAMERA_DEVICE_API_VERSION_3_5, true);
+    g_recorder.next_device = &fake_b.device.common;
+    g_recorder.next_open_rc = 0;
+    hw_device_t* wrapper_b = nullptr;
+    Check(OpenWrapper(forwarder, &wrapper_b) == 0 && wrapper_b != nullptr &&
+              wrapper_b != wrapper_a,
+          "nested-close opens B");
+    camera3_device_t* device_b =
+        reinterpret_cast<camera3_device_t*>(wrapper_b);
+    Check(device_b != nullptr &&
+              device_b->ops->initialize(device_b, &nested.ops) == 0 &&
+              fake_b.callbacks != nullptr,
+          "nested-close initializes B");
+    nested.vendor_callbacks_b = fake_b.callbacks;
+    camera3_capture_result_t result{};
+    result.result = reinterpret_cast<const camera_metadata_t*>(
+        static_cast<uintptr_t>(0x75));
+    result.partial_result = 1;
+    if (fake_a.callbacks != nullptr && nested.vendor_callbacks_b != nullptr) {
+        fake_a.callbacks->process_capture_result(fake_a.callbacks, &result);
+    }
+    Check(nested.close_a_rc == 0 && nested.a_closing &&
+              nested.open_c_rc == 0 && nested.nested_c != nullptr &&
+              nested.nested_c != wrapper_a && nested.nested_c != wrapper_b,
+          "nested A->B callback close defers A slot while A lease remains active");
+    if (nested.nested_c != nullptr) {
+        Check(nested.nested_c->close(nested.nested_c) == 0,
+              "nested C closes");
+    }
+    if (wrapper_b != nullptr) {
+        Check(wrapper_b->close(wrapper_b) == 0, "nested B closes");
+    }
+    hw_device_t* reused = nullptr;
+    g_recorder.next_device = &fake_a.device.common;
+    g_recorder.next_open_rc = 0;
+    Check(OpenWrapper(forwarder, &reused) == 0 && reused == wrapper_a,
+          "A slot becomes reusable after nested callback chain unwinds");
+    if (reused != nullptr) {
+        reused->close(reused);
+    }
+}
+
 void TestDrainTimeoutDefersSlotReuse() {
     OpenFixture f;
     OpenFixtureDevice(f, CAMERA_DEVICE_API_VERSION_3_5, true);
@@ -663,9 +781,17 @@ void TestDrainTimeoutDefersSlotReuse() {
     std::thread callback_thread([&]() {
         f.fake.callbacks->process_capture_result(f.fake.callbacks, &result);
     });
+    bool callback_entered = false;
     {
         std::unique_lock<std::mutex> lock(blocking.mutex);
-        blocking.cv.wait(lock, [&] { return blocking.entered; });
+        callback_entered = blocking.cv.wait_for(
+            lock, kTestWaitBudget, [&] { return blocking.entered; });
+    }
+    Check(callback_entered, "drain-timeout callback enters within test deadline");
+    if (!callback_entered) {
+        blocking.Release();
+        callback_thread.join();
+        return;
     }
     Check(f.wrapper->close(f.wrapper) == 0 && f.fake.close_calls == 1 &&
               forwarder.live_sessions() == 0,
@@ -750,6 +876,7 @@ int main() {
     TestRetiredCallbacksCannotReachReopenedDevice();
     TestCloseWaitsForDownstreamResult();
     TestReentrantCloseDefersSlotReuse();
+    TestNestedSessionCloseDefersActiveCallback();
     TestDrainTimeoutDefersSlotReuse();
     TestCallbackShimExhaustion();
     if (g_failures != 0) {

@@ -13,12 +13,18 @@ namespace opcamera {
 
 namespace {
 
-class CallbackLease;
-
-thread_local CallbackLease* active_callback = nullptr;
-
 class CallbackLease final {
   public:
+    static bool IsActive(const CallbackShim* shim) noexcept {
+        for (const CallbackLease* current = Active();
+             current != nullptr; current = current->previous_) {
+            if (current->shim_ == shim) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     explicit CallbackLease(CallbackShim* shim) noexcept : shim_(shim) {
         uint32_t value = shim_->gate.load(std::memory_order_seq_cst);
         for (;;) {
@@ -33,8 +39,8 @@ class CallbackLease final {
             }
         }
         admitted_ = true;
-        previous_ = active_callback;
-        active_callback = this;
+        previous_ = Active();
+        Active() = this;
         downstream_ = shim_->downstream.load(std::memory_order_seq_cst);
     }
 
@@ -42,7 +48,7 @@ class CallbackLease final {
         if (!admitted_) {
             return;
         }
-        active_callback = previous_;
+        Active() = previous_;
         const uint32_t old =
             shim_->gate.fetch_sub(1, std::memory_order_seq_cst);
         if ((old & kCallbackDeferred) != 0 &&
@@ -55,10 +61,12 @@ class CallbackLease final {
         return downstream_;
     }
 
-    const CallbackLease* previous() const noexcept { return previous_; }
-    const CallbackShim* shim() const noexcept { return shim_; }
-
   private:
+    static CallbackLease*& Active() noexcept {
+        static thread_local CallbackLease* current = nullptr;
+        return current;
+    }
+
     CallbackLease(const CallbackLease&);
     CallbackLease& operator=(const CallbackLease&);
 
@@ -159,13 +167,7 @@ void ObserveBounded(CallbackShim& shim,
 }  // namespace
 
 bool IsCallbackActiveOnThisThread(const CallbackShim* shim) noexcept {
-    for (const CallbackLease* current = active_callback;
-         current != nullptr; current = current->previous()) {
-        if (current->shim() == shim) {
-            return true;
-        }
-    }
-    return false;
+    return CallbackLease::IsActive(shim);
 }
 
 void ForwardProcessCaptureResult(const camera3_callback_ops_t* callbacks,
