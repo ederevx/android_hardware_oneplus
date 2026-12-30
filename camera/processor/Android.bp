@@ -58,6 +58,9 @@ cc_library_shared {
     compile_multilib: "32",
 
     srcs: [
+        "jni/opcamera_frame_adapter.cpp",
+        "jni/opcamera_frame_engine.cpp",
+        "jni/opcamera_frame_jni.cpp",
         "jni/opcamera_loader.cpp",
         "jni/opcamera_processor_jni.cpp",
     ],
