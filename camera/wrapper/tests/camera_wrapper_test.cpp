@@ -344,14 +344,14 @@ void TestInvalidInitialization(void* invalid_handle) {
 
 void TestDumpClosedConsumer(const char* executable,
                             const std::string& fixture_dir) {
-    for (int mode = 0; mode < 2; ++mode) {
+    for (int mode = 0; mode < 3; ++mode) {
         const pid_t child = ::fork();
         Check(child >= 0, "dump child forks");
         if (child == 0) {
-            const char* mode_text = mode == 0 ? "0" : "1";
+            char mode_text[2] = {static_cast<char>('0' + mode), '\0'};
             char* args[] = {const_cast<char*>(executable),
                             const_cast<char*>("--dump-child"),
-                            const_cast<char*>(mode_text),
+                            mode_text,
                             const_cast<char*>(fixture_dir.c_str()),
                             nullptr};
             ::execv(executable, args);
@@ -363,10 +363,12 @@ void TestDumpClosedConsumer(const char* executable,
         int status = 0;
         Check(::waitpid(child, &status, 0) == child,
               "dump child is reaped");
-        Check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
-              mode == 0
-                  ? "early-closed dump consumer does not terminate provider"
-                  : "blocked dump child leaves no leaked SIGPIPE pending");
+        const char* message = mode == 0
+            ? "early-closed dump consumer does not terminate provider"
+            : mode == 1
+                ? "blocked dump child leaves no leaked SIGPIPE pending"
+                : "pre-existing pending SIGPIPE is preserved and consumed";
+        Check(WIFEXITED(status) && WEXITSTATUS(status) == 0, message);
     }
 }
 
@@ -386,6 +388,16 @@ int RunDumpChild(int mode, const std::string& dir) {
         }
     } else if (::pthread_sigmask(SIG_BLOCK, &pipe_set, nullptr) != 0) {
         return 11;
+    }
+    if (mode == 2) {
+        if (::pthread_kill(::pthread_self(), SIGPIPE) != 0) {
+            return 19;
+        }
+        sigset_t pending;
+        if (::sigpending(&pending) != 0 ||
+            ::sigismember(&pending, SIGPIPE) != 1) {
+            return 20;
+        }
     }
 
     void* wrapper_handle = OpenWrapper(dir + "/libopcamera_hal_dumpling.so");
@@ -435,6 +447,18 @@ int RunDumpChild(int mode, const std::string& dir) {
             ::sigismember(&current, SIGPIPE) != 1) {
             return 18;
         }
+    } else if (mode == 2) {
+        sigset_t pending;
+        if (::sigpending(&pending) != 0 ||
+            ::sigismember(&pending, SIGPIPE) != 1) {
+            return 21;
+        }
+        const timespec zero{0, 0};
+        if (::sigtimedwait(&pipe_set, nullptr, &zero) != SIGPIPE ||
+            ::sigpending(&pending) != 0 ||
+            ::sigismember(&pending, SIGPIPE) != 0) {
+            return 22;
+        }
     }
     out->close(out);
     dlclose(fixture);
@@ -444,7 +468,11 @@ int RunDumpChild(int mode, const std::string& dir) {
 
 int main(int argc, char** argv) {
     if (argc == 4 && std::strcmp(argv[1], "--dump-child") == 0) {
-        return RunDumpChild(argv[2][0] == '1' ? 1 : 0, argv[3]);
+        const int mode = argv[2][0] - '0';
+        if (mode < 0 || mode > 2) {
+            return 2;
+        }
+        return RunDumpChild(mode, argv[3]);
     }
     if (argc != 2) {
         std::printf("usage: %s <fixture-dir>\n", argv[0]);

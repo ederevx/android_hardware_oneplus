@@ -207,7 +207,9 @@ def check_structure(root: Path, failures: list[str]) -> None:
         failures.append("all four callback forwarders must hold a CallbackLease")
     if "in_flight" in callbacks_code:
         failures.append("callback admission must not use detached in_flight accounting")
-    for token in ("thread_local CallbackLease* active_callback",
+    if "thread_local CallbackLease* active_callback" in callbacks_code:
+        failures.append("callback chain state must remain owned by CallbackLease")
+    for token in ("static thread_local CallbackLease* current",
                   "IsCallbackActiveOnThisThread", "ReleaseClosedSlot",
                   "kCallbackClosed", "kCallbackDeferred"):
         if token not in callbacks_code and token not in device_code:
