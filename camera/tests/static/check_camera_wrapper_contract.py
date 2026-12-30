@@ -5,8 +5,12 @@
 
 import argparse
 import hashlib
+import os
 import re
+import shutil
+import struct
 import sys
+import tempfile
 from pathlib import Path
 
 from camera_source_text import strip_comments
@@ -41,6 +45,9 @@ WRAPPER_MODULES = [
 ]
 ALLOWED_SHARED = {"libdl", "liblog"}
 ALLOWED_STATIC = {"libopcamera_hal_forwarder"}
+ALLOWED_ELF_NEEDED = {
+    "liblog.so", "libc++.so", "libc.so", "libm.so", "libdl.so",
+}
 ORIGINALS = {
     "dumpling": (
         "vendor/oneplus/msm8998-common/proprietary/vendor/oneplus5/"
@@ -55,6 +62,10 @@ ORIGINALS = {
         "1e50afa573e28cd398700b3783c8b64d315c08048c45e4c7aebc16f769c91c26",
     ),
 }
+EXPECTED_WRAPPER_NAMES = [
+    "libopcamera_hal_cheeseburger.so",
+    "libopcamera_hal_dumpling.so",
+]
 
 BANNED = [
     ("processing/JNI/Binder linkage",
@@ -69,6 +80,24 @@ BANNED = [
     ("extension enablement",
      r"EXTENSION_MODE_|CameraExtensions|setExtensionMode|enableExtension"),
 ]
+
+ELF_HEADER = struct.Struct("<16sHHIIIIIHHHHHH")
+ELF_SECTION = struct.Struct("<10I")
+ELF_SYMBOL = struct.Struct("<IIIBBH")
+ELF_DYNAMIC = struct.Struct("<II")
+ELF_DYN_SYMTAB = 11
+ELF_DYNAMIC_SECTION = 6
+ELF_STRTAB = 3
+DT_NEEDED = 1
+DT_SONAME = 14
+STB_GLOBAL = 1
+STT_OBJECT = 1
+STV_DEFAULT = 0
+
+
+class ElfError(ValueError):
+    pass
+
 
 def extract_block(text: str, name: str) -> str:
     marker = f'name: "{name}"'
@@ -425,6 +454,222 @@ def check_selectors(root: Path, diagnostic: bool,
                         f"{name} must not be in ONEPLUS5_VARIANT_LIBRARIES")
 
 
+def _cstring(data: bytes, offset: int) -> str:
+    if offset < 0 or offset >= len(data):
+        raise ElfError("string table offset out of range")
+    end = data.find(b"\0", offset)
+    if end < 0:
+        raise ElfError("unterminated string table entry")
+    try:
+        return data[offset:end].decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ElfError("non-UTF-8 string table entry") from error
+
+
+def parse_wrapper_elf(path: Path) -> dict:
+    data = path.read_bytes()
+    if len(data) < 16:
+        raise ElfError("file is too short")
+    if data[:4] != b"\x7fELF":
+        raise ElfError("not an ELF file")
+    if data[4] != 1:
+        raise ElfError("class is not ELF32")
+    if data[5] != 1:
+        raise ElfError("data encoding is not little-endian")
+    if len(data) < 52:
+        raise ElfError("ELF header is truncated")
+    (_, e_type, e_machine, _, _, _, e_shoff, _, _, _, _,
+     e_shentsize, e_shnum, e_shstrndx) = ELF_HEADER.unpack_from(data, 0)
+    if e_type != 3:
+        raise ElfError("type is not DYN")
+    if e_machine != 40:
+        raise ElfError("machine is not ARM")
+    if e_shentsize != 40 or e_shoff == 0 or e_shnum == 0:
+        raise ElfError("section table is missing or invalid")
+    sections = []
+    for index in range(e_shnum):
+        offset = e_shoff + index * e_shentsize
+        if offset + 40 > len(data):
+            raise ElfError("section header is truncated")
+        sections.append(ELF_SECTION.unpack_from(data, offset))
+    if e_shstrndx >= len(sections):
+        raise ElfError("section name table index is invalid")
+    shstr = sections[e_shstrndx]
+    if shstr[4] + shstr[5] > len(data):
+        raise ElfError("section name table is truncated")
+    names = [_cstring(data[shstr[4]:shstr[4] + shstr[5]], sh[0])
+             for sh in sections]
+
+    def section_data(index: int) -> bytes:
+        if index < 0 or index >= len(sections):
+            raise ElfError("section index is invalid")
+        header = sections[index]
+        if header[4] + header[5] > len(data):
+            raise ElfError("section data is truncated")
+        return data[header[4]:header[4] + header[5]]
+
+    def find_section(name: str) -> int | None:
+        return names.index(name) if name in names else None
+
+    dynstr_index = find_section(".dynstr")
+    dynsym_index = find_section(".dynsym")
+    dynamic_index = find_section(".dynamic")
+    if dynsym_index is None or dynamic_index is None:
+        raise ElfError("dynamic symbol or dynamic section is missing")
+    if dynstr_index is None:
+        dynstr_index = sections[dynsym_index][6]
+    if sections[dynstr_index][1] != ELF_STRTAB:
+        raise ElfError("dynamic string table is invalid")
+    dynstr = section_data(dynstr_index)
+
+    dynsym_data = section_data(dynsym_index)
+    entsize = sections[dynsym_index][9] or ELF_SYMBOL.size
+    if entsize != ELF_SYMBOL.size or len(dynsym_data) % entsize != 0:
+        raise ElfError("dynamic symbol table has invalid layout")
+    defined = []
+    for offset in range(0, len(dynsym_data), entsize):
+        st_name, _, _, st_info, st_other, st_shndx = \
+            ELF_SYMBOL.unpack_from(dynsym_data, offset)
+        name = _cstring(dynstr, st_name) if st_name else ""
+        if name and st_shndx != 0:
+            defined.append((
+                name,
+                st_info >> 4,
+                st_other & 3,
+                st_info & 0xf,
+            ))
+
+    dynamic_data = section_data(dynamic_index)
+    dyn_entsize = sections[dynamic_index][9] or ELF_DYNAMIC.size
+    if dyn_entsize != ELF_DYNAMIC.size or len(dynamic_data) % dyn_entsize != 0:
+        raise ElfError("dynamic section has invalid layout")
+    needed = []
+    soname = None
+    for offset in range(0, len(dynamic_data), dyn_entsize):
+        tag, value = ELF_DYNAMIC.unpack_from(dynamic_data, offset)
+        if tag == 0:
+            break
+        if tag == DT_NEEDED:
+            needed.append(_cstring(dynstr, value))
+        elif tag == DT_SONAME:
+            soname = _cstring(dynstr, value)
+    return {
+        "defined": defined,
+        "needed": needed,
+        "soname": soname,
+    }
+
+
+def check_wrapper_elf(path: Path, variant: str,
+                      failures: list[str]) -> None:
+    if not path.is_file():
+        failures.append(f"wrapper ELF missing: {path}")
+        return
+    try:
+        info = parse_wrapper_elf(path)
+    except (ElfError, OSError) as error:
+        failures.append(f"wrapper ELF {path} is invalid: {error}")
+        return
+    expected_soname = f"libopcamera_hal_{variant}.so"
+    if info["soname"] != expected_soname:
+        failures.append(
+            f"wrapper ELF {path} SONAME mismatch: {info['soname']!r}")
+    for needed in info["needed"]:
+        if needed not in ALLOWED_ELF_NEEDED:
+            failures.append(
+                f"wrapper ELF {path} has disallowed NEEDED {needed}")
+    hmi = [entry for entry in info["defined"] if entry[0] == "HMI"]
+    if not hmi:
+        failures.append(f"wrapper ELF {path} does not define HMI")
+    elif len(hmi) != 1:
+        failures.append(f"wrapper ELF {path} has duplicate HMI definitions")
+    else:
+        _, bind, visibility, symbol_type = hmi[0]
+        if bind != STB_GLOBAL or visibility != STV_DEFAULT:
+            failures.append(
+                f"wrapper ELF {path} HMI is not a default-visible global")
+        if symbol_type != STT_OBJECT:
+            failures.append(f"wrapper ELF {path} HMI is not an object")
+    public = [entry[0] for entry in info["defined"]
+              if entry[1] in (STB_GLOBAL, 2)]
+    extras = sorted({name for name in public if name != "HMI"})
+    if extras:
+        failures.append(
+            f"wrapper ELF {path} exports additional public symbols: "
+            + ", ".join(extras))
+    if public.count("HMI") != 1:
+        failures.append(f"wrapper ELF {path} must export only HMI")
+
+
+def check_product_out(product_out: Path, failures: list[str]) -> None:
+    if not product_out.is_dir():
+        failures.append(f"product output {product_out} is missing")
+        return
+    vendor = product_out / "vendor"
+    if not vendor.is_dir():
+        vendor = product_out
+    wrapper_dir = vendor / "lib/hw/opcamera"
+    if not wrapper_dir.is_dir():
+        failures.append(f"installed wrapper directory is missing: {wrapper_dir}")
+        return
+    found = sorted(path.name for path in wrapper_dir.iterdir())
+    if found != EXPECTED_WRAPPER_NAMES:
+        failures.append(
+            "installed hw/opcamera directory entries differ from the two wrappers: "
+            + ", ".join(found))
+    for variant in ("dumpling", "cheeseburger"):
+        wrapper = wrapper_dir / f"libopcamera_hal_{variant}.so"
+        check_wrapper_elf(wrapper, variant, failures)
+        selector = (
+            vendor / f"oneplus/{variant}/lib/hw/camera.msm8998.so"
+        )
+        expected_target = (
+            f"/vendor/lib/hw/opcamera/libopcamera_hal_{variant}.so"
+        )
+        if not selector.is_symlink():
+            failures.append(f"installed selector is not a symlink: {selector}")
+        else:
+            target = os.readlink(selector)
+            if target != expected_target:
+                failures.append(
+                    f"installed selector {selector} points to {target}")
+            relative = (
+                target[len("/vendor/"):]
+                if target.startswith("/vendor/") else target.lstrip("/")
+            )
+            resolved = vendor / relative
+            if not resolved.is_file() or resolved.resolve() != wrapper.resolve():
+                failures.append(
+                    f"installed selector {selector} does not resolve under "
+                    "the product vendor root to its wrapper")
+        original_relative, size, digest = ORIGINALS[variant]
+        original = vendor / f"lib/hw/oneplus/{variant}/camera.msm8998.so"
+        if not original.is_file():
+            failures.append(f"installed original camera module missing: {original}")
+        else:
+            if original.stat().st_size != size:
+                failures.append(f"installed original {variant} size changed")
+            if hashlib.sha256(original.read_bytes()).hexdigest() != digest:
+                failures.append(f"installed original {variant} digest changed")
+    known_originals = {
+        Path(f"lib/hw/oneplus/{variant}/camera.msm8998.so")
+        for variant in ORIGINALS
+    }
+    known_selectors = {
+        Path(f"oneplus/{variant}/lib/hw/camera.msm8998.so")
+        for variant in ORIGINALS
+    }
+    for path in vendor.rglob("camera.msm8998.so"):
+        rel = path.relative_to(vendor)
+        if rel in known_originals:
+            continue
+        if rel in known_selectors:
+            if not path.is_symlink():
+                failures.append(f"installed selector is not a symlink: {path}")
+            continue
+        failures.append(f"duplicate or unexpected installed camera output: {path}")
+
+
 def check_existing_checker(root: Path, failures: list[str]) -> None:
     path = root / EXISTING_CHECKER
     if not path.is_file():
@@ -434,7 +679,9 @@ def check_existing_checker(root: Path, failures: list[str]) -> None:
         failures.append("existing check_camera_contract.py hash changed")
 
 
-def check_contract(root: Path, diagnostic: bool = False) -> list[str]:
+def check_contract(root: Path, diagnostic: bool = False,
+                   product_out: Path | None = None,
+                   wrapper_dir: Path | None = None) -> list[str]:
     failures: list[str] = []
     check_bp(root, failures)
     check_map(root, failures)
@@ -443,6 +690,14 @@ def check_contract(root: Path, diagnostic: bool = False) -> list[str]:
     check_originals(root, failures)
     check_selectors(root, diagnostic, failures)
     check_existing_checker(root, failures)
+    if wrapper_dir is not None:
+        for variant in ("dumpling", "cheeseburger"):
+            check_wrapper_elf(
+                wrapper_dir / f"libopcamera_hal_{variant}.so",
+                variant, failures,
+            )
+    if product_out is not None:
+        check_product_out(product_out, failures)
     return failures
 
 
@@ -450,11 +705,30 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--rom-root", type=Path)
     parser.add_argument("--diagnostic-selection", action="store_true")
+    parser.add_argument("--product-out", type=Path)
+    parser.add_argument("--wrapper-dir", type=Path)
     args = parser.parse_args()
-    if args.rom_root is None:
-        parser.error("--rom-root is required")
-    failures = check_contract(
-        args.rom_root, diagnostic=args.diagnostic_selection)
+    if args.rom_root is None and args.product_out is None and \
+            args.wrapper_dir is None:
+        parser.error("--rom-root, --product-out, or --wrapper-dir is required")
+    failures: list[str] = []
+    if args.rom_root is not None:
+        failures.extend(check_contract(
+            args.rom_root,
+            diagnostic=args.diagnostic_selection,
+            wrapper_dir=args.wrapper_dir,
+        ))
+    else:
+        if args.wrapper_dir is not None:
+            for variant in ("dumpling", "cheeseburger"):
+                check_wrapper_elf(
+                    args.wrapper_dir / f"libopcamera_hal_{variant}.so",
+                    variant, failures,
+                )
+        if args.product_out is not None:
+            check_product_out(args.product_out, failures)
+    if args.product_out is not None and args.rom_root is not None:
+        check_product_out(args.product_out, failures)
     if failures:
         for failure in failures:
             print(f"FAIL {failure}")
