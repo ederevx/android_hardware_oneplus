@@ -13,18 +13,74 @@ namespace opcamera {
 
 namespace {
 
-DeviceSlot* SlotFromCallbacks(const camera3_callback_ops_t* callbacks) noexcept {
+class CallbackLease;
+
+thread_local CallbackLease* active_callback = nullptr;
+
+class CallbackLease final {
+  public:
+    explicit CallbackLease(CallbackShim* shim) noexcept : shim_(shim) {
+        uint32_t value = shim_->gate.load(std::memory_order_seq_cst);
+        for (;;) {
+            if ((value & kCallbackClosed) != 0 ||
+                (value & kCallbackCountMask) == kCallbackCountMask) {
+                return;
+            }
+            if (shim_->gate.compare_exchange_weak(
+                    value, value + 1, std::memory_order_seq_cst,
+                    std::memory_order_seq_cst)) {
+                break;
+            }
+        }
+        admitted_ = true;
+        previous_ = active_callback;
+        active_callback = this;
+        downstream_ = shim_->downstream.load(std::memory_order_seq_cst);
+    }
+
+    ~CallbackLease() noexcept {
+        if (!admitted_) {
+            return;
+        }
+        active_callback = previous_;
+        const uint32_t old =
+            shim_->gate.fetch_sub(1, std::memory_order_seq_cst);
+        if ((old & kCallbackDeferred) != 0 &&
+            (old & kCallbackCountMask) == 1) {
+            ReleaseClosedSlot(shim_);
+        }
+    }
+
+    const camera3_callback_ops_t* downstream() const noexcept {
+        return downstream_;
+    }
+
+    const CallbackLease* previous() const noexcept { return previous_; }
+    const CallbackShim* shim() const noexcept { return shim_; }
+
+  private:
+    CallbackLease(const CallbackLease&);
+    CallbackLease& operator=(const CallbackLease&);
+
+    CallbackShim* shim_;
+    CallbackLease* previous_ = nullptr;
+    const camera3_callback_ops_t* downstream_ = nullptr;
+    bool admitted_ = false;
+};
+
+CallbackShim* CallbackShimFromOps(
+    const camera3_callback_ops_t* callbacks) noexcept {
     if (callbacks == nullptr) {
         return nullptr;
     }
-    const CallbackShim* shim = reinterpret_cast<const CallbackShim*>(callbacks);
-    return shim->owner;
+    return reinterpret_cast<CallbackShim*>(
+        const_cast<camera3_callback_ops_t*>(callbacks));
 }
 
-void ObserveBounded(DeviceSlot& slot,
+void ObserveBounded(CallbackShim& shim,
                     const camera3_capture_result_t* result) noexcept {
     OutputAccounting* accounting =
-        slot.forwarder != nullptr ? slot.forwarder->accounting : nullptr;
+        shim.forwarder != nullptr ? shim.forwarder->accounting : nullptr;
     if (accounting == nullptr) {
         return;
     }
@@ -33,11 +89,11 @@ void ObserveBounded(DeviceSlot& slot,
         return;
     }
     const uint32_t stream_count =
-        slot.stream_count.load(std::memory_order_acquire);
+        shim.stream_count.load(std::memory_order_acquire);
     const bool overflow =
-        slot.stream_overflow.load(std::memory_order_acquire);
+        shim.stream_overflow.load(std::memory_order_acquire);
     const bool has_input_stream =
-        slot.has_input_stream.load(std::memory_order_acquire);
+        shim.has_input_stream.load(std::memory_order_acquire);
     const uint32_t num_outputs = result->num_output_buffers;
     const bool has_metadata = result->result != nullptr;
     const bool has_input = result->input_buffer != nullptr;
@@ -72,10 +128,10 @@ void ObserveBounded(DeviceSlot& slot,
             bool found = false;
             for (uint32_t j = 0; j < stream_count; ++j) {
                 const camera3_stream_t* stream =
-                    slot.streams[j].stream.load(std::memory_order_relaxed);
+                    shim.streams[j].stream.load(std::memory_order_relaxed);
                 if (stream != nullptr && stream == buffer.stream) {
                     matched_formats[i] =
-                        slot.streams[j].format.load(std::memory_order_relaxed);
+                        shim.streams[j].format.load(std::memory_order_relaxed);
                     found = true;
                     break;
                 }
@@ -102,35 +158,44 @@ void ObserveBounded(DeviceSlot& slot,
 
 }  // namespace
 
+bool IsCallbackActiveOnThisThread(const CallbackShim* shim) noexcept {
+    for (const CallbackLease* current = active_callback;
+         current != nullptr; current = current->previous()) {
+        if (current->shim() == shim) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ForwardProcessCaptureResult(const camera3_callback_ops_t* callbacks,
                                  const camera3_capture_result_t* result) noexcept {
-    DeviceSlot* slot = SlotFromCallbacks(callbacks);
-    if (slot == nullptr) {
+    CallbackShim* shim = CallbackShimFromOps(callbacks);
+    if (shim == nullptr) {
         return;
     }
-    slot->in_flight.fetch_add(1, std::memory_order_acquire);
-    const camera3_callback_ops_t* downstream =
-        slot->downstream.load(std::memory_order_acquire);
-    ObserveBounded(*slot, result);
-    slot->in_flight.fetch_sub(1, std::memory_order_release);
-    if (downstream != nullptr && downstream->process_capture_result != nullptr) {
-        downstream->process_capture_result(downstream, result);
+    CallbackLease lease(shim);
+    const camera3_callback_ops_t* downstream = lease.downstream();
+    if (downstream == nullptr ||
+        downstream->process_capture_result == nullptr) {
+        return;
     }
+    ObserveBounded(*shim, result);
+    downstream->process_capture_result(downstream, result);
 }
 
 void ForwardNotify(const camera3_callback_ops_t* callbacks,
                    const camera3_notify_msg_t* msg) noexcept {
-    DeviceSlot* slot = SlotFromCallbacks(callbacks);
-    if (slot == nullptr) {
+    CallbackShim* shim = CallbackShimFromOps(callbacks);
+    if (shim == nullptr) {
         return;
     }
-    slot->in_flight.fetch_add(1, std::memory_order_acquire);
-    const camera3_callback_ops_t* downstream =
-        slot->downstream.load(std::memory_order_acquire);
-    slot->in_flight.fetch_sub(1, std::memory_order_release);
-    if (downstream != nullptr && downstream->notify != nullptr) {
-        downstream->notify(downstream, msg);
+    CallbackLease lease(shim);
+    const camera3_callback_ops_t* downstream = lease.downstream();
+    if (downstream == nullptr || downstream->notify == nullptr) {
+        return;
     }
+    downstream->notify(downstream, msg);
 }
 
 camera3_buffer_request_status_t ForwardRequestStreamBuffers(
@@ -139,39 +204,39 @@ camera3_buffer_request_status_t ForwardRequestStreamBuffers(
     const camera3_buffer_request_t* buffer_reqs,
     uint32_t* num_returned_buf_reqs,
     camera3_stream_buffer_ret_t* returned_buf_reqs) noexcept {
-    DeviceSlot* slot = SlotFromCallbacks(callbacks);
-    if (slot == nullptr) {
+    CallbackShim* shim = CallbackShimFromOps(callbacks);
+    if (shim == nullptr) {
         return CAMERA3_BUF_REQ_FAILED_ILLEGAL_ARGUMENTS;
     }
-    slot->in_flight.fetch_add(1, std::memory_order_acquire);
-    const camera3_callback_ops_t* downstream =
-        slot->downstream.load(std::memory_order_acquire);
-    slot->in_flight.fetch_sub(1, std::memory_order_release);
-    if (downstream != nullptr &&
-        downstream->request_stream_buffers != nullptr) {
-        return downstream->request_stream_buffers(
-            downstream, num_buffer_reqs, buffer_reqs,
-            num_returned_buf_reqs, returned_buf_reqs);
+    CallbackLease lease(shim);
+    const camera3_callback_ops_t* downstream = lease.downstream();
+    if (downstream == nullptr ||
+        downstream->request_stream_buffers == nullptr) {
+        if (num_returned_buf_reqs != nullptr) {
+            *num_returned_buf_reqs = 0;
+        }
+        return CAMERA3_BUF_REQ_FAILED_UNKNOWN;
     }
-    return CAMERA3_BUF_REQ_FAILED_UNKNOWN;
+    return downstream->request_stream_buffers(
+        downstream, num_buffer_reqs, buffer_reqs,
+        num_returned_buf_reqs, returned_buf_reqs);
 }
 
 void ForwardReturnStreamBuffers(
     const camera3_callback_ops_t* callbacks,
     uint32_t num_buffers,
     const camera3_stream_buffer_t* const* buffers) noexcept {
-    DeviceSlot* slot = SlotFromCallbacks(callbacks);
-    if (slot == nullptr) {
+    CallbackShim* shim = CallbackShimFromOps(callbacks);
+    if (shim == nullptr) {
         return;
     }
-    slot->in_flight.fetch_add(1, std::memory_order_acquire);
-    const camera3_callback_ops_t* downstream =
-        slot->downstream.load(std::memory_order_acquire);
-    slot->in_flight.fetch_sub(1, std::memory_order_release);
-    if (downstream != nullptr &&
-        downstream->return_stream_buffers != nullptr) {
-        downstream->return_stream_buffers(downstream, num_buffers, buffers);
+    CallbackLease lease(shim);
+    const camera3_callback_ops_t* downstream = lease.downstream();
+    if (downstream == nullptr ||
+        downstream->return_stream_buffers == nullptr) {
+        return;
     }
+    downstream->return_stream_buffers(downstream, num_buffers, buffers);
 }
 
 }  // namespace opcamera

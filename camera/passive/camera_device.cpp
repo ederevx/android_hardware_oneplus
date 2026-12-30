@@ -7,11 +7,16 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
+#include <time.h>
 
 namespace opcamera {
 
 namespace {
+
+// Bounds wrapper close waiting for a stalled callback without blocking camera availability.
+constexpr std::chrono::milliseconds kCallbackDrainBudget{100};
 
 DeviceSlot* SlotFromDevice(const camera3_device_t* device) noexcept {
     return reinterpret_cast<DeviceSlot*>(const_cast<camera3_device_t*>(device));
@@ -20,35 +25,35 @@ DeviceSlot* SlotFromDevice(const camera3_device_t* device) noexcept {
 int InitializeTrampoline(const camera3_device_t* device,
                          const camera3_callback_ops_t* callback_ops) noexcept {
     DeviceSlot* slot = SlotFromDevice(device);
-    if (slot == nullptr || slot->vendor == nullptr ||
+    CallbackShim* shim = slot != nullptr ? slot->callbacks : nullptr;
+    if (slot == nullptr || shim == nullptr || slot->vendor == nullptr ||
         slot->vendor->ops == nullptr ||
         slot->vendor->ops->initialize == nullptr) {
         return -EINVAL;
     }
     if (callback_ops == nullptr) {
-        slot->downstream.store(nullptr, std::memory_order_release);
+        shim->downstream.store(nullptr, std::memory_order_seq_cst);
         return slot->vendor->ops->initialize(slot->vendor, nullptr);
     }
-    slot->callbacks.owner = slot;
-    slot->callbacks.ops.process_capture_result = &ForwardProcessCaptureResult;
-    slot->callbacks.ops.notify = &ForwardNotify;
-    slot->callbacks.ops.request_stream_buffers =
+    shim->ops.process_capture_result = &ForwardProcessCaptureResult;
+    shim->ops.notify = &ForwardNotify;
+    shim->ops.request_stream_buffers =
         callback_ops->request_stream_buffers != nullptr
             ? &ForwardRequestStreamBuffers
             : nullptr;
-    slot->callbacks.ops.return_stream_buffers =
+    shim->ops.return_stream_buffers =
         callback_ops->return_stream_buffers != nullptr
             ? &ForwardReturnStreamBuffers
             : nullptr;
-    slot->downstream.store(callback_ops, std::memory_order_release);
-    return slot->vendor->ops->initialize(slot->vendor,
-                                         &slot->callbacks.ops);
+    shim->downstream.store(callback_ops, std::memory_order_seq_cst);
+    return slot->vendor->ops->initialize(slot->vendor, &shim->ops);
 }
 
 int ConfigureStreamsTrampoline(const camera3_device_t* device,
                                camera3_stream_configuration_t* stream_list) noexcept {
     DeviceSlot* slot = SlotFromDevice(device);
-    if (slot == nullptr || slot->vendor == nullptr ||
+    CallbackShim* shim = slot != nullptr ? slot->callbacks : nullptr;
+    if (slot == nullptr || shim == nullptr || slot->vendor == nullptr ||
         slot->vendor->ops == nullptr ||
         slot->vendor->ops->configure_streams == nullptr) {
         return -EINVAL;
@@ -68,29 +73,29 @@ int ConfigureStreamsTrampoline(const camera3_device_t* device,
     for (uint32_t i = 0; i < stored; ++i) {
         const camera3_stream_t* stream =
             (streams != nullptr) ? streams[i] : nullptr;
-        slot->streams[i].stream.store(stream, std::memory_order_relaxed);
+        shim->streams[i].stream.store(stream, std::memory_order_relaxed);
         if (stream != nullptr) {
-            slot->streams[i].format.store(stream->format,
+            shim->streams[i].format.store(stream->format,
                                           std::memory_order_relaxed);
-            slot->streams[i].stream_type.store(stream->stream_type,
+            shim->streams[i].stream_type.store(stream->stream_type,
                                                std::memory_order_relaxed);
             if (stream->stream_type == CAMERA3_STREAM_INPUT ||
                 stream->stream_type == CAMERA3_STREAM_BIDIRECTIONAL) {
                 has_input = true;
             }
         } else {
-            slot->streams[i].format.store(0, std::memory_order_relaxed);
-            slot->streams[i].stream_type.store(0, std::memory_order_relaxed);
+            shim->streams[i].format.store(0, std::memory_order_relaxed);
+            shim->streams[i].stream_type.store(0, std::memory_order_relaxed);
         }
     }
-    slot->stream_overflow.store(num_streams > kMaxStreams,
+    shim->stream_overflow.store(num_streams > kMaxStreams,
                                 std::memory_order_relaxed);
-    if (num_streams > kMaxStreams && slot->forwarder != nullptr) {
-        slot->forwarder->stream_config_overflow.fetch_add(
+    if (num_streams > kMaxStreams && shim->forwarder != nullptr) {
+        shim->forwarder->stream_config_overflow.fetch_add(
             1, std::memory_order_relaxed);
     }
-    slot->has_input_stream.store(has_input, std::memory_order_relaxed);
-    slot->stream_count.store(stored, std::memory_order_release);
+    shim->has_input_stream.store(has_input, std::memory_order_relaxed);
+    shim->stream_count.store(stored, std::memory_order_release);
     return rc;
 }
 
@@ -207,32 +212,109 @@ int IsReconfigurationRequiredTrampoline(
         slot->vendor, old_session_params, new_session_params);
 }
 
+CallbackShim* ReserveCallbackShim(ForwarderState& state) noexcept {
+    uint32_t index = state.next_shim.load(std::memory_order_relaxed);
+    while (index < static_cast<uint32_t>(kMaxCallbackShims)) {
+        if (state.next_shim.compare_exchange_weak(
+                index, index + 1, std::memory_order_relaxed,
+                std::memory_order_relaxed)) {
+            return &state.shims[index];
+        }
+    }
+    return nullptr;
+}
+
+void DeferClosedSlot(CallbackShim* shim) noexcept {
+    const uint32_t old =
+        shim->gate.fetch_or(kCallbackDeferred, std::memory_order_seq_cst);
+    if ((old & kCallbackCountMask) == 0) {
+        ReleaseClosedSlot(shim);
+    }
+}
+
+bool DrainCallbacks(ForwarderState* forwarder, CallbackShim* shim) noexcept {
+#if defined(OPCAMERA_HOST_TEST)
+    const std::chrono::milliseconds budget(
+        forwarder != nullptr ? forwarder->drain_budget_ms : 100);
+#else
+    const std::chrono::milliseconds budget = kCallbackDrainBudget;
+#endif
+    bool hook_ran = false;
+    std::chrono::steady_clock::time_point deadline{};
+    for (;;) {
+        if ((shim->gate.load(std::memory_order_seq_cst) &
+             kCallbackCountMask) == 0) {
+            return true;
+        }
+        if (!hook_ran) {
+            hook_ran = true;
+#if defined(OPCAMERA_HOST_TEST)
+            if (forwarder != nullptr && forwarder->on_drain_wait != nullptr) {
+                forwarder->on_drain_wait(forwarder->drain_context);
+            }
+#endif
+            deadline = std::chrono::steady_clock::now() + budget;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        const timespec pause{0, 1000000};
+        ::nanosleep(&pause, nullptr);
+    }
+}
+
 int WrapperClose(hw_device_t* hw_device) noexcept {
     if (hw_device == nullptr) {
         return -EINVAL;
     }
     DeviceSlot* slot = reinterpret_cast<DeviceSlot*>(hw_device);
+    uint8_t expected = static_cast<uint8_t>(SlotState::Live);
+    if (!slot->state.compare_exchange_strong(
+            expected, static_cast<uint8_t>(SlotState::Closing),
+            std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return -EBUSY;
+    }
+    CallbackShim* shim = slot->callbacks;
     camera3_device_t* vendor = slot->vendor;
     int rc = -ENOSYS;
     if (vendor != nullptr && vendor->common.close != nullptr) {
         rc = vendor->common.close(&vendor->common);
     }
-    if (slot->in_flight.load(std::memory_order_acquire) == 0) {
-        slot->downstream.store(nullptr, std::memory_order_release);
-        slot->stream_count.store(0, std::memory_order_release);
-        slot->stream_overflow.store(false, std::memory_order_relaxed);
-        slot->has_input_stream.store(false, std::memory_order_relaxed);
-        slot->vendor = nullptr;
-        slot->state.store(static_cast<uint8_t>(SlotState::Free),
-                          std::memory_order_release);
+    if (shim != nullptr) {
+        shim->gate.fetch_or(kCallbackClosed, std::memory_order_seq_cst);
+        shim->downstream.exchange(nullptr, std::memory_order_seq_cst);
+        if (IsCallbackActiveOnThisThread(shim)) {
+            DeferClosedSlot(shim);
+        } else if (DrainCallbacks(slot->forwarder, shim)) {
+            ReleaseClosedSlot(shim);
+        } else {
+            DeferClosedSlot(shim);
+        }
     } else {
-        slot->state.store(static_cast<uint8_t>(SlotState::Poisoned),
+        slot->vendor = nullptr;
+        slot->forwarder = nullptr;
+        slot->state.store(static_cast<uint8_t>(SlotState::Free),
                           std::memory_order_release);
     }
     return rc;
 }
 
 }  // namespace
+
+void ReleaseClosedSlot(CallbackShim* shim) noexcept {
+    if (shim == nullptr) {
+        return;
+    }
+    DeviceSlot* slot = shim->owner;
+    if (slot == nullptr) {
+        return;
+    }
+    slot->vendor = nullptr;
+    slot->callbacks = nullptr;
+    slot->forwarder = nullptr;
+    slot->state.store(static_cast<uint8_t>(SlotState::Free),
+                      std::memory_order_release);
+}
 
 bool IsWrappableDevice(const hw_device_t* device,
                        ForwarderState* state) noexcept {
@@ -289,16 +371,26 @@ hw_device_t* MaybeWrapOpenedDevice(ForwarderState* state,
                           std::memory_order_release);
         return nullptr;
     }
+    CallbackShim* shim = ReserveCallbackShim(*state);
+    if (shim == nullptr) {
+        slot->state.store(static_cast<uint8_t>(SlotState::Free),
+                          std::memory_order_release);
+        state->session_capacity_passthroughs.fetch_add(
+            1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    slot->callbacks = shim;
     slot->vendor = vendor;
     slot->forwarder = state;
-    slot->downstream.store(nullptr, std::memory_order_relaxed);
-    slot->stream_count.store(0, std::memory_order_relaxed);
-    slot->stream_overflow.store(false, std::memory_order_relaxed);
-    slot->has_input_stream.store(false, std::memory_order_relaxed);
-    slot->in_flight.store(0, std::memory_order_relaxed);
-    slot->callbacks.owner = slot;
-    slot->callbacks.ops = {};
-    for (StreamEntry& entry : slot->streams) {
+    shim->owner = slot;
+    shim->forwarder = state;
+    shim->downstream.store(nullptr, std::memory_order_relaxed);
+    shim->gate.store(0, std::memory_order_relaxed);
+    shim->stream_count.store(0, std::memory_order_relaxed);
+    shim->stream_overflow.store(false, std::memory_order_relaxed);
+    shim->has_input_stream.store(false, std::memory_order_relaxed);
+    shim->ops = {};
+    for (StreamEntry& entry : shim->streams) {
         entry.stream.store(nullptr, std::memory_order_relaxed);
         entry.format.store(0, std::memory_order_relaxed);
         entry.stream_type.store(0, std::memory_order_relaxed);
