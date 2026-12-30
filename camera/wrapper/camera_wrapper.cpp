@@ -9,6 +9,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <new>
+#include <pthread.h>
+#include <signal.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <hardware/camera.h>
@@ -83,6 +86,54 @@ int PublicOpen(const hw_module_t* module, const char* id,
 int PublicOpenLegacy(const hw_module_t* module, const char* id,
                      uint32_t version, hw_device_t** device) noexcept;
 
+void WriteCoverageLine(int fd, const char* line, size_t count) noexcept {
+    const int saved_errno = errno;
+    sigset_t pipe_set;
+    sigset_t previous;
+    if (::sigemptyset(&pipe_set) != 0 ||
+        ::sigaddset(&pipe_set, SIGPIPE) != 0 ||
+        ::pthread_sigmask(SIG_BLOCK, &pipe_set, &previous) != 0) {
+        errno = saved_errno;
+        return;
+    }
+    const int was_blocked = ::sigismember(&previous, SIGPIPE);
+    if (was_blocked >= 0) {
+        sigset_t pending;
+        if (::sigpending(&pending) == 0 &&
+            ::sigismember(&pending, SIGPIPE) == 0) {
+            size_t offset = 0;
+            unsigned int interruptions = 0;
+            constexpr unsigned int kMaxInterruptions = 3;
+            while (offset < count) {
+                const ssize_t written =
+                    ::write(fd, line + offset, count - offset);
+                if (written > 0) {
+                    offset += static_cast<size_t>(written);
+                    continue;
+                }
+                if (written < 0 && errno == EINTR &&
+                    interruptions < kMaxInterruptions) {
+                    ++interruptions;
+                    continue;
+                }
+                if (written < 0 && errno == EPIPE) {
+                    const timespec zero{0, 0};
+                    int signal_number;
+                    do {
+                        signal_number =
+                            ::sigtimedwait(&pipe_set, nullptr, &zero);
+                    } while (signal_number < 0 && errno == EINTR);
+                }
+                break;
+            }
+        }
+    }
+    if (was_blocked != 1) {
+        ::pthread_sigmask(SIG_UNBLOCK, &pipe_set, nullptr);
+    }
+    errno = saved_errno;
+}
+
 void AppendCoverageDump(int fd,
                         const opcamera::DumpSnapshot& snapshot,
                         void*) noexcept {
@@ -112,23 +163,7 @@ void AppendCoverageDump(int fd,
     const size_t count = static_cast<size_t>(length) < sizeof(line)
                              ? static_cast<size_t>(length)
                              : sizeof(line) - 1;
-    size_t offset = 0;
-    unsigned int interruptions = 0;
-    // Deliberate diagnostic retry budget for EINTR before giving up.
-    constexpr unsigned int kMaxInterruptions = 3;
-    while (offset < count) {
-        const ssize_t written = ::write(fd, line + offset, count - offset);
-        if (written > 0) {
-            offset += static_cast<size_t>(written);
-            continue;
-        }
-        if (written < 0 && errno == EINTR &&
-            interruptions < kMaxInterruptions) {
-            ++interruptions;
-            continue;
-        }
-        break;
-    }
+    WriteCoverageLine(fd, line, count);
 }
 
 __attribute__((constructor))

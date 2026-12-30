@@ -22,6 +22,7 @@ int g_configure_calls = 0;
 int g_process_calls = 0;
 int g_close_calls = 0;
 int g_dump_calls = 0;
+bool g_skip_dump_write = false;
 camera3_stream_configuration_t* g_last_config = nullptr;
 camera3_capture_request_t* g_last_request = nullptr;
 // Kept static so callback assertions can inspect the result after dispatch.
@@ -92,7 +93,7 @@ void DevVendorTagOps(const camera3_device_t*, vendor_tag_query_ops_t*) {}
 
 void DevDump(const camera3_device_t*, int fd) {
     ++g_dump_calls;
-    if (fd >= 0) {
+    if (fd >= 0 && !g_skip_dump_write) {
         const char marker[] = "VENDOR_DUMP\n";
         const ssize_t ignored = ::write(fd, marker, sizeof(marker) - 1);
         (void)ignored;
@@ -133,6 +134,11 @@ int WrapperFixtureCloseCalls() { return g_close_calls; }
 
 __attribute__((visibility("default")))
 int WrapperFixtureDumpCalls() { return g_dump_calls; }
+
+__attribute__((visibility("default")))
+void WrapperFixtureSetSkipDumpWrite(int enabled) {
+    g_skip_dump_write = enabled != 0;
+}
 
 __attribute__((visibility("default")))
 camera3_stream_configuration_t* WrapperFixtureLastConfig() {
@@ -182,6 +188,7 @@ int FixtureOpenLegacy(const hw_module_t* module, const char*,
 
 __attribute__((constructor))
 void InitializeWrapperFixture() {
+    g_skip_dump_write = false;
     g_ops = {};
     g_ops.initialize = &DevInitialize;
     g_ops.configure_streams = &DevConfigure;
