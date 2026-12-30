@@ -344,7 +344,7 @@ void TestInvalidInitialization(void* invalid_handle) {
 
 void TestDumpClosedConsumer(const char* executable,
                             const std::string& fixture_dir) {
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 6; ++mode) {
         const pid_t child = ::fork();
         Check(child >= 0, "dump child forks");
         if (child == 0) {
@@ -364,10 +364,18 @@ void TestDumpClosedConsumer(const char* executable,
         Check(::waitpid(child, &status, 0) == child,
               "dump child is reaped");
         const char* message = mode == 0
-            ? "early-closed dump consumer does not terminate provider"
+            ? "early-closed observer-only dump does not terminate provider"
             : mode == 1
-                ? "blocked dump child leaves no leaked SIGPIPE pending"
-                : "pre-existing pending SIGPIPE is preserved and consumed";
+                ? "blocked observer-only dump leaves no leaked SIGPIPE pending"
+                : mode == 2
+                    ? "pre-existing pending SIGPIPE is preserved and consumed by observer-only dump"
+                    : mode == 3
+                        ? "full dump with vendor write survives early-closed consumer"
+                        : mode == 4
+                            ? "full dump with vendor write leaves no leaked pending SIGPIPE"
+                            : "full dump with vendor write preserves pre-existing pending SIGPIPE";
+        Check(!(WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE),
+              "dump child does not terminate with SIGPIPE");
         Check(WIFEXITED(status) && WEXITSTATUS(status) == 0, message);
     }
 }
@@ -382,14 +390,16 @@ int RunDumpChild(int mode, const std::string& dir) {
     sigset_t pipe_set;
     ::sigemptyset(&pipe_set);
     ::sigaddset(&pipe_set, SIGPIPE);
-    if (mode == 0) {
+    const int signal_case = mode % 3;
+    const bool vendor_write = mode >= 3;
+    if (signal_case == 0) {
         if (::pthread_sigmask(SIG_UNBLOCK, &pipe_set, nullptr) != 0) {
             return 11;
         }
     } else if (::pthread_sigmask(SIG_BLOCK, &pipe_set, nullptr) != 0) {
         return 11;
     }
-    if (mode == 2) {
+    if (signal_case == 2) {
         if (::pthread_kill(::pthread_self(), SIGPIPE) != 0) {
             return 19;
         }
@@ -424,10 +434,15 @@ int RunDumpChild(int mode, const std::string& dir) {
     auto dump_calls = fixture != nullptr
         ? reinterpret_cast<ControlInt>(dlsym(fixture, "WrapperFixtureDumpCalls"))
         : nullptr;
-    if (fixture == nullptr || set_skip == nullptr || dump_calls == nullptr) {
+    auto dump_write_calls = fixture != nullptr
+        ? reinterpret_cast<ControlInt>(
+              dlsym(fixture, "WrapperFixtureDumpWriteCalls"))
+        : nullptr;
+    if (fixture == nullptr || set_skip == nullptr || dump_calls == nullptr ||
+        dump_write_calls == nullptr) {
         return 15;
     }
-    set_skip(1);
+    set_skip(vendor_write ? 0 : 1);
     int fds[2] = {-1, -1};
     if (::pipe(fds) != 0) {
         return 16;
@@ -435,29 +450,27 @@ int RunDumpChild(int mode, const std::string& dir) {
     ::close(fds[0]);
     device->ops->dump(device, fds[1]);
     ::close(fds[1]);
-    if (dump_calls() != 1) {
+    if (dump_calls() != 1 ||
+        dump_write_calls() != (vendor_write ? 1 : 0)) {
         return 17;
     }
-    if (mode == 1) {
-        sigset_t pending;
-        sigset_t current;
-        if (::sigpending(&pending) != 0 ||
-            ::sigismember(&pending, SIGPIPE) != 0 ||
-            ::pthread_sigmask(SIG_BLOCK, &pipe_set, &current) != 0 ||
-            ::sigismember(&current, SIGPIPE) != 1) {
-            return 18;
-        }
-    } else if (mode == 2) {
-        sigset_t pending;
-        if (::sigpending(&pending) != 0 ||
-            ::sigismember(&pending, SIGPIPE) != 1) {
-            return 21;
-        }
+    sigset_t pending;
+    sigset_t current;
+    sigset_t empty;
+    ::sigemptyset(&empty);
+    const bool pending_expected = signal_case == 2;
+    if (::sigpending(&pending) != 0 ||
+        ::sigismember(&pending, SIGPIPE) != (pending_expected ? 1 : 0) ||
+        ::pthread_sigmask(SIG_BLOCK, &empty, &current) != 0 ||
+        ::sigismember(&current, SIGPIPE) != (signal_case == 0 ? 0 : 1)) {
+        return 24 + signal_case;
+    }
+    if (signal_case == 2) {
         const timespec zero{0, 0};
         if (::sigtimedwait(&pipe_set, nullptr, &zero) != SIGPIPE ||
             ::sigpending(&pending) != 0 ||
             ::sigismember(&pending, SIGPIPE) != 0) {
-            return 22;
+            return 27;
         }
     }
     out->close(out);
@@ -469,7 +482,7 @@ int RunDumpChild(int mode, const std::string& dir) {
 int main(int argc, char** argv) {
     if (argc == 4 && std::strcmp(argv[1], "--dump-child") == 0) {
         const int mode = argv[2][0] - '0';
-        if (mode < 0 || mode > 2) {
+        if (mode < 0 || mode > 5) {
             return 2;
         }
         return RunDumpChild(mode, argv[3]);

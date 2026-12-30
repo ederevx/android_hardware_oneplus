@@ -56,6 +56,10 @@ BANNED = [
      r"libopcamera_native_modules|\bdo_|\binit_op_"),
 ]
 BANNED_HAL_PATH = re.compile(r"/vendor/lib/hw|\blib/hw\b|camera\.msm8998|camera\.[a-z0-9_]+")
+PROCESS_SIGNAL_POLICY = re.compile(
+    r"\b(?:signal|sigaction|sigprocmask|pthread_kill|raise|kill|sigqueue|"
+    r"sigwait|sigwaitinfo)\s*\("
+)
 
 
 def extract_module_block(text: str, name: str) -> str:
@@ -152,6 +156,16 @@ def check_product_selection(root: Path, failures: list[str]) -> None:
                     failures.append(f"{path.relative_to(root)} references unselected module {name}")
 
 
+def brace_depth(text: str, index: int) -> int:
+    depth = 0
+    for char in text[:index]:
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+    return depth
+
+
 def check_sources(root: Path, failures: list[str]) -> None:
     passive_root = root / PASSIVE_DIR
     production_files = [
@@ -168,6 +182,10 @@ def check_sources(root: Path, failures: list[str]) -> None:
         for label, pattern in BANNED:
             if re.search(pattern, code):
                 failures.append(f"{relative} contains banned {label} construct")
+        if PROCESS_SIGNAL_POLICY.search(code):
+            failures.append(
+                f"{relative} contains process-wide or external signal policy"
+            )
     bp_text = (root / PASSIVE_BP).read_text(encoding="utf-8")
     if BANNED_HAL_PATH.search(strip_comments(bp_text)):
         failures.append("passive Android.bp contains a public HAL path or module name")
@@ -220,6 +238,44 @@ def check_structure(root: Path, failures: list[str]) -> None:
         failures.append("callback retirement must follow vendor close")
     if "ReserveCallbackShim" not in device_code:
         failures.append("wrapped sessions must reserve a fresh CallbackShim")
+    if "SIG_SETMASK" in device_code:
+        failures.append("dump SIGPIPE guard must not restore the full signal mask")
+    dump_index = device_code.find("void DumpTrampoline(")
+    guard_index = device_code.find(
+        "DumpSigpipeGuard sigpipe_guard;", dump_index
+    )
+    vendor_dump_index = device_code.find(
+        "slot->vendor->ops->dump(slot->vendor, fd);", dump_index
+    )
+    observer_index = device_code.find(
+        "forwarder->dump_observer(fd, snapshot, forwarder->dump_context);",
+        dump_index,
+    )
+    if (dump_index < 0 or guard_index < 0 or vendor_dump_index < 0 or
+            observer_index < 0 or not (
+                guard_index < vendor_dump_index < observer_index)):
+        failures.append(
+            "DumpTrampoline must guard vendor dump and observer with DumpSigpipeGuard"
+        )
+    else:
+        dump_open = device_code.find("{", dump_index)
+        if (dump_open < 0 or
+                brace_depth(device_code, guard_index) !=
+                brace_depth(device_code, dump_open + 1)):
+            failures.append(
+                "DumpSigpipeGuard must be declared at DumpTrampoline top level"
+            )
+    guard_class_index = device_code.find("class DumpSigpipeGuard")
+    guard_class_end = device_code.find("\n};", guard_class_index)
+    if guard_class_index < 0 or guard_class_end < 0:
+        failures.append("DumpSigpipeGuard implementation is missing")
+    else:
+        guard_code = device_code[guard_class_index:guard_class_end]
+        for token in ("pthread_sigmask(SIG_BLOCK", "sigpending(",
+                      "sigtimedwait(", "pthread_sigmask(SIG_UNBLOCK",
+                      "was_blocked_", "was_pending_"):
+            if token not in guard_code:
+                failures.append(f"DumpSigpipeGuard missing {token}")
     for op in DEVICE_OPS:
         condition = rf"vendor_ops->{op}\s*!=\s*nullptr"
         pattern = (
@@ -451,6 +507,14 @@ def run_self_test() -> int:
             lambda t: replace_file(
                 t, "hardware/oneplus/camera/passive/camera_callbacks.cpp",
                 "    CallbackLease lease(shim);\n",
+                "",
+            ),
+        )
+        mutation_case(
+            "rejects full dump without SIGPIPE guard",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    DumpSigpipeGuard sigpipe_guard;\n",
                 "",
             ),
         )

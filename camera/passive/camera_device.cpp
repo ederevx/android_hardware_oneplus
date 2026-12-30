@@ -9,6 +9,8 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <pthread.h>
+#include <signal.h>
 #include <time.h>
 
 namespace opcamera {
@@ -146,11 +148,83 @@ void GetMetadataVendorTagOpsTrampoline(const camera3_device_t* device,
     slot->vendor->ops->get_metadata_vendor_tag_ops(slot->vendor, ops);
 }
 
+class DumpSigpipeGuard {
+  public:
+    DumpSigpipeGuard() noexcept {
+        const int saved_errno = errno;
+        sigset_t pipe_set;
+        if (BuildPipeSet(pipe_set)) {
+            sigset_t previous;
+            if (::pthread_sigmask(SIG_BLOCK, &pipe_set, &previous) == 0) {
+                installed_ = true;
+                was_blocked_ = ::sigismember(&previous, SIGPIPE) == 1;
+                sigset_t pending;
+                was_pending_ = ::sigpending(&pending) != 0 ||
+                               ::sigismember(&pending, SIGPIPE) == 1;
+            }
+        }
+        errno = saved_errno;
+    }
+
+    ~DumpSigpipeGuard() noexcept {
+        const int saved_errno = errno;
+        if (installed_) {
+            if (!was_pending_) {
+                ConsumePending();
+            }
+            if (!was_blocked_) {
+                sigset_t pending;
+                const bool still_pending =
+                    ::sigpending(&pending) != 0 ||
+                    ::sigismember(&pending, SIGPIPE) == 1;
+                sigset_t pipe_set;
+                if (!still_pending && BuildPipeSet(pipe_set)) {
+                    (void)::pthread_sigmask(SIG_UNBLOCK, &pipe_set, nullptr);
+                }
+            }
+        }
+        errno = saved_errno;
+    }
+
+    DumpSigpipeGuard(const DumpSigpipeGuard&) = delete;
+    DumpSigpipeGuard& operator=(const DumpSigpipeGuard&) = delete;
+
+  private:
+    static bool BuildPipeSet(sigset_t& set) noexcept {
+        return ::sigemptyset(&set) == 0 &&
+               ::sigaddset(&set, SIGPIPE) == 0;
+    }
+
+    static void ConsumePending() noexcept {
+        sigset_t pipe_set;
+        if (!BuildPipeSet(pipe_set)) {
+            return;
+        }
+        const timespec zero{0, 0};
+        for (;;) {
+            const int signal_number =
+                ::sigtimedwait(&pipe_set, nullptr, &zero);
+            if (signal_number == SIGPIPE) {
+                return;
+            }
+            if (signal_number < 0 && errno == EINTR) {
+                continue;
+            }
+            return;
+        }
+    }
+
+    bool installed_ = false;
+    bool was_blocked_ = false;
+    bool was_pending_ = false;
+};
+
 void DumpTrampoline(const camera3_device_t* device, int fd) noexcept {
     DeviceSlot* slot = SlotFromDevice(device);
     if (slot == nullptr) {
         return;
     }
+    DumpSigpipeGuard sigpipe_guard;
     if (slot->vendor != nullptr && slot->vendor->ops != nullptr &&
         slot->vendor->ops->dump != nullptr) {
         slot->vendor->ops->dump(slot->vendor, fd);
