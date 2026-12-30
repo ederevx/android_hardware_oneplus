@@ -166,6 +166,24 @@ def brace_depth(text: str, index: int) -> int:
     return depth
 
 
+def extract_method_block(text: str, signature: str) -> str:
+    index = text.find(signature)
+    if index < 0:
+        return ""
+    brace = text.find("{", index)
+    if brace < 0:
+        return ""
+    depth = 0
+    for position in range(brace, len(text)):
+        if text[position] == "{":
+            depth += 1
+        elif text[position] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[index:position + 1]
+    return ""
+
+
 def check_sources(root: Path, failures: list[str]) -> None:
     passive_root = root / PASSIVE_DIR
     production_files = [
@@ -297,6 +315,42 @@ def check_structure(root: Path, failures: list[str]) -> None:
         failures.append("camera_module.cpp does not mirror optional open_legacy pointer")
 
 
+def check_provider_dump_boundary(root: Path, failures: list[str]) -> None:
+    path = (
+        root / "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp"
+    )
+    if not path.is_file():
+        failures.append("legacy HIDL camera device source is missing")
+        return
+    code = strip_comments(path.read_text(encoding="utf-8"))
+    method = extract_method_block(code, "Return<void> CameraDevice::dumpState(")
+    if not method:
+        failures.append("legacy HIDL CameraDevice::dumpState is missing")
+        return
+    promote_index = method.find("mSession.promote()")
+    forward_index = method.find("session->dumpState(handle)")
+    if promote_index < 0 or forward_index < 0 or promote_index > forward_index:
+        failures.append(
+            "CameraDevice::dumpState must promote and forward the active session"
+        )
+    early_return = re.search(
+        r"if\s*\(\s*session\s*==\s*nullptr\s*\)\s*\{\s*return\s+Void\(\)\s*;\s*\}",
+        method,
+    )
+    if early_return is None or early_return.start() > forward_index:
+        failures.append(
+            "CameraDevice::dumpState must return before forwarding when no session exists"
+        )
+    direct_output = re.compile(
+        r"\b(?:dprintf|vdprintf|write|writev|pwrite|fprintf|vfprintf|"
+        r"fwrite|fdopen)\s*\("
+    )
+    if direct_output.search(method):
+        failures.append(
+            "CameraDevice::dumpState must not write directly to the dump descriptor"
+        )
+
+
 def check_existing_checker(root: Path, failures: list[str]) -> None:
     path = root / EXISTING_CHECKER
     if not path.is_file():
@@ -319,6 +373,7 @@ def check_contract(root: Path) -> list[str]:
     check_product_selection(root, failures)
     check_sources(root, failures)
     check_structure(root, failures)
+    check_provider_dump_boundary(root, failures)
     check_existing_checker(root, failures)
     return failures
 
@@ -336,6 +391,7 @@ def build_fixture(temp_root: Path, source_script: Path) -> Path:
         "hardware/oneplus/camera/passive/output_accounting.cpp",
         "hardware/oneplus/camera/passive/include/opcamera/camera_forwarder.h",
         "hardware/oneplus/camera/passive/include/opcamera/output_accounting.h",
+        "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp",
         EXISTING_CHECKER,
     ):
         source = repo_root / relative
@@ -517,6 +573,70 @@ def run_self_test() -> int:
                 "    DumpSigpipeGuard sigpipe_guard;\n",
                 "",
             ),
+        )
+        mutation_case(
+            "rejects inactive HIDL dump direct dprintf",
+            lambda t: replace_file(
+                t,
+                "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp",
+                "    sp<CameraDeviceSession> session = mSession.promote();\n"
+                "    if (session == nullptr) {\n"
+                "        return Void();\n"
+                "    }",
+                "    int fd = handle->data[0];\n"
+                "    if (mSession == nullptr) {\n"
+                "        dprintf(fd, \"No active camera device session instance\\n\");\n"
+                "        return Void();\n"
+                "    }\n"
+                "    sp<CameraDeviceSession> session = mSession.promote();\n"
+                "    if (session == nullptr) {\n"
+                "        dprintf(fd, \"No active camera device session instance\\n\");\n"
+                "        return Void();\n"
+                "    }",
+            ),
+        )
+        mutation_case(
+            "rejects inactive HIDL dump write",
+            lambda t: replace_file(
+                t,
+                "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp",
+                "    sp<CameraDeviceSession> session = mSession.promote();\n"
+                "    if (session == nullptr) {\n"
+                "        return Void();\n"
+                "    }",
+                "    int fd = handle->data[0];\n"
+                "    sp<CameraDeviceSession> session = mSession.promote();\n"
+                "    if (session == nullptr) {\n"
+                "        write(fd, \"x\", 1);\n"
+                "        return Void();\n"
+                "    }",
+            ),
+        )
+        mutation_case(
+            "rejects removing active HIDL dump forwarding",
+            lambda t: replace_file(
+                t,
+                "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp",
+                "    session->dumpState(handle);\n",
+                "",
+            ),
+        )
+        mutation_case(
+            "rejects missing inactive HIDL dump early return",
+            lambda t: replace_file(
+                t,
+                "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp",
+                "    if (session == nullptr) {\n"
+                "        return Void();\n"
+                "    }\n",
+                "",
+            ),
+        )
+        mutation_case(
+            "rejects missing HIDL camera device source",
+            lambda t: (
+                t / "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp"
+            ).unlink(),
         )
         mutation_case(
             "rejects callback retirement before vendor close",
