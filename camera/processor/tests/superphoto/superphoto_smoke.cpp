@@ -204,7 +204,7 @@ int main(int argc, char **) {
            "working_bytes=%zu\n",
            opcamera::SuperPhotoFixture::kFrameBytes *
                    opcamera::SuperPhotoFixture::kFrames);
-    printf("SUPERPHOTO FIXTURE id=vga-yuv420p-spatial-map "
+    printf("SUPERPHOTO FIXTURE id=vga-yuv420p-spatial-map-vu-submit-g2l "
            "frames=%zu width=%zu height=%zu frame_bytes=%zu "
            "input_bytes=%zu output_bytes=%zu\n",
            opcamera::SuperPhotoFixture::kFrames,
@@ -232,6 +232,14 @@ int main(int argc, char **) {
            static_cast<unsigned>(fixture.Input0Checksum()),
            static_cast<unsigned>(fixture.Input1Checksum()),
            static_cast<unsigned>(fixture.OutputChecksum()));
+    printf("SUPERPHOTO PACKING version=G2L "
+           "source=PLANAR submitted=VU_INTERLEAVED "
+           "expected=ODD_EVEN format=0x23\n");
+
+    if (!fixture.VerifyAndReportSubmission()) {
+        printf("SUPERPHOTO RESULT submission-failed EXIT=13\n");
+        return 13;
+    }
     printf("SUPERPHOTO FIXTURE ok=1\n");
 
     opcamera::SuperPhotoEntry entry =

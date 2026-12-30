@@ -294,6 +294,8 @@ bool AllPaddingIntact(
            fixture.InputBuffer(1).PaddingIntact() &&
            fixture.WorkingInputBuffer(0).PaddingIntact() &&
            fixture.WorkingInputBuffer(1).PaddingIntact() &&
+           fixture.SubmittedInputBuffer(0).PaddingIntact() &&
+           fixture.SubmittedInputBuffer(1).PaddingIntact() &&
            fixture.OutputBuffer().PaddingIntact() &&
            fixture.ContextBuffer().PaddingIntact() &&
            fixture.DescriptorBuffer().PaddingIntact() &&
@@ -624,6 +626,14 @@ void ProducesDeterministicPlanarFrames() {
     const uint8_t *working1 =
             first.WorkingInputBuffer(1).Data();
     const uint8_t *output = first.OutputBuffer().Data();
+    std::vector<uint8_t> expected0(
+            opcamera::SuperPhotoFixture::kFrameBytes);
+    std::vector<uint8_t> expected1(
+            opcamera::SuperPhotoFixture::kFrameBytes);
+    PackFrame(expected0.data(), input0,
+              opcamera::ChromaLayout::VU_INTERLEAVED);
+    PackFrame(expected1.data(), input1,
+              opcamera::ChromaLayout::VU_INTERLEAVED);
     bool outputFilled = true;
     for (size_t index = 0;
          index < opcamera::SuperPhotoFixture::kOutputBytes;
@@ -653,10 +663,24 @@ void ProducesDeterministicPlanarFrames() {
                     opcamera::SuperPhotoFixture::kFrameBytes &&
             first.WorkingInputBuffer(1).Size() ==
                     opcamera::SuperPhotoFixture::kFrameBytes &&
+            first.SubmittedInputBuffer(0).Size() ==
+                    opcamera::SuperPhotoFixture::kFrameBytes &&
+            first.SubmittedInputBuffer(1).Size() ==
+                    opcamera::SuperPhotoFixture::kFrameBytes &&
+            memcmp(working0, expected0.data(),
+                   opcamera::SuperPhotoFixture::kFrameBytes) == 0 &&
+            memcmp(working1, expected1.data(),
+                   opcamera::SuperPhotoFixture::kFrameBytes) == 0 &&
+            memcmp(first.SubmittedInputBuffer(0).Data(),
+                   expected0.data(),
+                   opcamera::SuperPhotoFixture::kFrameBytes) == 0 &&
+            memcmp(first.SubmittedInputBuffer(1).Data(),
+                   expected1.data(),
+                   opcamera::SuperPhotoFixture::kFrameBytes) == 0 &&
             memcmp(working0, input0,
-                   opcamera::SuperPhotoFixture::kFrameBytes) == 0 &&
+                   opcamera::SuperPhotoFixture::kYBytes) == 0 &&
             memcmp(working1, input1,
-                   opcamera::SuperPhotoFixture::kFrameBytes) == 0 &&
+                   opcamera::SuperPhotoFixture::kYBytes) == 0 &&
             input0[0] == 16 &&
             input0[1] == 17 &&
             input0[opcamera::SuperPhotoFixture::kWidth] == 17 &&
@@ -1062,11 +1086,19 @@ void GeneratesSpatialChromaPattern() {
         }
     }
 
+    std::vector<uint8_t> expected0(
+            opcamera::SuperPhotoFixture::kFrameBytes);
+    std::vector<uint8_t> expected1(
+            opcamera::SuperPhotoFixture::kFrameBytes);
+    PackFrame(expected0.data(), input0,
+              opcamera::ChromaLayout::VU_INTERLEAVED);
+    PackFrame(expected1.data(), input1,
+              opcamera::ChromaLayout::VU_INTERLEAVED);
     const bool copies_ok =
             working0 != nullptr && working1 != nullptr &&
-            memcmp(working0, input0,
+            memcmp(working0, expected0.data(),
                    opcamera::SuperPhotoFixture::kFrameBytes) == 0 &&
-            memcmp(working1, input1,
+            memcmp(working1, expected1.data(),
                    opcamera::SuperPhotoFixture::kFrameBytes) == 0;
     const opcamera::InputObservation obs0 =
             fixture.ObserveInput(0);
@@ -1276,11 +1308,11 @@ void ReportsPhysicalChromaStatistics() {
                 fixture.AnalyzeWorkingChroma(frame);
         if (stats.distinct != 128 || stats.minimum != 64 ||
             stats.maximum != 239 || stats.fill != 0 ||
-            stats.uu != 38400 || stats.vv != 38400 ||
-            stats.uv != 0 || stats.vu != 0 ||
+            stats.uu != 0 || stats.vv != 0 ||
+            stats.uv != 0 || stats.vu != 76800 ||
             stats.other != 0 ||
-            stats.even_u != 38400 || stats.even_v != 38400 ||
-            stats.odd_u != 38400 || stats.odd_v != 38400 ||
+            stats.even_u != 0 || stats.even_v != 76800 ||
+            stats.odd_u != 76800 || stats.odd_v != 0 ||
             !StatsInvariants(stats)) {
             ok = false;
         }
@@ -1502,8 +1534,9 @@ void IdentifiesWorkingFrameRepacking() {
             memcmp(source1, source1_before.data(),
                    frame_bytes) == 0 &&
             !obs0.source_mutated && !obs1.source_mutated &&
+            obs0.submitted_intact && obs1.submitted_intact &&
             obs0.working_changes.Total() > 0 &&
-            obs1.working_changes.Total() > 0 &&
+            obs1.working_changes.Total() == 0 &&
             obs0.record_intact && obs1.record_intact &&
             fixture.WorkingInputBuffer(0).PaddingIntact() &&
             fixture.WorkingInputBuffer(1).PaddingIntact() &&
@@ -1567,8 +1600,9 @@ void RejectsInvalidLayoutReferences() {
     }
     const opcamera::ChromaDifference &good_output_planar =
             good_output.planar;
-    const opcamera::ChromaDifference &good_working_planar =
-            good_working.planar;
+    const opcamera::ChromaDifference &good_working_vu =
+            ChromaForLayout(good_working,
+                            opcamera::ChromaLayout::VU_INTERLEAVED);
     const opcamera::InputObservation obs0 =
             fixture.ObserveInput(0);
     const opcamera::InputObservation obs1 =
@@ -1590,11 +1624,14 @@ void RejectsInvalidLayoutReferences() {
             good_working.reference_valid &&
             good_output.y == 0 && good_working.y == 0 &&
             FrameEqual(good_output, good_output_planar) &&
-            FrameEqual(good_working, good_working_planar) &&
+            FrameEqual(good_working, good_working_vu) &&
+            MatchCount(good_working) == 1 &&
             good_output_planar.u == 0 &&
             good_output_planar.v == 0 &&
-            good_working_planar.u == 0 &&
-            good_working_planar.v == 0 &&
+            good_working_vu.u == 0 &&
+            good_working_vu.v == 0 &&
+            good_working.planar.u != 0 &&
+            good_working.planar.v != 0 &&
             memcmp(working0, working0_before.data(),
                    frame_bytes) == 0 &&
             obs0.source_mutated && !obs1.source_mutated &&
@@ -1602,13 +1639,16 @@ void RejectsInvalidLayoutReferences() {
             obs1.split.reference_valid &&
             CountOccurrences(report,
                     "SUPERPHOTO SPLIT buffer=working0 source=0 "
-                    "reference_valid=0\n") == 1 &&
+                    "reference=SUBMITTED reference_valid=0\n") == 1 &&
             CountOccurrences(report,
                     "SUPERPHOTO SPLIT buffer=working0 source=0 "
-                    "order=") == 0 &&
+                    "reference=SUBMITTED order=") == 0 &&
             CountOccurrences(report,
                     "SUPERPHOTO SPLIT buffer=working1 source=1 "
-                    "order=") == 2 &&
+                    "reference=SUBMITTED order=") == 2 &&
+            CountOccurrences(report,
+                    "SUPERPHOTO RECOVERY frame=0 source=0 "
+                    "reference_valid=0\n") == 1 &&
             CountOccurrences(report,
                     "SUPERPHOTO LAYOUT buffer=working0 source=0 "
                     "reference_valid=0\n") == 1 &&
@@ -1627,8 +1667,6 @@ void RecoversSubmittedChromaSplits() {
         for (int reverse_value = 0; reverse_value < 2;
              ++reverse_value) {
             const bool reverse = reverse_value != 0;
-            const char *order =
-                    reverse ? "ODD_EVEN" : "EVEN_ODD";
             Fixture fixture;
             if (!PrepareHostFixture(fixture)) {
                 ok = false;
@@ -1636,20 +1674,24 @@ void RecoversSubmittedChromaSplits() {
             }
             const uint8_t *source =
                     fixture.InputBuffer(source_index).Data();
+            const uint8_t *submitted =
+                    fixture.SubmittedInputBuffer(source_index).Data();
             uint8_t *working =
                     fixture.WorkingInputBuffer(source_index).Data();
             const uint8_t *output =
                     fixture.OutputBuffer().Data();
-            if (source == nullptr || working == nullptr ||
-                output == nullptr) {
+            if (source == nullptr || submitted == nullptr ||
+                working == nullptr || output == nullptr) {
                 ok = false;
                 continue;
             }
             const std::vector<uint8_t> source_before(
                     source, source + Fixture::kFrameBytes);
+            const std::vector<uint8_t> submitted_before(
+                    submitted, submitted + Fixture::kFrameBytes);
             const std::vector<uint8_t> output_before(
                     output, output + Fixture::kFrameBytes);
-            SplitSubmittedChroma(working, source, reverse);
+            SplitSubmittedChroma(working, submitted, reverse);
             const std::vector<uint8_t> working_before(
                     working, working + Fixture::kFrameBytes);
             const opcamera::InputObservation observation =
@@ -1660,6 +1702,8 @@ void RecoversSubmittedChromaSplits() {
             const bool storage_unchanged =
                     memcmp(source, source_before.data(),
                            Fixture::kFrameBytes) == 0 &&
+                    memcmp(submitted, submitted_before.data(),
+                           Fixture::kFrameBytes) == 0 &&
                     memcmp(output, output_before.data(),
                            Fixture::kFrameBytes) == 0 &&
                     memcmp(working, working_before.data(),
@@ -1669,28 +1713,6 @@ void RecoversSubmittedChromaSplits() {
             if (!storage_unchanged) {
                 ok = false;
             }
-
-            const uint8_t *source_chroma =
-                    source + Fixture::kYBytes;
-            const uint8_t *first =
-                    working + Fixture::kYBytes;
-            const uint8_t *second =
-                    first + Fixture::kChromaBytes;
-            std::vector<uint8_t> rebuilt(
-                    2 * Fixture::kChromaBytes);
-            for (size_t i = 0;
-                 i < Fixture::kChromaBytes; ++i) {
-                if (reverse) {
-                    rebuilt[2 * i] = second[i];
-                    rebuilt[2 * i + 1] = first[i];
-                } else {
-                    rebuilt[2 * i] = first[i];
-                    rebuilt[2 * i + 1] = second[i];
-                }
-            }
-            const bool direct_recovery =
-                    memcmp(rebuilt.data(), source_chroma,
-                           2 * Fixture::kChromaBytes) == 0;
 
             const opcamera::SplitDifference &matched =
                     reverse
@@ -1703,48 +1725,70 @@ void RecoversSubmittedChromaSplits() {
             const bool split_ok =
                     observation.split.reference_valid &&
                     !observation.source_mutated &&
+                    observation.submitted_intact &&
                     observation.working_changes.y == 0 &&
                     matched.Total() == 0 &&
                     opposite.first == Fixture::kChromaBytes &&
-                    opposite.second == Fixture::kChromaBytes &&
-                    direct_recovery;
+                    opposite.second == Fixture::kChromaBytes;
             if (!split_ok) {
                 ok = false;
             }
+            if (reverse) {
+                const bool canonical_ok =
+                        observation.canonical_equal &&
+                        observation.canonical_changes.y == 0 &&
+                        observation.canonical_changes.u == 0 &&
+                        observation.canonical_changes.v == 0 &&
+                        observation.working_changes.y == 0 &&
+                        observation.working_changes.u == 76201 &&
+                        observation.working_changes.v == 76200 &&
+                        memcmp(working, source,
+                               Fixture::kFrameBytes) == 0;
+                if (!canonical_ok) {
+                    ok = false;
+                }
+            } else {
+                const bool reversed_ok =
+                        !observation.canonical_equal &&
+                        observation.canonical_changes.y == 0 &&
+                        observation.canonical_changes.u == 76800 &&
+                        observation.canonical_changes.v == 76800 &&
+                        fixture.CompareWorkingToSource(source_index)
+                                .planar_vu.u == 0 &&
+                        fixture.CompareWorkingToSource(source_index)
+                                .planar_vu.v == 0;
+                if (!reversed_ok) {
+                    ok = false;
+                }
+            }
 
             const opcamera::ChromaMap &map = stats.map;
-            const bool map_ok =
-                    StatsInvariants(stats) &&
+            bool map_ok = StatsInvariants(stats) &&
                     map.u == 76800 && map.v == 76800 &&
                     map.other == 0 &&
                     map.pure_u == 240 && map.pure_v == 240 &&
                     map.mixed == 0 &&
                     map.other_windows == 0 &&
-                    map.transitions == 3 &&
-                    map.exceptions == 76800 &&
-                    map.first_exception == 38400 &&
-                    map.last_exception == 115199 &&
-                    map.run_count == 4 &&
-                    HasRun(map, 0, 0, 120, 320, 0, 0) &&
-                    HasRun(map, 1, 120, 120, 0, 320, 0) &&
-                    HasRun(map, 2, 240, 120, 320, 0, 0) &&
-                    HasRun(map, 3, 360, 120, 0, 320, 0);
+                    map.transitions == 1 &&
+                    map.run_count == 2;
+            if (reverse) {
+                map_ok = map_ok &&
+                        map.exceptions == 0 &&
+                        map.first_exception == 0 &&
+                        map.last_exception == 0 &&
+                        HasRun(map, 0, 0, 240, 320, 0, 0) &&
+                        HasRun(map, 1, 240, 240, 0, 320, 0);
+            } else {
+                map_ok = map_ok &&
+                        map.exceptions == 153600 &&
+                        map.first_exception == 0 &&
+                        map.last_exception == 153599 &&
+                        HasRun(map, 0, 0, 240, 0, 320, 0) &&
+                        HasRun(map, 1, 240, 240, 320, 0, 0);
+            }
             if (!map_ok) {
                 ok = false;
             }
-
-            printf("SPLIT_PREDICTION frame=%zu order=%s "
-                   "after_checksum=0x%08x y_changed=%zu "
-                   "first_changed=%zu second_changed=%zu "
-                   "source_checksum=0x%08x\n",
-                   source_index, order,
-                   static_cast<unsigned>(
-                           observation.working_checksum),
-                   observation.working_changes.y,
-                   observation.working_changes.u,
-                   observation.working_changes.v,
-                   static_cast<unsigned>(
-                           observation.source_checksum));
 
             working[0] ^= 0x01u;
             const opcamera::InputObservation luma_observation =
@@ -1753,13 +1797,10 @@ void RecoversSubmittedChromaSplits() {
                     reverse
                             ? luma_observation.split.odd_even
                             : luma_observation.split.even_odd;
-            const bool luma_equal =
-                    luma_matched.Total() == 0 &&
-                    luma_observation.working_changes.y == 0;
             if (!luma_observation.split.reference_valid ||
                 luma_matched.Total() != 0 ||
                 luma_observation.working_changes.y != 1 ||
-                luma_equal) {
+                luma_observation.canonical_equal) {
                 ok = false;
             }
         }
@@ -2023,16 +2064,16 @@ void RejectsRangePreservingSplitPermutation() {
                    false);
         return;
     }
-    const uint8_t *source =
-            fixture.InputBuffer(0).Data();
+    const uint8_t *submitted =
+            fixture.SubmittedInputBuffer(0).Data();
     uint8_t *working =
             fixture.WorkingInputBuffer(0).Data();
-    if (source == nullptr || working == nullptr) {
+    if (submitted == nullptr || working == nullptr) {
         ExpectCase("RejectsRangePreservingSplitPermutation",
                    false);
         return;
     }
-    SplitSubmittedChroma(working, source, false);
+    SplitSubmittedChroma(working, submitted, true);
     uint8_t *chroma = working + Fixture::kYBytes;
     const uint8_t byte0 = chroma[0];
     const uint8_t byte2 = chroma[2];
@@ -2048,7 +2089,7 @@ void RejectsRangePreservingSplitPermutation() {
     const opcamera::InputObservation observation =
             fixture.ObserveInput(0);
     const opcamera::SplitDifference &difference =
-            observation.split.even_odd;
+            observation.split.odd_even;
     const bool chroma_equal = difference.Total() == 0;
     const bool frame_equal =
             chroma_equal && observation.working_changes.y == 0;
@@ -2063,6 +2104,534 @@ void RejectsRangePreservingSplitPermutation() {
             !chroma_equal && !frame_equal &&
             AllPaddingIntact(fixture);
     ExpectCase("RejectsRangePreservingSplitPermutation", ok);
+}
+
+void PacksAndVerifiesVUWorkingFrames() {
+    using Fixture = opcamera::SuperPhotoFixture;
+    Fixture fixture;
+    const bool prepared = PrepareHostFixture(fixture);
+    if (!prepared) {
+        ExpectCase("PacksAndVerifiesVUWorkingFrames", false);
+        return;
+    }
+
+    const uint32_t canonical_checksums[2] = {
+            0x90f07075u, 0x145bc989u,
+    };
+    const uint32_t submission_checksums[2] = {
+            0xafa7ba75u, 0xbfa4c289u,
+    };
+    bool ok = fixture.Input0Checksum() == canonical_checksums[0] &&
+              fixture.Input1Checksum() == canonical_checksums[1] &&
+              fixture.OutputChecksum() == 0x671945c5u &&
+              fixture.BufferArgument() == 0;
+
+    for (size_t frame = 0; frame < Fixture::kFrames; ++frame) {
+        const uint8_t *source =
+                fixture.InputBuffer(frame).Data();
+        const uint8_t *working =
+                fixture.WorkingInputBuffer(frame).Data();
+        const uint8_t *submitted =
+                fixture.SubmittedInputBuffer(frame).Data();
+        if (source == nullptr || working == nullptr ||
+            submitted == nullptr) {
+            ok = false;
+            continue;
+        }
+        std::vector<uint8_t> expected(Fixture::kFrameBytes);
+        PackFrame(expected.data(), source,
+                  opcamera::ChromaLayout::VU_INTERLEAVED);
+        if (memcmp(working, expected.data(), Fixture::kFrameBytes) !=
+                    0 ||
+            memcmp(submitted, expected.data(),
+                   Fixture::kFrameBytes) != 0 ||
+            memcmp(working, source, Fixture::kYBytes) != 0 ||
+            memcmp(submitted, source, Fixture::kYBytes) != 0 ||
+            working == source || working == submitted ||
+            submitted == source) {
+            ok = false;
+        }
+        const opcamera::SubmissionObservation submission =
+                fixture.ObserveSubmission(frame);
+        const opcamera::InputObservation observation =
+                fixture.ObserveInput(frame);
+        if (!submission.Valid() ||
+            submission.checksum != submission_checksums[frame] ||
+            submission.y_diff != 0 || submission.even_v_diff != 0 ||
+            submission.odd_u_diff != 0 ||
+            observation.source_checksum != canonical_checksums[frame] ||
+            observation.working_checksum !=
+                    submission_checksums[frame] ||
+            !observation.submitted_intact ||
+            !observation.split.reference_valid ||
+            observation.canonical_equal ||
+            observation.canonical_changes.y != 0 ||
+            observation.canonical_changes.u != 76201 ||
+            observation.canonical_changes.v != 76200 ||
+            observation.canonical_changes.Total() != 152401 ||
+            observation.working_changes.Total() != 0 ||
+            memcmp(submitted, expected.data(),
+                   Fixture::kFrameBytes) != 0 ||
+            !fixture.SubmittedInputBuffer(frame).PaddingIntact()) {
+            ok = false;
+        }
+    }
+    const bool verified = fixture.VerifyAndReportSubmission();
+    ExpectCase("PacksAndVerifiesVUWorkingFrames",
+               ok && verified && AllPaddingIntact(fixture));
+}
+
+void RecoversCanonicalFramesFromVUOddEven() {
+    using Fixture = opcamera::SuperPhotoFixture;
+    bool ok = true;
+    for (size_t frame = 0; frame < Fixture::kFrames; ++frame) {
+        Fixture fixture;
+        if (!PrepareHostFixture(fixture)) {
+            ok = false;
+            continue;
+        }
+        const uint8_t *source =
+                fixture.InputBuffer(frame).Data();
+        const uint8_t *submitted =
+                fixture.SubmittedInputBuffer(frame).Data();
+        uint8_t *working =
+                fixture.WorkingInputBuffer(frame).Data();
+        if (source == nullptr || submitted == nullptr ||
+            working == nullptr) {
+            ok = false;
+            continue;
+        }
+        SplitSubmittedChroma(working, submitted, true);
+        const opcamera::InputObservation observation =
+                fixture.ObserveInput(frame);
+        const opcamera::ChromaStatistics stats =
+                fixture.AnalyzeWorkingChroma(frame);
+        const opcamera::ChromaMap &map = stats.map;
+        const bool frame_ok =
+                memcmp(working, source, Fixture::kFrameBytes) == 0 &&
+                observation.submitted_intact &&
+                observation.canonical_equal &&
+                observation.canonical_changes.Total() == 0 &&
+                observation.working_changes.y == 0 &&
+                observation.working_changes.u == 76201 &&
+                observation.working_changes.v == 76200 &&
+                observation.split.reference_valid &&
+                observation.split.odd_even.Total() == 0 &&
+                observation.split.even_odd.first ==
+                        Fixture::kChromaBytes &&
+                observation.split.even_odd.second ==
+                        Fixture::kChromaBytes &&
+                StatsInvariants(stats) &&
+                map.u == 76800 && map.v == 76800 &&
+                map.other == 0 && map.pure_u == 240 &&
+                map.pure_v == 240 && map.mixed == 0 &&
+                map.other_windows == 0 && map.transitions == 1 &&
+                map.exceptions == 0 && map.run_count == 2 &&
+                HasRun(map, 0, 0, 240, 320, 0, 0) &&
+                HasRun(map, 1, 240, 240, 0, 320, 0);
+        if (!frame_ok) {
+            ok = false;
+        }
+    }
+    ExpectCase("RecoversCanonicalFramesFromVUOddEven", ok);
+}
+
+void RejectsPlanarBaselineAndUVSubmission() {
+    using Fixture = opcamera::SuperPhotoFixture;
+    bool ok = true;
+    {
+        Fixture fixture;
+        if (!PrepareHostFixture(fixture)) {
+            ok = false;
+        } else {
+            const uint8_t *source =
+                    fixture.InputBuffer(0).Data();
+            uint8_t *working =
+                    fixture.WorkingInputBuffer(0).Data();
+            std::vector<uint8_t> planar(
+                    source, source + Fixture::kFrameBytes);
+            std::vector<uint8_t> result(Fixture::kFrameBytes);
+            SplitSubmittedChroma(result.data(), planar.data(),
+                                 true);
+            memcpy(working, result.data(), Fixture::kFrameBytes);
+            const opcamera::InputObservation observation =
+                    fixture.ObserveInput(0);
+            const opcamera::SubmissionObservation submission =
+                    fixture.ObserveSubmission(0);
+            ok = ok &&
+                 memcmp(result.data(), source,
+                        Fixture::kFrameBytes) != 0 &&
+                 !observation.canonical_equal &&
+                 observation.canonical_changes.Total() > 0 &&
+                 !submission.Valid() &&
+                 !submission.snapshot_equal &&
+                 !fixture.VerifyAndReportSubmission();
+        }
+    }
+    {
+        Fixture fixture;
+        if (!PrepareHostFixture(fixture)) {
+            ok = false;
+        } else {
+            const uint8_t *source =
+                    fixture.InputBuffer(0).Data();
+            uint8_t *working =
+                    fixture.WorkingInputBuffer(0).Data();
+            std::vector<uint8_t> uv(Fixture::kFrameBytes);
+            std::vector<uint8_t> result(Fixture::kFrameBytes);
+            PackFrame(uv.data(), source,
+                      opcamera::ChromaLayout::UV_INTERLEAVED);
+            SplitSubmittedChroma(result.data(), uv.data(), true);
+            memcpy(working, result.data(), Fixture::kFrameBytes);
+            const opcamera::InputObservation observation =
+                    fixture.ObserveInput(0);
+            const opcamera::LayoutComparison comparison =
+                    fixture.CompareWorkingToSource(0);
+            const opcamera::ChromaDifference &vu =
+                    ChromaForLayout(
+                            comparison,
+                            opcamera::ChromaLayout::PLANAR_VU);
+            const opcamera::SubmissionObservation submission =
+                    fixture.ObserveSubmission(0);
+            ok = ok &&
+                 !observation.canonical_equal &&
+                 observation.canonical_changes.y == 0 &&
+                 observation.canonical_changes.u == 76800 &&
+                 observation.canonical_changes.v == 76800 &&
+                 comparison.reference_valid &&
+                 FrameEqual(comparison, vu) &&
+                 !FrameEqual(comparison, comparison.planar) &&
+                 !submission.Valid() &&
+                 !submission.snapshot_equal &&
+                 !fixture.VerifyAndReportSubmission();
+        }
+    }
+    ExpectCase("RejectsPlanarBaselineAndUVSubmission", ok);
+}
+
+void RejectsCorruptOrUnchangedRecovery() {
+    using Fixture = opcamera::SuperPhotoFixture;
+    bool ok = true;
+    {
+        Fixture fixture;
+        if (!PrepareHostFixture(fixture)) {
+            ok = false;
+        } else {
+            SplitSubmittedChroma(
+                    fixture.WorkingInputBuffer(0).Data(),
+                    fixture.SubmittedInputBuffer(0).Data(), true);
+            fixture.WorkingInputBuffer(0).Data()[Fixture::kYBytes] ^=
+                    0x01u;
+            const opcamera::InputObservation observation =
+                    fixture.ObserveInput(0);
+            const opcamera::SplitDifference &diff =
+                    observation.split.odd_even;
+            ok = ok && !observation.canonical_equal &&
+                 observation.canonical_changes.y == 0 &&
+                 observation.canonical_changes.u == 1 &&
+                 observation.canonical_changes.v == 0 &&
+                 diff.first == 1 && diff.second == 0;
+        }
+    }
+    {
+        Fixture fixture;
+        if (!PrepareHostFixture(fixture)) {
+            ok = false;
+        } else {
+            SplitSubmittedChroma(
+                    fixture.WorkingInputBuffer(0).Data(),
+                    fixture.SubmittedInputBuffer(0).Data(), true);
+            fixture.WorkingInputBuffer(0).Data()[0] ^= 0x01u;
+            const opcamera::InputObservation observation =
+                    fixture.ObserveInput(0);
+            const opcamera::SplitDifference &diff =
+                    observation.split.odd_even;
+            ok = ok && !observation.canonical_equal &&
+                 observation.canonical_changes.y == 1 &&
+                 observation.canonical_changes.u == 0 &&
+                 observation.canonical_changes.v == 0 &&
+                 diff.Total() == 0;
+        }
+    }
+    {
+        Fixture fixture;
+        if (!PrepareHostFixture(fixture)) {
+            ok = false;
+        } else {
+            const opcamera::InputObservation observation =
+                    fixture.ObserveInput(0);
+            const opcamera::SplitDifference &diff =
+                    observation.split.odd_even;
+            ok = ok && observation.submitted_intact &&
+                 !observation.canonical_equal &&
+                 observation.working_changes.Total() == 0 &&
+                 observation.canonical_changes.Total() == 152401 &&
+                 diff.Total() > 0;
+        }
+    }
+    ExpectCase("RejectsCorruptOrUnchangedRecovery", ok);
+}
+
+void RejectsWrongFrameRecovery() {
+    using Fixture = opcamera::SuperPhotoFixture;
+    Fixture fixture;
+    const bool prepared = PrepareHostFixture(fixture);
+    if (!prepared) {
+        ExpectCase("RejectsWrongFrameRecovery", false);
+        return;
+    }
+    uint8_t *working0 = fixture.WorkingInputBuffer(0).Data();
+    uint8_t *working1 = fixture.WorkingInputBuffer(1).Data();
+    const uint8_t *source0 = fixture.InputBuffer(0).Data();
+    const uint8_t *source1 = fixture.InputBuffer(1).Data();
+    uint8_t *output = fixture.OutputBuffer().Data();
+    if (working0 == nullptr || working1 == nullptr ||
+        source0 == nullptr || source1 == nullptr ||
+        output == nullptr) {
+        ExpectCase("RejectsWrongFrameRecovery", false);
+        return;
+    }
+    memcpy(working0, source1, Fixture::kFrameBytes);
+    memcpy(working1, source0, Fixture::kFrameBytes);
+    output[0] ^= 0x01u;
+    const opcamera::InputObservation obs0 =
+            fixture.ObserveInput(0);
+    const opcamera::InputObservation obs1 =
+            fixture.ObserveInput(1);
+    int report_code = -1;
+    const std::string report =
+            CaptureReport(fixture, 0, &report_code);
+    const bool ok =
+            report_code == 0 &&
+            !obs0.canonical_equal && !obs1.canonical_equal &&
+            obs0.canonical_changes.Total() > 0 &&
+            obs1.canonical_changes.Total() > 0 &&
+            CountOccurrences(report,
+                    "frame_equal=0 other_frame_equal=1\n") == 2 &&
+            CountOccurrences(report,
+                    "SUPERPHOTO RECOVERY frame=0 source=0 ") == 1 &&
+            CountOccurrences(report,
+                    "SUPERPHOTO RECOVERY frame=1 source=1 ") == 1;
+    ExpectCase("RejectsWrongFrameRecovery", ok);
+}
+
+void RejectsInvalidSubmissionAndReferenceIntegrity() {
+    using Fixture = opcamera::SuperPhotoFixture;
+    bool ok = true;
+    {
+        Fixture fixture;
+        if (!PrepareHostFixture(fixture)) {
+            ok = false;
+        } else {
+            fixture.WorkingInputBuffer(0).Data()[Fixture::kYBytes] ^=
+                    0x01u;
+            const opcamera::SubmissionObservation observation =
+                    fixture.ObserveSubmission(0);
+            ok = ok && !observation.Valid() &&
+                 !observation.snapshot_equal &&
+                 !fixture.VerifyAndReportSubmission();
+        }
+    }
+    {
+        Fixture fixture;
+        const bool prepared = PrepareHostFixture(fixture);
+        if (!prepared) {
+            ok = false;
+        } else {
+            FakeCall call;
+            call.output_write_bytes = 8;
+            const int status = RunFake(fixture, call);
+            fixture.SubmittedInputBuffer(0).Data()[Fixture::kYBytes] ^=
+                    0x01u;
+            const opcamera::InputObservation observation =
+                    fixture.ObserveInput(0);
+            const int code = fixture.Report(status);
+            ok = ok && !observation.submitted_intact && code == 12;
+        }
+    }
+    {
+        Fixture fixture;
+        const bool prepared = PrepareHostFixture(fixture);
+        if (!prepared) {
+            ok = false;
+        } else {
+            FakeCall call;
+            call.output_write_bytes = 8;
+            const int status = RunFake(fixture, call);
+            fixture.InputBuffer(0).Data()[0] ^= 0x01u;
+            const int code = fixture.Report(status);
+            ok = ok && code == 12;
+        }
+    }
+    {
+        Fixture fixture;
+        const bool prepared = PrepareHostFixture(fixture);
+        if (!prepared) {
+            ok = false;
+        } else {
+            FakeCall call;
+            call.output_write_bytes = 8;
+            const int status = RunFake(fixture, call);
+            fixture.InputRecord(0).Data()[0x4] ^= 0x01u;
+            const int code = fixture.Report(status);
+            ok = ok && code == 12;
+        }
+    }
+    {
+        Fixture fixture;
+        const bool prepared = PrepareHostFixture(fixture);
+        const long page_value = sysconf(_SC_PAGESIZE);
+        if (!prepared || page_value <= 0) {
+            ok = false;
+        } else {
+            FakeCall call;
+            call.output_write_bytes = 8;
+            const int status = RunFake(fixture, call);
+            const size_t page = static_cast<size_t>(page_value);
+            const size_t rounded =
+                    ((Fixture::kFrameBytes + page - 1) / page) *
+                    page;
+            const size_t slack = rounded - Fixture::kFrameBytes;
+            if (slack > 0) {
+                fixture.WorkingInputBuffer(0).Data()[-1] ^= 0x01u;
+            }
+            const int code = fixture.Report(status);
+            ok = ok && slack > 0 && code == 12;
+        }
+    }
+    ExpectCase("RejectsInvalidSubmissionAndReferenceIntegrity", ok);
+}
+
+void SeparatesWorkingRecoveryFromOutput() {
+    using Fixture = opcamera::SuperPhotoFixture;
+    Fixture fixture;
+    const bool prepared = PrepareHostFixture(fixture);
+    if (!prepared) {
+        ExpectCase("SeparatesWorkingRecoveryFromOutput", false);
+        return;
+    }
+    for (size_t frame = 0; frame < Fixture::kFrames; ++frame) {
+        SplitSubmittedChroma(
+                fixture.WorkingInputBuffer(frame).Data(),
+                fixture.SubmittedInputBuffer(frame).Data(), true);
+    }
+    auto working_recovered = [&fixture]() {
+        const opcamera::InputObservation obs0 =
+                fixture.ObserveInput(0);
+        const opcamera::InputObservation obs1 =
+                fixture.ObserveInput(1);
+        return obs0.canonical_equal && obs1.canonical_equal &&
+               obs0.split.odd_even.Total() == 0 &&
+               obs1.split.odd_even.Total() == 0;
+    };
+    uint8_t *output = fixture.OutputBuffer().Data();
+    const uint8_t *source0 = fixture.InputBuffer(0).Data();
+    const uint8_t *source1 = fixture.InputBuffer(1).Data();
+    if (output == nullptr || source0 == nullptr ||
+        source1 == nullptr) {
+        ExpectCase("SeparatesWorkingRecoveryFromOutput", false);
+        return;
+    }
+    bool ok = true;
+    memcpy(output, source0, Fixture::kFrameBytes);
+    const opcamera::LayoutComparison out0 =
+            fixture.CompareOutputToSource(0);
+    ok = ok && working_recovered() && out0.reference_valid &&
+         out0.y == 0 && out0.planar.u == 0 && out0.planar.v == 0;
+    memcpy(output, source1, Fixture::kFrameBytes);
+    const opcamera::LayoutComparison out1 =
+            fixture.CompareOutputToSource(1);
+    ok = ok && working_recovered() && out1.reference_valid &&
+         out1.y == 0 && out1.planar.u == 0 && out1.planar.v == 0;
+    memcpy(output, source0, Fixture::kFrameBytes);
+    memcpy(output + Fixture::kYBytes + Fixture::kChromaBytes,
+           source0 + Fixture::kYBytes, 640);
+    const opcamera::ChromaStatistics displaced =
+            fixture.AnalyzeOutputChroma();
+    const opcamera::LayoutComparison out_displaced =
+            fixture.CompareOutputToSource(0);
+    ok = ok && working_recovered() &&
+         displaced.map.exceptions == 640 &&
+         displaced.map.first_exception == 76800 &&
+         displaced.map.last_exception == 77439 &&
+         out_displaced.planar.v == 640 &&
+         out_displaced.planar.u == 0;
+    memset(output, 0x3c, Fixture::kFrameBytes);
+    const opcamera::LayoutComparison out_unknown0 =
+            fixture.CompareOutputToSource(0);
+    const opcamera::LayoutComparison out_unknown1 =
+            fixture.CompareOutputToSource(1);
+    ok = ok && working_recovered() &&
+         out_unknown0.reference_valid && out_unknown1.reference_valid &&
+         out_unknown0.y > 0 && out_unknown1.y > 0;
+    ExpectCase("SeparatesWorkingRecoveryFromOutput", ok);
+}
+
+void PreservesSubmissionAcrossWorkingMutation() {
+    using Fixture = opcamera::SuperPhotoFixture;
+    bool ok = true;
+    for (size_t frame = 0; frame < Fixture::kFrames; ++frame) {
+        Fixture fixture;
+        if (!PrepareHostFixture(fixture)) {
+            ok = false;
+            continue;
+        }
+        const uint8_t *submitted =
+                fixture.SubmittedInputBuffer(frame).Data();
+        const uint8_t *source =
+                fixture.InputBuffer(frame).Data();
+        uint8_t *working =
+                fixture.WorkingInputBuffer(frame).Data();
+        if (submitted == nullptr || source == nullptr ||
+            working == nullptr) {
+            ok = false;
+            continue;
+        }
+        const std::vector<uint8_t> submitted_before(
+                submitted, submitted + Fixture::kFrameBytes);
+        const std::vector<uint8_t> source_before(
+                source, source + Fixture::kFrameBytes);
+        SplitSubmittedChroma(working, submitted, true);
+        const opcamera::InputObservation first =
+                fixture.ObserveInput(frame);
+        const opcamera::InputObservation second =
+                fixture.ObserveInput(frame);
+        const bool repeated_ok =
+                first.canonical_equal && second.canonical_equal &&
+                first.canonical_changes.Total() ==
+                        second.canonical_changes.Total() &&
+                first.working_changes.Total() ==
+                        second.working_changes.Total() &&
+                first.split.odd_even.Total() ==
+                        second.split.odd_even.Total() &&
+                first.submitted_intact && second.submitted_intact;
+        working[Fixture::kYBytes + 10] ^= 0x01u;
+        const opcamera::InputObservation after =
+                fixture.ObserveInput(frame);
+        const opcamera::InputObservation after_again =
+                fixture.ObserveInput(frame);
+        const bool ok_frame =
+                repeated_ok &&
+                !after.canonical_equal &&
+                after.canonical_changes.y == 0 &&
+                after.canonical_changes.u == 1 &&
+                after.canonical_changes.v == 0 &&
+                after.split.odd_even.first == 1 &&
+                after.split.odd_even.second == 0 &&
+                after.canonical_changes.Total() ==
+                        after_again.canonical_changes.Total() &&
+                after.split.odd_even.Total() ==
+                        after_again.split.odd_even.Total() &&
+                memcmp(submitted, submitted_before.data(),
+                       Fixture::kFrameBytes) == 0 &&
+                memcmp(source, source_before.data(),
+                       Fixture::kFrameBytes) == 0 &&
+                AllPaddingIntact(fixture);
+        if (!ok_frame) {
+            ok = false;
+        }
+    }
+    ExpectCase("PreservesSubmissionAcrossWorkingMutation", ok);
 }
 
 }  // namespace
@@ -2098,6 +2667,14 @@ int main() {
             LocalizesDisplacedPlanarBoundary,
             DistinguishesDistributedChromaExceptions,
             RejectsRangePreservingSplitPermutation,
+            PacksAndVerifiesVUWorkingFrames,
+            RecoversCanonicalFramesFromVUOddEven,
+            RejectsPlanarBaselineAndUVSubmission,
+            RejectsCorruptOrUnchangedRecovery,
+            RejectsWrongFrameRecovery,
+            RejectsInvalidSubmissionAndReferenceIntegrity,
+            SeparatesWorkingRecoveryFromOutput,
+            PreservesSubmissionAcrossWorkingMutation,
     };
     for (void (*test)() : tests) {
         test();

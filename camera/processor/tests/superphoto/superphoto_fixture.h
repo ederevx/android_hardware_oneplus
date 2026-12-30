@@ -195,13 +195,35 @@ struct WorkingSplitComparison {
     SplitDifference odd_even;
 };
 
+struct SubmissionObservation {
+    bool reference_valid = false;
+    bool source_intact = false;
+    bool record_intact = false;
+    bool padding_intact = false;
+    bool snapshot_equal = false;
+    uint32_t checksum = 0;
+    size_t y_diff = 0;
+    size_t even_v_diff = 0;
+    size_t odd_u_diff = 0;
+
+    bool Valid() const {
+        return reference_valid && source_intact &&
+               record_intact && padding_intact &&
+               snapshot_equal && y_diff == 0 &&
+               even_v_diff == 0 && odd_u_diff == 0;
+    }
+};
+
 struct InputObservation {
     uint32_t source_checksum = 0;
     uint32_t working_checksum = 0;
     bool source_mutated = false;
     bool record_intact = false;
     bool output_equals_source = false;
+    bool submitted_intact = false;
+    bool canonical_equal = false;
     FrameChanges working_changes;
+    FrameChanges canonical_changes;
     WorkingSplitComparison split;
 };
 
@@ -280,12 +302,15 @@ struct SuperPhotoFixture {
 
     const GuardedBuffer &InputBuffer(size_t index) const;
     const GuardedBuffer &WorkingInputBuffer(size_t index) const;
+    const GuardedBuffer &SubmittedInputBuffer(size_t index) const;
     const GuardedBuffer &InputRecord(size_t index) const;
     const GuardedBuffer &OutputBuffer() const;
     const GuardedBuffer &ContextBuffer() const;
     const GuardedBuffer &DescriptorBuffer() const;
     const GuardedBuffer &ArgumentBuffer() const;
 
+    SubmissionObservation ObserveSubmission(size_t index) const;
+    bool VerifyAndReportSubmission() const;
     InputObservation ObserveInput(size_t index) const;
     ChromaStatistics AnalyzeOutputChroma() const;
     ChromaStatistics AnalyzeWorkingChroma(size_t index) const;
@@ -302,7 +327,7 @@ struct SuperPhotoFixture {
             const uint8_t *source_v);
     static WorkingSplitComparison CompareWorkingSplit(
             const uint8_t *working,
-            const uint8_t *source);
+            const uint8_t *submitted);
     static LayoutComparison CompareLayouts(
             const uint8_t *actual,
             const uint8_t *source,
@@ -310,7 +335,11 @@ struct SuperPhotoFixture {
     static ChromaStatistics AnalyzeChroma(const uint8_t *chroma);
     LayoutComparison CompareFrameToSource(
             const uint8_t *actual, size_t source_index) const;
+    static void PackWorkingVU(uint8_t *working,
+                              const uint8_t *source);
     bool SourceIntact(size_t index) const;
+    bool SubmittedIntact(size_t index) const;
+    bool GuardsIntact() const;
     void GenerateFrame(uint8_t *frame, size_t index) const;
     bool WriteFrameRecord(GuardedBuffer &record,
                           const void *pixels);
@@ -318,6 +347,7 @@ struct SuperPhotoFixture {
     GuardedBuffer input0_;
     GuardedBuffer input1_;
     GuardedBuffer working_inputs_[kFrames];
+    GuardedBuffer submitted_inputs_[kFrames];
     GuardedBuffer output_;
     GuardedBuffer context_;
     GuardedBuffer descriptor_;
