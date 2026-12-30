@@ -5,6 +5,7 @@
  */
 #include <cstdint>
 #include <cstring>
+#include <unistd.h>
 
 #include <hardware/camera.h>
 #include <hardware/camera3.h>
@@ -89,7 +90,14 @@ int DevProcess(const camera3_device_t*, camera3_capture_request_t* request) {
 
 void DevVendorTagOps(const camera3_device_t*, vendor_tag_query_ops_t*) {}
 
-void DevDump(const camera3_device_t*, int) { ++g_dump_calls; }
+void DevDump(const camera3_device_t*, int fd) {
+    ++g_dump_calls;
+    if (fd >= 0) {
+        const char marker[] = "VENDOR_DUMP\n";
+        const ssize_t ignored = ::write(fd, marker, sizeof(marker) - 1);
+        (void)ignored;
+    }
+}
 
 int DevFlush(const camera3_device_t*) { return 0; }
 

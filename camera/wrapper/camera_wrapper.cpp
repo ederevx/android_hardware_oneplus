@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <new>
+#include <unistd.h>
 
 #include <hardware/camera.h>
 #include <hardware/camera3.h>
@@ -82,6 +83,54 @@ int PublicOpen(const hw_module_t* module, const char* id,
 int PublicOpenLegacy(const hw_module_t* module, const char* id,
                      uint32_t version, hw_device_t** device) noexcept;
 
+void AppendCoverageDump(int fd,
+                        const opcamera::DumpSnapshot& snapshot,
+                        void*) noexcept {
+    const auto& out = snapshot.output;
+    char line[512];
+    const int length = std::snprintf(
+        line, sizeof(line),
+        "OpCameraHAL coverage: result_callbacks=%u metadata_only=%u "
+        "output=%u error=%u input=%u invalid=%u yuv420=%u "
+        "implementation_defined=%u blob=%u raw=%u other=%u "
+        "wrapped_devices=%u unsupported_version_passthroughs=%u "
+        "session_capacity_passthroughs=%u stream_config_overflow=%u\n",
+        out.result_callbacks, out.metadata_only_callbacks, out.output_buffers,
+        out.error_buffers, out.input_buffers, out.invalid_results,
+        out.kinds[static_cast<size_t>(opcamera::OutputKind::Yuv420)],
+        out.kinds[static_cast<size_t>(
+            opcamera::OutputKind::ImplementationDefined)],
+        out.kinds[static_cast<size_t>(opcamera::OutputKind::Blob)],
+        out.kinds[static_cast<size_t>(opcamera::OutputKind::Raw)],
+        out.kinds[static_cast<size_t>(opcamera::OutputKind::Other)],
+        snapshot.wrapped_devices, snapshot.unsupported_version_passthroughs,
+        snapshot.session_capacity_passthroughs,
+        snapshot.stream_config_overflow);
+    if (fd < 0 || length <= 0) {
+        return;
+    }
+    const size_t count = static_cast<size_t>(length) < sizeof(line)
+                             ? static_cast<size_t>(length)
+                             : sizeof(line) - 1;
+    size_t offset = 0;
+    unsigned int interruptions = 0;
+    // Deliberate diagnostic retry budget for EINTR before giving up.
+    constexpr unsigned int kMaxInterruptions = 3;
+    while (offset < count) {
+        const ssize_t written = ::write(fd, line + offset, count - offset);
+        if (written > 0) {
+            offset += static_cast<size_t>(written);
+            continue;
+        }
+        if (written < 0 && errno == EINTR &&
+            interruptions < kMaxInterruptions) {
+            ++interruptions;
+            continue;
+        }
+        break;
+    }
+}
+
 __attribute__((constructor))
 void InitializeCameraWrapper() noexcept {
     auto& public_module = HAL_MODULE_INFO_SYM;
@@ -100,7 +149,8 @@ void InitializeCameraWrapper() noexcept {
 
     storage.forwarder =
         ::new (storage.forwarder_storage) CameraForwarder(
-            *storage.vendor.module, *accounting, &public_module.common);
+            *storage.vendor.module, *accounting, &public_module.common,
+            &AppendCoverageDump, nullptr);
 
     const camera_module_t& internal = storage.forwarder->module();
     storage.methods = *internal.common.methods;
