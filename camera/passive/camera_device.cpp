@@ -17,9 +17,6 @@ namespace opcamera {
 
 namespace {
 
-// Bounds wrapper close waiting for a stalled callback without blocking camera availability.
-constexpr std::chrono::milliseconds kCallbackDrainBudget{100};
-
 DeviceSlot* SlotFromDevice(const camera3_device_t* device) noexcept {
     return reinterpret_cast<DeviceSlot*>(const_cast<camera3_device_t*>(device));
 }
@@ -309,9 +306,9 @@ void DeferClosedSlot(CallbackShim* shim) noexcept {
 bool DrainCallbacks(ForwarderState* forwarder, CallbackShim* shim) noexcept {
 #if defined(OPCAMERA_HOST_TEST)
     const std::chrono::milliseconds budget(
-        forwarder != nullptr ? forwarder->drain_budget_ms : 100);
+        forwarder != nullptr ? forwarder->drain_budget_ms : kCallbackDrainBudgetMs);
 #else
-    const std::chrono::milliseconds budget = kCallbackDrainBudget;
+    const std::chrono::milliseconds budget(kCallbackDrainBudgetMs);
 #endif
     bool hook_ran = false;
     std::chrono::steady_clock::time_point deadline{};

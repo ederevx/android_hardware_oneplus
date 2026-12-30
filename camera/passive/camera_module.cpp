@@ -95,7 +95,7 @@ CameraForwarder::CameraForwarder(const camera_module_t& vendor,
 #if defined(OPCAMERA_HOST_TEST)
     state_.on_drain_wait = nullptr;
     state_.drain_context = nullptr;
-    state_.drain_budget_ms = 100;
+    state_.drain_budget_ms = kCallbackDrainBudgetMs;
 #endif
     state_.next_shim.store(0, std::memory_order_relaxed);
     for (CallbackShim& shim : state_.shims) {

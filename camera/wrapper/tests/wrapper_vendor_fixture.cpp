@@ -162,8 +162,8 @@ int WrapperFixtureDumpWriteCalls() {
 }
 
 __attribute__((visibility("default")))
-void WrapperFixtureSetSkipDumpWrite(int enabled) {
-    DumpFixture::Instance().SetSkipWrite(enabled != 0);
+void WrapperFixtureSetSkipDumpWrite(int skip) {
+    DumpFixture::Instance().SetSkipWrite(skip != 0);
 }
 
 __attribute__((visibility("default")))
