@@ -11,6 +11,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from camera_source_text import strip_comments
+
 PASSIVE_BP = "hardware/oneplus/camera/passive/Android.bp"
 PASSIVE_DIR = "hardware/oneplus/camera/passive"
 WRAPPER_BP = "hardware/oneplus/camera/wrapper/Android.bp"
@@ -54,11 +56,6 @@ BANNED = [
      r"libopcamera_native_modules|\bdo_|\binit_op_"),
 ]
 BANNED_HAL_PATH = re.compile(r"/vendor/lib/hw|\blib/hw\b|camera\.msm8998|camera\.[a-z0-9_]+")
-
-
-def strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    return re.sub(r"//[^\n]*", "", text)
 
 
 def extract_module_block(text: str, name: str) -> str:
@@ -200,9 +197,11 @@ def check_structure(root: Path, failures: list[str]) -> None:
         (root / PASSIVE_DIR / "camera_device.cpp").read_text(encoding="utf-8")
     )
     for op in DEVICE_OPS:
+        condition = rf"vendor_ops->{op}\s*!=\s*nullptr"
         pattern = (
-            rf"wrapper_ops->{op}\s*=\s*vendor_ops->{op}\s*!=\s*nullptr"
-            rf"[^;]*?:\s*nullptr\s*;"
+            rf"wrapper_ops->{op}\s*=\s*"
+            rf"(?:{condition}|\(\s*{condition}\s*\))"
+            rf"\s*\?\s*&\w+Trampoline\s*:\s*nullptr\s*;"
         )
         if re.search(pattern, device_code, re.DOTALL) is None:
             failures.append(f"camera_device.cpp does not mirror optional pointer for {op}")
@@ -277,6 +276,21 @@ def run_self_test() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         base = build_fixture(Path(tmp), script)
         cases.append(("accepts the valid passive contract fixture", not check_contract(base)))
+        quoted_line = 'const char* p = "// keep";\n'
+        cases.append(("preserves quoted // comments",
+                      strip_comments(quoted_line) == quoted_line))
+        quoted_block = 'const char* p = "/* keep */";\n'
+        cases.append(("preserves quoted /* */ comments",
+                      strip_comments(quoted_block) == quoted_block))
+        escaped = 'const char* p = "escaped \\\" // keep";\n'
+        cases.append(("preserves escaped quotes before comment text",
+                      strip_comments(escaped) == escaped))
+        real_comments = 'int x; // gone\nint y; /* gone */\n'
+        cases.append(("strips real line and block comments",
+                      strip_comments(real_comments) == 'int x; \nint y;  \n'))
+        cases.append(("preserves token separation across block comments",
+                      strip_comments("int/**/do_dotfix();") ==
+                      "int do_dotfix();"))
 
         def mutation_case(name: str, mutate) -> None:
             target = Path(tmp) / ("case-" + str(len(cases)))
@@ -362,6 +376,45 @@ def run_self_test() -> int:
             ),
         )
         mutation_case(
+            "rejects observer-only dump publication",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    wrapper_ops->dump =\n"
+                "        vendor_ops->dump != nullptr ? &DumpTrampoline : nullptr;",
+                "    wrapper_ops->dump =\n"
+                "        (vendor_ops->dump != nullptr || "
+                "state->dump_observer != nullptr)\n"
+                "            ? &DumpTrampoline\n"
+                "            : nullptr;",
+            ),
+        )
+        mutation_case(
+            "rejects unparenthesized observer-only dump publication",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    wrapper_ops->dump =\n"
+                "        vendor_ops->dump != nullptr ? &DumpTrampoline : nullptr;",
+                "    wrapper_ops->dump =\n"
+                "        vendor_ops->dump != nullptr || "
+                "state->dump_observer != nullptr\n"
+                "            ? &DumpTrampoline\n"
+                "            : nullptr;",
+            ),
+        )
+        parenthesized = Path(tmp) / "parenthesized-vendor-dump"
+        shutil.copytree(base, parenthesized)
+        replace_file(
+            parenthesized, "hardware/oneplus/camera/passive/camera_device.cpp",
+            "    wrapper_ops->dump =\n"
+            "        vendor_ops->dump != nullptr ? &DumpTrampoline : nullptr;",
+            "    wrapper_ops->dump =\n"
+            "        (vendor_ops->dump != nullptr)\n"
+            "            ? &DumpTrampoline\n"
+            "            : nullptr;",
+        )
+        cases.append(("accepts parenthesized vendor-only dump",
+                      not check_contract(parenthesized)))
+        mutation_case(
             "rejects extra whole-static library dependency",
             lambda t: replace_file(
                 t, PASSIVE_BP,
@@ -390,6 +443,37 @@ def run_self_test() -> int:
             "rejects tampered existing checker",
             lambda t: append_file(t, EXISTING_CHECKER, "\n# tampered\n"),
         )
+        mutation_case(
+            "rejects forbidden token inside quoted // string",
+            lambda t: append_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                '\nstatic const char* p = "// do_dotfix";\n'),
+        )
+        mutation_case(
+            "rejects forbidden token inside quoted /* */ string",
+            lambda t: append_file(
+                t, "hardware/oneplus/camera/passive/camera_module.cpp",
+                '\nstatic const char* p = "/* dlopen */";\n'),
+        )
+        mutation_case(
+            "rejects forbidden declaration after comments",
+            lambda t: append_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "\n// note\n/* block */\nint do_dotfix();\n"),
+        )
+        mutation_case(
+            "rejects forbidden declaration split by block comment",
+            lambda t: append_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "\nint/**/do_filter();\n"),
+        )
+        comments_only = Path(tmp) / "comments-only"
+        shutil.copytree(base, comments_only)
+        append_file(
+            comments_only, "hardware/oneplus/camera/passive/camera_module.cpp",
+            "\n// do_dotfix dlopen\n/* do_dotfix dlopen */\n")
+        cases.append(("ignores banned words in real comments",
+                      not check_contract(comments_only)))
 
     failures = 0
     for name, passed in cases:
