@@ -58,8 +58,11 @@ APPROVED_AVAILABILITY_BODY = (
     'available=false");returnfalse;'
 )
 
+# Routes describe processing ownership, not runtime availability.
+# Vendor controls pass through unchanged.
 FEATURE_ROUTING = {
     "deterministic_single_frame_corrections": "passive",
+    "calibrated_single_frame_color_lut": "passive",
     "measured_dotfix": "passive_deferred",
     "sensor_fpn_color_shading_noise": "passive",
     "video_frame_corrections": "passive",
@@ -73,6 +76,8 @@ FEATURE_ROUTING = {
     "computational_auto": "camerax_extensions",
     "pro_manual": "camera2_ui",
     "raw": "deferred",
+    "eis": "deferred",
+    "general_color_lut": "deferred",
     "protected": "bypass",
 }
 
@@ -106,6 +111,7 @@ ROUTING_CATEGORIES = {
 def check_matrix(routing: dict[str, str], failures: list[str]) -> None:
     required_passive = {
         "deterministic_single_frame_corrections",
+        "calibrated_single_frame_color_lut",
         "sensor_fpn_color_shading_noise",
         "video_frame_corrections",
     }
@@ -114,8 +120,9 @@ def check_matrix(routing: dict[str, str], failures: list[str]) -> None:
         "superphoto_clear_image", "multi_frame_denoise", "deblur_burst",
         "computational_auto",
     }
-    required_features = required_passive | required_extension | {
-        "measured_dotfix", "pro_manual", "raw", "protected"}
+    required_deferred = {"raw", "eis", "general_color_lut"}
+    required_features = required_passive | required_extension | \
+        required_deferred | {"measured_dotfix", "pro_manual", "protected"}
     unknown = sorted(set(routing.values()) - ROUTING_CATEGORIES)
     if unknown:
         failures.append(
@@ -125,16 +132,18 @@ def check_matrix(routing: dict[str, str], failures: list[str]) -> None:
     passive = {k for k, v in routing.items() if v == "passive"}
     extensions = {k for k, v in routing.items()
                   if v == "camerax_extensions"}
+    deferred = {k for k, v in routing.items() if v == "deferred"}
     if passive != required_passive:
         failures.append("passive correction feature matrix changed")
     if extensions != required_extension:
         failures.append("CameraX Extensions feature matrix changed")
+    if deferred != required_deferred:
+        failures.append("deferred feature matrix changed")
     if routing.get("measured_dotfix") != "passive_deferred":
         failures.append("measured dotfix routing must remain passive_deferred")
     if routing.get("pro_manual") != "camera2_ui" or \
-       routing.get("raw") != "deferred" or \
        routing.get("protected") != "bypass":
-        failures.append("pro/manual, RAW or protected routing changed")
+        failures.append("pro/manual or protected routing changed")
 
 
 def check_sources(root: Path, failures: list[str]) -> None:
@@ -355,12 +364,32 @@ def run_self_test() -> int:
     cases.append(("rejects unknown routing category", matrix_case(mutated)))
     for feature in (
         "deterministic_single_frame_corrections",
+        "calibrated_single_frame_color_lut",
         "sensor_fpn_color_shading_noise",
         "video_frame_corrections",
     ):
         mutated = dict(FEATURE_ROUTING)
         mutated[feature] = "passive_deferred"
         cases.append((f"rejects deferred {feature}", matrix_case(mutated)))
+    for feature, category in (
+        ("eis", "passive"),
+        ("eis", "passive_deferred"),
+        ("eis", "camerax_extensions"),
+        ("general_color_lut", "passive"),
+        ("general_color_lut", "camerax_extensions"),
+        ("calibrated_single_frame_color_lut", "camerax_extensions"),
+    ):
+        mutated = dict(FEATURE_ROUTING)
+        mutated[feature] = category
+        cases.append((f"rejects {category} {feature}", matrix_case(mutated)))
+    for feature in (
+        "calibrated_single_frame_color_lut",
+        "eis",
+        "general_color_lut",
+    ):
+        mutated = dict(FEATURE_ROUTING)
+        del mutated[feature]
+        cases.append((f"rejects missing {feature}", matrix_case(mutated)))
     quoted_line = 'const char* p = "// keep";\n'
     cases.append(("preserves quoted // comments",
                   strip_comments(quoted_line) == quoted_line))
