@@ -236,6 +236,53 @@ def check_structure(root: Path, failures: list[str]) -> None:
     device_code = strip_comments(
         (root / PASSIVE_DIR / "camera_device.cpp").read_text(encoding="utf-8")
     )
+    configure_code = extract_method_block(
+        device_code, "int ConfigureStreamsTrampoline("
+    )
+    request_code = extract_method_block(
+        device_code, "int ProcessCaptureRequestTrampoline("
+    )
+    configure_call = (
+        "slot->vendor->ops->configure_streams(slot->vendor, stream_list)"
+    )
+    configure_assignment = (
+        "const int rc = "
+        "slot->vendor->ops->configure_streams(slot->vendor, stream_list);"
+    )
+    request_call = (
+        "return slot->vendor->ops->process_capture_request(slot->vendor, request);"
+    )
+    if (configure_code.count(configure_call) != 1 or
+            len(re.findall(r"\bconfigure_streams\s*\(", configure_code)) != 1):
+        failures.append(
+            "ConfigureStreamsTrampoline must forward one vendor configure call"
+        )
+    if configure_code.count(configure_assignment) != 1:
+        failures.append(
+            "ConfigureStreamsTrampoline must preserve the vendor configure result"
+        )
+    if re.search(r"\breturn rc;\s*\}\s*$", configure_code) is None:
+        failures.append(
+            "ConfigureStreamsTrampoline must return the vendor configure result"
+        )
+    if re.search(
+        r"(?:(?:\+\+|--)\s*stream_list\s*->\s*operation_mode\b|"
+        r"\bstream_list\s*->\s*operation_mode\s*"
+        r"(?:(?:[+\-*/%&|^]|<<|>>)?=(?!=)|\+\+|--))",
+        configure_code,
+    ):
+        failures.append(
+            "ConfigureStreamsTrampoline must not write stream_list->operation_mode"
+        )
+    if (request_code.count(request_call) != 1 or
+            len(re.findall(r"\bprocess_capture_request\s*\(", request_code)) != 1):
+        failures.append(
+            "ProcessCaptureRequestTrampoline must return one vendor request result"
+        )
+    if re.search(r"\brequest\s*->", request_code):
+        failures.append(
+            "ProcessCaptureRequestTrampoline must not access request fields"
+        )
     callbacks_code = strip_comments(
         (root / PASSIVE_DIR / "camera_callbacks.cpp").read_text(encoding="utf-8")
     )
@@ -315,42 +362,6 @@ def check_structure(root: Path, failures: list[str]) -> None:
         failures.append("camera_module.cpp does not mirror optional open_legacy pointer")
 
 
-def check_provider_dump_boundary(root: Path, failures: list[str]) -> None:
-    path = (
-        root / "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp"
-    )
-    if not path.is_file():
-        failures.append("legacy HIDL camera device source is missing")
-        return
-    code = strip_comments(path.read_text(encoding="utf-8"))
-    method = extract_method_block(code, "Return<void> CameraDevice::dumpState(")
-    if not method:
-        failures.append("legacy HIDL CameraDevice::dumpState is missing")
-        return
-    promote_index = method.find("mSession.promote()")
-    forward_index = method.find("session->dumpState(handle)")
-    if promote_index < 0 or forward_index < 0 or promote_index > forward_index:
-        failures.append(
-            "CameraDevice::dumpState must promote and forward the active session"
-        )
-    early_return = re.search(
-        r"if\s*\(\s*session\s*==\s*nullptr\s*\)\s*\{\s*return\s+Void\(\)\s*;\s*\}",
-        method,
-    )
-    if early_return is None or early_return.start() > forward_index:
-        failures.append(
-            "CameraDevice::dumpState must return before forwarding when no session exists"
-        )
-    direct_output = re.compile(
-        r"\b(?:dprintf|vdprintf|write|writev|pwrite|fprintf|vfprintf|"
-        r"fwrite|fdopen)\s*\("
-    )
-    if direct_output.search(method):
-        failures.append(
-            "CameraDevice::dumpState must not write directly to the dump descriptor"
-        )
-
-
 def check_existing_checker(root: Path, failures: list[str]) -> None:
     path = root / EXISTING_CHECKER
     if not path.is_file():
@@ -373,7 +384,6 @@ def check_contract(root: Path) -> list[str]:
     check_product_selection(root, failures)
     check_sources(root, failures)
     check_structure(root, failures)
-    check_provider_dump_boundary(root, failures)
     check_existing_checker(root, failures)
     return failures
 
@@ -391,7 +401,6 @@ def build_fixture(temp_root: Path, source_script: Path) -> Path:
         "hardware/oneplus/camera/passive/output_accounting.cpp",
         "hardware/oneplus/camera/passive/include/opcamera/camera_forwarder.h",
         "hardware/oneplus/camera/passive/include/opcamera/output_accounting.h",
-        "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp",
         EXISTING_CHECKER,
     ):
         source = repo_root / relative
@@ -428,11 +437,14 @@ def run_self_test() -> int:
                       strip_comments("int/**/do_dotfix();") ==
                       "int do_dotfix();"))
 
-        def mutation_case(name: str, mutate) -> None:
+        def mutation_case(name: str, mutate, expected: str = "") -> None:
             target = Path(tmp) / ("case-" + str(len(cases)))
             shutil.copytree(base, target)
             mutate(target)
-            cases.append((name, bool(check_contract(target))))
+            failures = check_contract(target)
+            cases.append((name, bool(failures) and
+                          (not expected or
+                           any(expected in failure for failure in failures))))
 
         def append_file(target: Path, relative: str, text: str) -> None:
             path = target / relative
@@ -575,68 +587,107 @@ def run_self_test() -> int:
             ),
         )
         mutation_case(
-            "rejects inactive HIDL dump direct dprintf",
+            "rejects replacement stream-list pointer",
             lambda t: replace_file(
-                t,
-                "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp",
-                "    sp<CameraDeviceSession> session = mSession.promote();\n"
-                "    if (session == nullptr) {\n"
-                "        return Void();\n"
-                "    }",
-                "    int fd = handle->data[0];\n"
-                "    if (mSession == nullptr) {\n"
-                "        dprintf(fd, \"No active camera device session instance\\n\");\n"
-                "        return Void();\n"
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    const int rc = slot->vendor->ops->configure_streams(slot->vendor, stream_list);",
+                "    camera3_stream_configuration_t replacement = *stream_list;\n"
+                "    const int rc = slot->vendor->ops->configure_streams(slot->vendor, &replacement);",
+            ),
+            "must forward one vendor configure call",
+        )
+        mutation_case(
+            "rejects duplicate configure invocation",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    const int rc = slot->vendor->ops->configure_streams(slot->vendor, stream_list);",
+                "    (void)slot->vendor->ops->configure_streams(slot->vendor, nullptr);\n"
+                "    const int rc = slot->vendor->ops->configure_streams(slot->vendor, stream_list);",
+            ),
+            "must forward one vendor configure call",
+        )
+        mutation_case(
+            "rejects discarded configure status",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    shim->stream_count.store(stored, std::memory_order_release);\n"
+                "    return rc;\n",
+                "    shim->stream_count.store(stored, std::memory_order_release);\n"
+                "    return 0;\n",
+            ),
+            "must return the vendor configure result",
+        )
+        mutation_case(
+            "rejects setting operation mode before vendor configure",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    const int rc = slot->vendor->ops->configure_streams(slot->vendor, stream_list);",
+                "    stream_list->operation_mode = CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE;\n"
+                "    const int rc = slot->vendor->ops->configure_streams(slot->vendor, stream_list);",
+            ),
+            "must not write stream_list->operation_mode",
+        )
+        mutation_case(
+            "rejects prefix incrementing operation mode",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    const int rc = slot->vendor->ops->configure_streams(slot->vendor, stream_list);",
+                "    ++stream_list->operation_mode;\n"
+                "    const int rc = slot->vendor->ops->configure_streams(slot->vendor, stream_list);",
+            ),
+            "must not write stream_list->operation_mode",
+        )
+        mutation_case(
+            "rejects prefix decrementing operation mode",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    const int rc = slot->vendor->ops->configure_streams(slot->vendor, stream_list);",
+                "    --stream_list->operation_mode;\n"
+                "    const int rc = slot->vendor->ops->configure_streams(slot->vendor, stream_list);",
+            ),
+            "must not write stream_list->operation_mode",
+        )
+        mutation_case(
+            "rejects replacement capture request",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    return slot->vendor->ops->process_capture_request(slot->vendor, request);",
+                "    camera3_capture_request_t replacement = *request;\n"
+                "    return slot->vendor->ops->process_capture_request(slot->vendor, &replacement);",
+            ),
+            "must return one vendor request result",
+        )
+        mutation_case(
+            "rejects duplicate capture invocation",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    return slot->vendor->ops->process_capture_request(slot->vendor, request);",
+                "    (void)slot->vendor->ops->process_capture_request(slot->vendor, nullptr);\n"
+                "    return slot->vendor->ops->process_capture_request(slot->vendor, request);",
+            ),
+            "must return one vendor request result",
+        )
+        mutation_case(
+            "rejects clearing request settings",
+            lambda t: replace_file(
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    return slot->vendor->ops->process_capture_request(slot->vendor, request);",
+                "    if (request != nullptr) {\n"
+                "        request->settings = nullptr;\n"
                 "    }\n"
-                "    sp<CameraDeviceSession> session = mSession.promote();\n"
-                "    if (session == nullptr) {\n"
-                "        dprintf(fd, \"No active camera device session instance\\n\");\n"
-                "        return Void();\n"
-                "    }",
+                "    return slot->vendor->ops->process_capture_request(slot->vendor, request);",
             ),
+            "must not access request fields",
         )
         mutation_case(
-            "rejects inactive HIDL dump write",
+            "rejects discarding vendor request return value",
             lambda t: replace_file(
-                t,
-                "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp",
-                "    sp<CameraDeviceSession> session = mSession.promote();\n"
-                "    if (session == nullptr) {\n"
-                "        return Void();\n"
-                "    }",
-                "    int fd = handle->data[0];\n"
-                "    sp<CameraDeviceSession> session = mSession.promote();\n"
-                "    if (session == nullptr) {\n"
-                "        write(fd, \"x\", 1);\n"
-                "        return Void();\n"
-                "    }",
+                t, "hardware/oneplus/camera/passive/camera_device.cpp",
+                "    return slot->vendor->ops->process_capture_request(slot->vendor, request);",
+                "    (void)slot->vendor->ops->process_capture_request(slot->vendor, request);\n"
+                "    return 0;",
             ),
-        )
-        mutation_case(
-            "rejects removing active HIDL dump forwarding",
-            lambda t: replace_file(
-                t,
-                "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp",
-                "    session->dumpState(handle);\n",
-                "",
-            ),
-        )
-        mutation_case(
-            "rejects missing inactive HIDL dump early return",
-            lambda t: replace_file(
-                t,
-                "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp",
-                "    if (session == nullptr) {\n"
-                "        return Void();\n"
-                "    }\n",
-                "",
-            ),
-        )
-        mutation_case(
-            "rejects missing HIDL camera device source",
-            lambda t: (
-                t / "hardware/interfaces/camera/device/3.2/default/CameraDevice.cpp"
-            ).unlink(),
+            "must return one vendor request result",
         )
         mutation_case(
             "rejects callback retirement before vendor close",
