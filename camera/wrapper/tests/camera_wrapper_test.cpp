@@ -182,7 +182,10 @@ void TestOpenAndCallbacks(const camera_module_t* module,
     camera3_stream_configuration_t config{};
     config.num_streams = 1;
     config.streams = streams;
-    Check(device->ops->configure_streams(device, &config) == 0,
+    config.operation_mode =
+        CAMERA3_STREAM_CONFIGURATION_CONSTRAINED_HIGH_SPEED_MODE;
+    const int configure_rc = device->ops->configure_streams(device, &config);
+    Check(configure_rc == 0,
           "configure_streams reaches the vendor device");
     const camera_metadata_t* default_settings =
         device->ops->construct_default_request_settings(
@@ -228,6 +231,10 @@ void TestOpenAndCallbacks(const camera_module_t* module,
         ? reinterpret_cast<ControlConfig>(
               dlsym(fixture, "WrapperFixtureLastConfig"))
         : nullptr;
+    auto last_operation_mode = fixture != nullptr
+        ? reinterpret_cast<uint32_t (*)()>(
+              dlsym(fixture, "WrapperFixtureLastOperationMode"))
+        : nullptr;
     auto last_request = fixture != nullptr
         ? reinterpret_cast<ControlRequest>(
               dlsym(fixture, "WrapperFixtureLastRequest"))
@@ -254,10 +261,17 @@ void TestOpenAndCallbacks(const camera_module_t* module,
     Check(open_calls != nullptr && configure_calls != nullptr &&
               process_calls != nullptr && close_calls != nullptr &&
               dump_calls != nullptr && last_config != nullptr &&
+              last_operation_mode != nullptr &&
               last_request != nullptr && last_request_settings != nullptr &&
               last_request_frame_number != nullptr &&
               set_process_result != nullptr,
           "vendor fixture controls resolve");
+    Check(last_config != nullptr &&
+              last_operation_mode != nullptr &&
+              last_config() == &config &&
+              last_operation_mode() ==
+                  CAMERA3_STREAM_CONFIGURATION_CONSTRAINED_HIGH_SPEED_MODE,
+          "vendor receives the original constrained high-speed configuration");
 
     const camera_metadata_t* expected_metadata =
         reinterpret_cast<const camera_metadata_t*>(
@@ -366,7 +380,7 @@ void TestOpenAndCallbacks(const camera_module_t* module,
     if (open_calls != nullptr && configure_calls != nullptr &&
         process_calls != nullptr && close_calls != nullptr &&
         dump_calls != nullptr && last_config != nullptr &&
-        last_request != nullptr) {
+        last_operation_mode != nullptr && last_request != nullptr) {
         Check(open_calls() == 1 && configure_calls() == 1 &&
                   process_calls() == 3 && dump_calls() == 1 &&
                   close_calls() == 1,

@@ -21,6 +21,7 @@ int g_open_calls = 0;
 int g_configure_calls = 0;
 int g_close_calls = 0;
 camera3_stream_configuration_t* g_last_config = nullptr;
+uint32_t g_last_operation_mode = 0;
 
 struct ProcessState {
     int process_calls = 0;
@@ -64,6 +65,7 @@ int DevInitialize(const camera3_device_t* device,
 int DevConfigure(const camera3_device_t*, camera3_stream_configuration_t* config) {
     ++g_configure_calls;
     g_last_config = config;
+    g_last_operation_mode = config != nullptr ? config->operation_mode : 0;
     return 0;
 }
 
@@ -199,6 +201,11 @@ void WrapperFixtureSetSkipDumpWrite(int skip) {
 __attribute__((visibility("default")))
 camera3_stream_configuration_t* WrapperFixtureLastConfig() {
     return g_last_config;
+}
+
+__attribute__((visibility("default")))
+uint32_t WrapperFixtureLastOperationMode() {
+    return g_last_operation_mode;
 }
 
 __attribute__((visibility("default")))

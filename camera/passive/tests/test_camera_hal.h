@@ -110,6 +110,7 @@ struct FakeDevice {
     int initialize_calls = 0;
     int configure_calls = 0;
     camera3_stream_configuration_t* last_stream_list = nullptr;
+    uint32_t last_operation_mode = 0;
     int register_calls = 0;
     const camera3_stream_buffer_set_t* last_buffer_set = nullptr;
     int construct_calls = 0;
@@ -185,6 +186,7 @@ struct FakeDevice {
         FakeDevice* fake = FromDevice(dev);
         ++fake->configure_calls;
         fake->last_stream_list = list;
+        fake->last_operation_mode = list != nullptr ? list->operation_mode : 0;
         return fake->configure_rc;
     }
 

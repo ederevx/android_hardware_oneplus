@@ -107,9 +107,15 @@ void TestDeviceOperations() {
               f.fake.last_stream_list == &config,
           "configure_streams forwards error and exact stream list");
     f.fake.configure_rc = 0;
-    Check(f.device->ops->configure_streams(f.device, &config) == 0 &&
-              f.fake.configure_calls == 2,
-          "configure_streams forwards success");
+    config.operation_mode =
+        CAMERA3_STREAM_CONFIGURATION_CONSTRAINED_HIGH_SPEED_MODE;
+    const int configure_rc = f.device->ops->configure_streams(f.device, &config);
+    Check(configure_rc == 0 &&
+              f.fake.configure_calls == 2 &&
+              f.fake.last_stream_list == &config &&
+              f.fake.last_operation_mode ==
+                  CAMERA3_STREAM_CONFIGURATION_CONSTRAINED_HIGH_SPEED_MODE,
+          "configure_streams forwards success and constrained high-speed mode");
     Check(stream_a.priv == reinterpret_cast<void*>(static_cast<uintptr_t>(0x1100)) &&
               stream_a.usage == 0x33 && stream_a.max_buffers == 4 &&
               stream_b.priv == reinterpret_cast<void*>(static_cast<uintptr_t>(0x1200)) &&
