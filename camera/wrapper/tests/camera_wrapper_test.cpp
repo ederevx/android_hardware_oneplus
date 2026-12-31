@@ -90,6 +90,7 @@ using ControlConfig = camera3_stream_configuration_t* (*)();
 using ControlRequest = camera3_capture_request_t* (*)();
 using ControlSettings = const camera_metadata_t* (*)();
 using ControlFrameNumber = uint32_t (*)();
+using ControlConfigureResult = void (*)(int);
 using ControlProcessResult = void (*)(int);
 
 void* OpenWrapper(const std::string& path) {
@@ -235,6 +236,10 @@ void TestOpenAndCallbacks(const camera_module_t* module,
         ? reinterpret_cast<uint32_t (*)()>(
               dlsym(fixture, "WrapperFixtureLastOperationMode"))
         : nullptr;
+    auto set_configure_result = fixture != nullptr
+        ? reinterpret_cast<ControlConfigureResult>(
+              dlsym(fixture, "WrapperFixtureSetConfigureResult"))
+        : nullptr;
     auto last_request = fixture != nullptr
         ? reinterpret_cast<ControlRequest>(
               dlsym(fixture, "WrapperFixtureLastRequest"))
@@ -264,6 +269,7 @@ void TestOpenAndCallbacks(const camera_module_t* module,
               last_operation_mode != nullptr &&
               last_request != nullptr && last_request_settings != nullptr &&
               last_request_frame_number != nullptr &&
+              set_configure_result != nullptr &&
               set_process_result != nullptr,
           "vendor fixture controls resolve");
     Check(last_config != nullptr &&
@@ -272,6 +278,39 @@ void TestOpenAndCallbacks(const camera_module_t* module,
               last_operation_mode() ==
                   CAMERA3_STREAM_CONFIGURATION_CONSTRAINED_HIGH_SPEED_MODE,
           "vendor receives the original constrained high-speed configuration");
+
+    camera3_stream_configuration_t rejected_config = config;
+    if (set_configure_result != nullptr) {
+        set_configure_result(-EINVAL);
+    }
+    const int rejected_configure_rc =
+        device->ops->configure_streams(device, &rejected_config);
+    Check(rejected_configure_rc == -EINVAL &&
+              configure_calls != nullptr && configure_calls() == 2 &&
+              last_config != nullptr && last_config() == &rejected_config &&
+              last_operation_mode != nullptr &&
+              last_operation_mode() ==
+                  CAMERA3_STREAM_CONFIGURATION_CONSTRAINED_HIGH_SPEED_MODE &&
+              rejected_config.operation_mode ==
+                  CAMERA3_STREAM_CONFIGURATION_CONSTRAINED_HIGH_SPEED_MODE &&
+              rejected_config.streams == streams,
+          "vendor preserves rejected constrained high-speed configuration");
+    if (set_configure_result != nullptr) {
+        set_configure_result(0);
+    }
+    config.operation_mode = CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE;
+    const int normal_configure_rc =
+        device->ops->configure_streams(device, &config);
+    Check(normal_configure_rc == 0 &&
+              configure_calls != nullptr && configure_calls() == 3 &&
+              last_config != nullptr && last_config() == &config &&
+              last_operation_mode != nullptr &&
+              last_operation_mode() ==
+                  CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE &&
+              config.operation_mode ==
+                  CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE &&
+              config.streams == streams,
+          "vendor receives normal configuration after rejection");
 
     const camera_metadata_t* expected_metadata =
         reinterpret_cast<const camera_metadata_t*>(
@@ -381,7 +420,7 @@ void TestOpenAndCallbacks(const camera_module_t* module,
         process_calls != nullptr && close_calls != nullptr &&
         dump_calls != nullptr && last_config != nullptr &&
         last_operation_mode != nullptr && last_request != nullptr) {
-        Check(open_calls() == 1 && configure_calls() == 1 &&
+        Check(open_calls() == 1 && configure_calls() == 3 &&
                   process_calls() == 3 && dump_calls() == 1 &&
                   close_calls() == 1,
               "vendor operations received exactly three process calls through wrapper");

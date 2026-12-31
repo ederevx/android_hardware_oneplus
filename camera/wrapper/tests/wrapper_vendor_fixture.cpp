@@ -18,10 +18,7 @@ camera3_device_t g_device{};
 camera3_device_ops_t g_ops{};
 const camera3_callback_ops_t* g_callbacks = nullptr;
 int g_open_calls = 0;
-int g_configure_calls = 0;
 int g_close_calls = 0;
-camera3_stream_configuration_t* g_last_config = nullptr;
-uint32_t g_last_operation_mode = 0;
 
 struct ProcessState {
     int process_calls = 0;
@@ -62,11 +59,38 @@ int DevInitialize(const camera3_device_t* device,
     return 0;
 }
 
+class ConfigureFixture final {
+  public:
+    static ConfigureFixture& Instance() noexcept {
+        static ConfigureFixture fixture;
+        return fixture;
+    }
+
+    int Configure(camera3_stream_configuration_t* config) noexcept {
+        ++calls_;
+        last_config_ = config;
+        last_operation_mode_ = config != nullptr ? config->operation_mode : 0;
+        return result_;
+    }
+
+    int Calls() const noexcept { return calls_; }
+    camera3_stream_configuration_t* LastConfig() const noexcept {
+        return last_config_;
+    }
+    uint32_t LastOperationMode() const noexcept {
+        return last_operation_mode_;
+    }
+    void SetResult(int result) noexcept { result_ = result; }
+
+  private:
+    int calls_ = 0;
+    int result_ = 0;
+    camera3_stream_configuration_t* last_config_ = nullptr;
+    uint32_t last_operation_mode_ = 0;
+};
+
 int DevConfigure(const camera3_device_t*, camera3_stream_configuration_t* config) {
-    ++g_configure_calls;
-    g_last_config = config;
-    g_last_operation_mode = config != nullptr ? config->operation_mode : 0;
-    return 0;
+    return ConfigureFixture::Instance().Configure(config);
 }
 
 const camera_metadata_t* DevSettings(const camera3_device_t*, int) {
@@ -85,9 +109,11 @@ int DevProcess(const camera3_device_t*, camera3_capture_request_t* request) {
     }
     if (g_callbacks != nullptr && g_callbacks->process_capture_result != nullptr) {
         const camera3_stream_t* output_stream = nullptr;
-        if (g_last_config != nullptr && g_last_config->num_streams > 0 &&
-            g_last_config->streams != nullptr) {
-            output_stream = g_last_config->streams[0];
+        camera3_stream_configuration_t* last_config =
+            ConfigureFixture::Instance().LastConfig();
+        if (last_config != nullptr && last_config->num_streams > 0 &&
+            last_config->streams != nullptr) {
+            output_stream = last_config->streams[0];
         }
         g_output_buffer = camera3_stream_buffer_t{};
         g_output_buffer.stream = const_cast<camera3_stream_t*>(output_stream);
@@ -162,7 +188,9 @@ __attribute__((visibility("default")))
 int WrapperFixtureOpenCalls() { return g_open_calls; }
 
 __attribute__((visibility("default")))
-int WrapperFixtureConfigureCalls() { return g_configure_calls; }
+int WrapperFixtureConfigureCalls() {
+    return ConfigureFixture::Instance().Calls();
+}
 
 __attribute__((visibility("default")))
 int WrapperFixtureProcessCalls() { return g_process.process_calls; }
@@ -175,6 +203,11 @@ const camera_metadata_t* WrapperFixtureLastRequestSettings() {
 __attribute__((visibility("default")))
 uint32_t WrapperFixtureLastRequestFrameNumber() {
     return g_process.frame_number;
+}
+
+__attribute__((visibility("default")))
+void WrapperFixtureSetConfigureResult(int result) {
+    ConfigureFixture::Instance().SetResult(result);
 }
 
 __attribute__((visibility("default")))
@@ -200,12 +233,12 @@ void WrapperFixtureSetSkipDumpWrite(int skip) {
 
 __attribute__((visibility("default")))
 camera3_stream_configuration_t* WrapperFixtureLastConfig() {
-    return g_last_config;
+    return ConfigureFixture::Instance().LastConfig();
 }
 
 __attribute__((visibility("default")))
 uint32_t WrapperFixtureLastOperationMode() {
-    return g_last_operation_mode;
+    return ConfigureFixture::Instance().LastOperationMode();
 }
 
 __attribute__((visibility("default")))

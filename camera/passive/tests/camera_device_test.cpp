@@ -122,6 +122,27 @@ void TestDeviceOperations() {
               config.streams == stream_ptrs,
           "configure_streams preserves stream pointers, priv and fields");
 
+    camera3_stream_configuration_t rejected_config = config;
+    f.fake.configure_rc = -EINVAL;
+    Check(f.device->ops->configure_streams(f.device, &rejected_config) == -EINVAL &&
+              f.fake.configure_calls == 3 &&
+              f.fake.last_stream_list == &rejected_config &&
+              f.fake.last_operation_mode ==
+                  CAMERA3_STREAM_CONFIGURATION_CONSTRAINED_HIGH_SPEED_MODE &&
+              rejected_config.operation_mode ==
+                  CAMERA3_STREAM_CONFIGURATION_CONSTRAINED_HIGH_SPEED_MODE &&
+              rejected_config.streams == stream_ptrs,
+          "configure_streams preserves rejected high-speed configuration");
+    config.operation_mode = CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE;
+    f.fake.configure_rc = 0;
+    Check(f.device->ops->configure_streams(f.device, &config) == 0 &&
+              f.fake.configure_calls == 4 &&
+              f.fake.last_stream_list == &config &&
+              f.fake.last_operation_mode ==
+                  CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE &&
+              config.streams == stream_ptrs,
+          "configure_streams forwards normal configuration after rejection");
+
     const camera_metadata_t* settings =
         reinterpret_cast<const camera_metadata_t*>(static_cast<uintptr_t>(0x2100));
     f.fake.settings_ptr = settings;
