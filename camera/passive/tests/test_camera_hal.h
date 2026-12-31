@@ -117,6 +117,8 @@ struct FakeDevice {
     const camera_metadata_t* settings_ptr = nullptr;
     int process_calls = 0;
     camera3_capture_request_t* last_request = nullptr;
+    const camera_metadata_t* last_request_settings = nullptr;
+    uint32_t last_request_frame_number = 0;
     int vendor_tag_calls = 0;
     vendor_tag_query_ops_t* last_vendor_tag_ops = nullptr;
     int dump_calls = 0;
@@ -208,6 +210,10 @@ struct FakeDevice {
         FakeDevice* fake = FromDevice(dev);
         ++fake->process_calls;
         fake->last_request = request;
+        fake->last_request_settings =
+            request != nullptr ? request->settings : nullptr;
+        fake->last_request_frame_number =
+            request != nullptr ? request->frame_number : 0;
         return fake->process_rc;
     }
 
