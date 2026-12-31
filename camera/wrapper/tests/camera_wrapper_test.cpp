@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
@@ -87,6 +88,9 @@ struct Framework {
 using ControlInt = int (*)();
 using ControlConfig = camera3_stream_configuration_t* (*)();
 using ControlRequest = camera3_capture_request_t* (*)();
+using ControlSettings = const camera_metadata_t* (*)();
+using ControlFrameNumber = uint32_t (*)();
+using ControlProcessResult = void (*)(int);
 
 void* OpenWrapper(const std::string& path) {
     return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -180,8 +184,10 @@ void TestOpenAndCallbacks(const camera_module_t* module,
     config.streams = streams;
     Check(device->ops->configure_streams(device, &config) == 0,
           "configure_streams reaches the vendor device");
-    Check(device->ops->construct_default_request_settings(
-              device, CAMERA3_TEMPLATE_PREVIEW) ==
+    const camera_metadata_t* default_settings =
+        device->ops->construct_default_request_settings(
+            device, CAMERA3_TEMPLATE_PREVIEW);
+    Check(default_settings ==
               reinterpret_cast<const camera_metadata_t*>(
                   static_cast<uintptr_t>(0x2100)),
           "metadata pointer is preserved through the wrapper");
@@ -198,6 +204,46 @@ void TestOpenAndCallbacks(const camera_module_t* module,
         ? reinterpret_cast<ControlBuffers>(
               dlsym(fixture, "WrapperFixtureOutputBuffers"))
         : nullptr;
+    auto open_calls = fixture != nullptr
+        ? reinterpret_cast<ControlInt>(
+              dlsym(fixture, "WrapperFixtureOpenCalls"))
+        : nullptr;
+    auto configure_calls = fixture != nullptr
+        ? reinterpret_cast<ControlInt>(
+              dlsym(fixture, "WrapperFixtureConfigureCalls"))
+        : nullptr;
+    auto process_calls = fixture != nullptr
+        ? reinterpret_cast<ControlInt>(
+              dlsym(fixture, "WrapperFixtureProcessCalls"))
+        : nullptr;
+    auto close_calls = fixture != nullptr
+        ? reinterpret_cast<ControlInt>(
+              dlsym(fixture, "WrapperFixtureCloseCalls"))
+        : nullptr;
+    auto dump_calls = fixture != nullptr
+        ? reinterpret_cast<ControlInt>(
+              dlsym(fixture, "WrapperFixtureDumpCalls"))
+        : nullptr;
+    auto last_config = fixture != nullptr
+        ? reinterpret_cast<ControlConfig>(
+              dlsym(fixture, "WrapperFixtureLastConfig"))
+        : nullptr;
+    auto last_request = fixture != nullptr
+        ? reinterpret_cast<ControlRequest>(
+              dlsym(fixture, "WrapperFixtureLastRequest"))
+        : nullptr;
+    auto last_request_settings = fixture != nullptr
+        ? reinterpret_cast<ControlSettings>(
+              dlsym(fixture, "WrapperFixtureLastRequestSettings"))
+        : nullptr;
+    auto last_request_frame_number = fixture != nullptr
+        ? reinterpret_cast<ControlFrameNumber>(
+              dlsym(fixture, "WrapperFixtureLastRequestFrameNumber"))
+        : nullptr;
+    auto set_process_result = fixture != nullptr
+        ? reinterpret_cast<ControlProcessResult>(
+              dlsym(fixture, "WrapperFixtureSetProcessResult"))
+        : nullptr;
     const camera3_capture_result_t* result_storage =
         last_fixture_result != nullptr ? last_fixture_result() : nullptr;
     const camera3_stream_buffer_t* buffer_storage =
@@ -205,17 +251,40 @@ void TestOpenAndCallbacks(const camera_module_t* module,
     Check(last_fixture_result != nullptr && fixture_buffers != nullptr &&
               result_storage != nullptr && buffer_storage != nullptr,
           "vendor fixture result controls resolve");
+    Check(open_calls != nullptr && configure_calls != nullptr &&
+              process_calls != nullptr && close_calls != nullptr &&
+              dump_calls != nullptr && last_config != nullptr &&
+              last_request != nullptr && last_request_settings != nullptr &&
+              last_request_frame_number != nullptr &&
+              set_process_result != nullptr,
+          "vendor fixture controls resolve");
 
     const camera_metadata_t* expected_metadata =
         reinterpret_cast<const camera_metadata_t*>(
             static_cast<uintptr_t>(0x2200));
+    constexpr uint32_t first_frame = 17;
+    constexpr uint32_t repeating_frame = first_frame + 1;
+    constexpr uint32_t rejected_frame = repeating_frame + 1;
     camera3_capture_request_t request{};
-    request.frame_number = 17;
+    request.frame_number = first_frame;
+    request.settings = default_settings;
+    const int first_rc =
+        device->ops->process_capture_request(device, &request);
+    Check(first_rc == 0 && process_calls != nullptr &&
+              process_calls() == 1 && last_request != nullptr &&
+              last_request() == &request &&
+              last_request_settings != nullptr &&
+              last_request_settings() == default_settings &&
+              last_request_frame_number != nullptr &&
+              last_request_frame_number() == first_frame &&
+              request.frame_number == first_frame &&
+              request.settings == default_settings,
+          "first request preserves pointer, settings and frame number");
     const bool callback_ok =
-        device->ops->process_capture_request(device, &request) == 0 &&
+        first_rc == 0 &&
         framework.results.load() == 1 && framework.received_result &&
         framework.last_result == result_storage &&
-        framework.last_frame_number == 17 &&
+        framework.last_frame_number == first_frame &&
         framework.last_metadata == expected_metadata &&
         framework.last_partial_result == 1 &&
         framework.last_num_output_buffers == 1 &&
@@ -248,40 +317,64 @@ void TestOpenAndCallbacks(const camera_module_t* module,
                   dump.find("wrapped_devices=1") != std::string::npos,
               "vendor dump is preserved before bounded coverage counters");
     }
+
+    camera3_capture_request_t repeating{};
+    repeating.frame_number = repeating_frame;
+    const int repeating_rc =
+        device->ops->process_capture_request(device, &repeating);
+    Check(repeating_rc == 0 && process_calls != nullptr &&
+              process_calls() == 2 && last_request != nullptr &&
+              last_request() == &repeating &&
+              last_request_settings != nullptr &&
+              last_request_settings() == nullptr &&
+              last_request_frame_number != nullptr &&
+              last_request_frame_number() == repeating_frame &&
+              repeating.frame_number == repeating_frame &&
+              repeating.settings == nullptr &&
+              framework.results.load() == 2 &&
+              framework.received_result &&
+              framework.last_frame_number == repeating_frame,
+          "null repeating settings forward without a settings pointer");
+
+    camera3_capture_request_t rejected{};
+    rejected.frame_number = rejected_frame;
+    rejected.settings = default_settings;
+    if (set_process_result != nullptr) {
+        set_process_result(-EINVAL);
+    }
+    const int rejected_rc =
+        device->ops->process_capture_request(device, &rejected);
+    Check(rejected_rc == -EINVAL && process_calls != nullptr &&
+              process_calls() == 3 && last_request != nullptr &&
+              last_request() == &rejected &&
+              last_request_settings != nullptr &&
+              last_request_settings() == default_settings &&
+              last_request_frame_number != nullptr &&
+              last_request_frame_number() == rejected_frame &&
+              rejected.frame_number == rejected_frame &&
+              rejected.settings == default_settings &&
+              framework.results.load() == 2 &&
+              framework.last_frame_number == repeating_frame,
+          "rejected request forwards settings and error without callback");
+    if (set_process_result != nullptr) {
+        set_process_result(0);
+    }
+
     Check(device->ops->flush(device) == 0, "flush forwards");
     Check(out->close(out) == 0, "close forwards");
 
+    if (open_calls != nullptr && configure_calls != nullptr &&
+        process_calls != nullptr && close_calls != nullptr &&
+        dump_calls != nullptr && last_config != nullptr &&
+        last_request != nullptr) {
+        Check(open_calls() == 1 && configure_calls() == 1 &&
+                  process_calls() == 3 && dump_calls() == 1 &&
+                  close_calls() == 1,
+              "vendor operations received exactly three process calls through wrapper");
+        Check(last_config() == &config && last_request() == &rejected,
+              "configure and final process request pointers are preserved");
+    }
     if (fixture != nullptr) {
-        auto open_calls = reinterpret_cast<ControlInt>(
-            dlsym(fixture, "WrapperFixtureOpenCalls"));
-        auto configure_calls = reinterpret_cast<ControlInt>(
-            dlsym(fixture, "WrapperFixtureConfigureCalls"));
-        auto process_calls = reinterpret_cast<ControlInt>(
-            dlsym(fixture, "WrapperFixtureProcessCalls"));
-        auto close_calls = reinterpret_cast<ControlInt>(
-            dlsym(fixture, "WrapperFixtureCloseCalls"));
-        auto dump_calls = reinterpret_cast<ControlInt>(
-            dlsym(fixture, "WrapperFixtureDumpCalls"));
-        auto last_config = reinterpret_cast<ControlConfig>(
-            dlsym(fixture, "WrapperFixtureLastConfig"));
-        auto last_request = reinterpret_cast<ControlRequest>(
-            dlsym(fixture, "WrapperFixtureLastRequest"));
-        Check(open_calls != nullptr && configure_calls != nullptr &&
-                  process_calls != nullptr && close_calls != nullptr &&
-                  dump_calls != nullptr && last_config != nullptr &&
-                  last_request != nullptr,
-              "vendor fixture controls resolve");
-        if (open_calls != nullptr && configure_calls != nullptr &&
-            process_calls != nullptr && close_calls != nullptr &&
-            dump_calls != nullptr && last_config != nullptr &&
-            last_request != nullptr) {
-            Check(open_calls() == 1 && configure_calls() == 1 &&
-                      process_calls() == 1 && dump_calls() == 1 &&
-                      close_calls() == 1,
-                  "vendor operations received exactly one call through wrapper");
-            Check(last_config() == &config && last_request() == &request,
-                  "configure and process request pointers are preserved");
-        }
         dlclose(fixture);
     }
 }
@@ -513,13 +606,8 @@ int main(int argc, char** argv) {
             }
         }
         if (cheeseburger_hmi != nullptr) {
-            hw_device_t* out = nullptr;
-            Check(CallOpen(cheeseburger_hmi, &out) == 0 && out != nullptr &&
-                      out->module == &cheeseburger_hmi->common,
-                  "cheeseburger wrapper opens its own public HMI");
-            if (out != nullptr) {
-                out->close(out);
-            }
+            TestOpenAndCallbacks(cheeseburger_hmi,
+                                 dir + "/wrapper_vendor_b.so");
         }
     }
     if (invalid != nullptr) {

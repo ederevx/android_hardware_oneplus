@@ -125,13 +125,38 @@ void TestDeviceOperations() {
               f.fake.last_type == CAMERA3_TEMPLATE_PREVIEW,
           "construct_default_request_settings forwards exact pointer and type");
 
-    camera3_capture_request_t request{};
-    request.frame_number = 17;
-    f.fake.process_rc = -ENODEV;
-    Check(f.device->ops->process_capture_request(f.device, &request) == -ENODEV &&
+    const camera_metadata_t* rejected_settings =
+        reinterpret_cast<const camera_metadata_t*>(
+            static_cast<uintptr_t>(0x2101));
+    constexpr uint32_t first_frame = 17;
+    constexpr uint32_t repeating_frame = first_frame + 1;
+    constexpr uint32_t rejected_frame = repeating_frame + 1;
+
+    camera3_capture_request_t first{};
+    first.frame_number = first_frame;
+    first.settings = settings;
+
+    f.fake.process_rc = 0;
+    Check(f.device->ops->process_capture_request(f.device, &first) == 0 &&
               f.fake.process_calls == 1 &&
-              f.fake.last_request == &request,
-          "process_capture_request forwards exact request and error");
+              f.fake.last_request == &first &&
+              f.fake.last_request_settings == settings &&
+              f.fake.last_request_frame_number == first_frame &&
+              first.frame_number == first_frame &&
+              first.settings == settings,
+          "process_capture_request preserves explicit settings");
+
+    camera3_capture_request_t repeating{};
+    repeating.frame_number = repeating_frame;
+
+    Check(f.device->ops->process_capture_request(f.device, &repeating) == 0 &&
+              f.fake.process_calls == 2 &&
+              f.fake.last_request == &repeating &&
+              f.fake.last_request_settings == nullptr &&
+              f.fake.last_request_frame_number == repeating_frame &&
+              repeating.frame_number == repeating_frame &&
+              repeating.settings == nullptr,
+          "process_capture_request preserves null repeating settings");
 
     camera3_stream_buffer_set_t buffer_set{};
     f.fake.register_rc = -EINVAL;
@@ -171,6 +196,20 @@ void TestDeviceOperations() {
               f.fake.last_old_params == old_params &&
               f.fake.last_new_params == new_params,
           "is_reconfiguration_required forwards exact parameters and error");
+
+    camera3_capture_request_t rejected{};
+    rejected.frame_number = rejected_frame;
+    rejected.settings = rejected_settings;
+    f.fake.process_rc = -ENODEV;
+
+    Check(f.device->ops->process_capture_request(f.device, &rejected) == -ENODEV &&
+              f.fake.process_calls == 3 &&
+              f.fake.last_request == &rejected &&
+              f.fake.last_request_settings == rejected_settings &&
+              f.fake.last_request_frame_number == rejected_frame &&
+              rejected.frame_number == rejected_frame &&
+              rejected.settings == rejected_settings,
+          "process_capture_request preserves settings and vendor error");
 
     f.fake.close_rc = -EIO;
     Check(f.wrapper->close(f.wrapper) == -EIO && f.fake.close_calls == 1,

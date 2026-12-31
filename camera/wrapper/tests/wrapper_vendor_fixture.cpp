@@ -19,10 +19,18 @@ camera3_device_ops_t g_ops{};
 const camera3_callback_ops_t* g_callbacks = nullptr;
 int g_open_calls = 0;
 int g_configure_calls = 0;
-int g_process_calls = 0;
 int g_close_calls = 0;
 camera3_stream_configuration_t* g_last_config = nullptr;
-camera3_capture_request_t* g_last_request = nullptr;
+
+struct ProcessState {
+    int process_calls = 0;
+    camera3_capture_request_t* last_request = nullptr;
+    const camera_metadata_t* settings = nullptr;
+    uint32_t frame_number = 0;
+    int result = 0;
+};
+
+ProcessState g_process;
 // Kept static so callback assertions can inspect the result after dispatch.
 camera3_capture_result_t g_result{};
 camera3_stream_buffer_t g_output_buffer{};
@@ -64,8 +72,15 @@ const camera_metadata_t* DevSettings(const camera3_device_t*, int) {
 }
 
 int DevProcess(const camera3_device_t*, camera3_capture_request_t* request) {
-    ++g_process_calls;
-    g_last_request = request;
+    ++g_process.process_calls;
+    g_process.last_request = request;
+    g_process.settings =
+        request != nullptr ? request->settings : nullptr;
+    g_process.frame_number =
+        request != nullptr ? request->frame_number : 0;
+    if (g_process.result != 0) {
+        return g_process.result;
+    }
     if (g_callbacks != nullptr && g_callbacks->process_capture_result != nullptr) {
         const camera3_stream_t* output_stream = nullptr;
         if (g_last_config != nullptr && g_last_config->num_streams > 0 &&
@@ -148,7 +163,22 @@ __attribute__((visibility("default")))
 int WrapperFixtureConfigureCalls() { return g_configure_calls; }
 
 __attribute__((visibility("default")))
-int WrapperFixtureProcessCalls() { return g_process_calls; }
+int WrapperFixtureProcessCalls() { return g_process.process_calls; }
+
+__attribute__((visibility("default")))
+const camera_metadata_t* WrapperFixtureLastRequestSettings() {
+    return g_process.settings;
+}
+
+__attribute__((visibility("default")))
+uint32_t WrapperFixtureLastRequestFrameNumber() {
+    return g_process.frame_number;
+}
+
+__attribute__((visibility("default")))
+void WrapperFixtureSetProcessResult(int result) {
+    g_process.result = result;
+}
 
 __attribute__((visibility("default")))
 int WrapperFixtureCloseCalls() { return g_close_calls; }
@@ -173,7 +203,7 @@ camera3_stream_configuration_t* WrapperFixtureLastConfig() {
 
 __attribute__((visibility("default")))
 camera3_capture_request_t* WrapperFixtureLastRequest() {
-    return g_last_request;
+    return g_process.last_request;
 }
 
 __attribute__((visibility("default")))
