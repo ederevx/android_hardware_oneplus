@@ -99,6 +99,7 @@ FEATURE_ROUTING = {
     "portrait_bokeh": "camerax_extensions",
     "beauty": "camerax_extensions",
     "hdr": "dedicated_hdr_api",
+    "photo_hdr_fusion": "aperture_hdr_fusion",
     "nightscape": "camerax_extensions",
     "superphoto_clear_image": "camerax_extensions",
     "multi_frame_denoise": "camerax_extensions",
@@ -124,6 +125,7 @@ FEATURE_ENABLEMENT = {
     "portrait_bokeh": "api_only",
     "beauty": "api_only",
     "hdr": "api_only",
+    "photo_hdr_fusion": "api_only",
     "nightscape": "api_only",
     "superphoto_clear_image": "api_only",
     "multi_frame_denoise": "api_only",
@@ -159,6 +161,7 @@ ROUTING_CATEGORIES = {
     "camerax_extensions",
     "camera2_ui",
     "dedicated_hdr_api",
+    "aperture_hdr_fusion",
     "deferred",
     "bypass",
 }
@@ -185,7 +188,7 @@ def check_matrix(
     }
     required_deferred = {"raw", "eis"}
     required_features = required_passive | required_extension | \
-        required_deferred | {"hdr", "measured_dotfix", "pro_manual",
+        required_deferred | {"hdr", "photo_hdr_fusion", "measured_dotfix", "pro_manual",
                              "protected"}
     unknown = sorted(set(routing.values()) - ROUTING_CATEGORIES)
     if unknown:
@@ -210,6 +213,12 @@ def check_matrix(
         failures.append("pro/manual or protected routing changed")
     if routing.get("hdr") != "dedicated_hdr_api":
         failures.append("HDR must route only through the dedicated HDR API")
+    fusion = {k for k, v in routing.items()
+              if v == "aperture_hdr_fusion"}
+    if fusion != {"photo_hdr_fusion"}:
+        failures.append("Aperture photo HDR fusion route changed")
+    if routing.get("photo_hdr_fusion") != "aperture_hdr_fusion":
+        failures.append("photo HDR fusion must remain application-owned")
 
     unknown_enablement = sorted(
         set(enablement.values()) - ENABLEMENT_CATEGORIES)
@@ -225,6 +234,8 @@ def check_matrix(
             "default-on feature matrix must stay the passive correction set")
     if enablement.get("hdr") != "api_only":
         failures.append("HDR enablement must remain explicit API only")
+    if enablement.get("photo_hdr_fusion") != "api_only":
+        failures.append("photo HDR fusion enablement must remain explicit API only")
     for feature in ("measured_dotfix", "raw", "eis"):
         if enablement.get(feature) != "withheld":
             failures.append(f"{feature} enablement must remain withheld")
@@ -430,6 +441,41 @@ def check_preserved_contracts(root: Path, failures: list[str]) -> None:
                 "all five extension availability paths remain hard-false")
 
 
+
+APERTURE_FUSION_FILES = (
+    "packages/apps/Aperture/app/src/main/java/org/lineageos/aperture/"
+    "models/HdrFusionPolicy.kt",
+    "packages/apps/Aperture/app/src/main/java/org/lineageos/aperture/"
+    "utils/HdrFusion.kt",
+    "packages/apps/Aperture/app/src/main/java/org/lineageos/aperture/"
+    "utils/HdrPhotoSession.kt",
+)
+APERTURE_FUSION_BANNED = (
+    ("vendor or scene HDR key",
+     r"QcCamera3VendorTags|vhdr|video_hdr_mode|CONTROL_SCENE_MODE|"
+     r"SCENE_MODE_HDR"),
+    ("hidden property", r"SystemProperties|SetProperties|persist\."),
+    ("extension or dynamic-range dependency",
+     r"ExtensionMode|CameraExtensions|setDynamicRangeProfile|"
+     r"DynamicRangeProfiles|DYNAMIC_RANGE_TEN_BIT"),
+)
+
+
+def check_aperture_hdr_fusion(root: Path, failures: list[str]) -> None:
+    paths = [root / relative for relative in APERTURE_FUSION_FILES]
+    if not any(path.exists() for path in paths):
+        return
+    for path, relative in zip(paths, APERTURE_FUSION_FILES):
+        if not path.is_file():
+            failures.append(f"{relative} is missing")
+            continue
+        code = strip_comments(path.read_text(encoding="utf-8"))
+        for name, pattern in APERTURE_FUSION_BANNED:
+            if re.search(pattern, code):
+                failures.append(
+                    f"{relative} uses forbidden {name}")
+
+
 def check_contract(root: Path) -> list[str]:
     failures: list[str] = []
     check_matrix(FEATURE_ROUTING, FEATURE_ENABLEMENT, failures)
@@ -437,6 +483,7 @@ def check_contract(root: Path) -> list[str]:
     check_hdr_enablement(root, failures)
     check_dependency_selection(root, failures)
     check_preserved_contracts(root, failures)
+    check_aperture_hdr_fusion(root, failures)
     return failures
 
 
@@ -546,6 +593,23 @@ def run_self_test() -> int:
     mutated = dict(FEATURE_ENABLEMENT)
     mutated["raw"] = "unclassified"
     cases.append(("rejects unknown enablement category",
+                  enablement_case(mutated)))
+    mutated = dict(FEATURE_ROUTING)
+    mutated["photo_hdr_fusion"] = "passive"
+    cases.append(("rejects photo HDR fusion routed to passive",
+                  matrix_case(mutated)))
+    mutated = dict(FEATURE_ROUTING)
+    del mutated["photo_hdr_fusion"]
+    cases.append(("rejects missing photo HDR fusion feature",
+                  matrix_case(mutated)))
+    for value in ("default_on", "withheld", "never"):
+        mutated = dict(FEATURE_ENABLEMENT)
+        mutated["photo_hdr_fusion"] = value
+        cases.append((f"rejects {value} photo HDR fusion enablement",
+                      enablement_case(mutated)))
+    mutated = dict(FEATURE_ENABLEMENT)
+    del mutated["photo_hdr_fusion"]
+    cases.append(("rejects missing photo HDR fusion enablement",
                   enablement_case(mutated)))
     quoted_line = 'const char* p = "// keep";\n'
     cases.append(("preserves quoted // comments",
@@ -755,6 +819,43 @@ def run_self_test() -> int:
                 "impl/advanced/Camera2OutputConfigImpl.java enables HDR "
                 "outside the dedicated HDR API"],
         ))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for relative in APERTURE_FUSION_FILES:
+            target = root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                "class Clean { val offsets = intArrayOf(-2, 0, 2) }\n",
+                encoding="utf-8",
+            )
+        failures = []
+        check_aperture_hdr_fusion(root, failures)
+        cases.append(("accepts clean Aperture fusion sources", not failures))
+        dirty = root / APERTURE_FUSION_FILES[2]
+        dirty.write_text(
+            "val mode = CONTROL_SCENE_MODE_HDR\n", encoding="utf-8")
+        failures = []
+        check_aperture_hdr_fusion(root, failures)
+        cases.append(("rejects scene HDR in Aperture fusion",
+                      bool(failures)))
+        dirty.write_text(
+            "val p = SystemProperties.get(\"persist.x\")\n", encoding="utf-8")
+        failures = []
+        check_aperture_hdr_fusion(root, failures)
+        cases.append(("rejects hidden property in Aperture fusion",
+                      bool(failures)))
+        dirty.write_text(
+            "val e = ExtensionMode.HDR\n", encoding="utf-8")
+        failures = []
+        check_aperture_hdr_fusion(root, failures)
+        cases.append(("rejects extension dependency in Aperture fusion",
+                      bool(failures)))
+        dirty.unlink()
+        failures = []
+        check_aperture_hdr_fusion(root, failures)
+        cases.append(("rejects missing Aperture fusion source",
+                      bool(failures)))
 
     repo_root = Path(__file__).resolve().parents[5]
     preserved_files = (
