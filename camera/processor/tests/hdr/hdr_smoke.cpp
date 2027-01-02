@@ -1088,7 +1088,6 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
             opcamera_log_capture_start();
             result = probe.RunJob(options.route, job, output,
                                   context_data, &evidence);
-            opcamera_log_capture_stop();
             calls = 1;
             ReportProgress(kProgressJobAfterCall, 0, 1);
             evidence.ownership_released = RunOwnershipQuarantine(
@@ -1104,6 +1103,7 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
                     quiescence.named_workers_absent &&
                     quiescence.baseline_restored && quiescence.sustained;
             evidence.thread_baseline_restored = quiescence.baseline_restored;
+            opcamera_log_capture_stop();
             processing_log_confirmed = EvaluateProcessingLog(
                     options, &vd_code_found, &vd_process_code);
         }
@@ -1475,12 +1475,19 @@ void PrintLifecycleStopAndExit(const Options& options,
                                uint32_t succeeded_jobs,
                                uint32_t vendor_calls,
                                const CompletionEvidence& evidence,
-                               const LoaderLedger& ledger,
+                               VendorLibraries& libraries,
+                               const OutputObservation& observation,
                                Result stop_result) {
+    opcamera_log_capture_stop();
+    if (evidence.worker_quiescent && evidence.ownership_released) {
+        libraries.MarkQuiescent();
+        libraries.CloseAfterQuiescence();
+    }
+    const LoaderLedger& ledger = libraries.Ledger();
     ResourceEvidence resources = {};
     char fields[256] = {};
     FormatResourceFields(resources, fields, sizeof(fields));
-    char detail[1600] = {};
+    char detail[2600] = {};
     snprintf(detail, sizeof(detail),
              "\"calibration_path\":\"%s\",\"context\":\"%s\","
              "\"iteration\":%u,\"completed_jobs\":%u,"
@@ -1491,6 +1498,16 @@ void PrintLifecycleStopAndExit(const Options& options,
              "\"processing_succeeded\":%s,\"worker_quiescent\":%s,"
              "\"ownership_released\":%s,"
              "\"thread_baseline_restored\":%s},"
+             "\"output\":{\"guards_intact\":%s,\"inputs_intact\":%s,"
+             "\"chroma_asymmetric\":%s,\"chroma_layout_valid\":%s,"
+             "\"coverage_valid\":%s,\"reference_copy_rejected\":%s,"
+             "\"processing_stage_confirmed\":%s,"
+             "\"changed_total\":%llu,\"changed_y\":%llu,"
+             "\"changed_chroma\":%llu,\"expected_vu_pairs\":%u,"
+             "\"expected_uv_pairs\":%u,\"chroma_pairs_total\":%u,"
+             "\"y_tiles\":%u,\"y_tiles_total\":%u,"
+             "\"output_checksum\":%u,\"y_checksum\":%u,"
+             "\"chroma_checksum\":%u},"
              "\"fixture_loader_opened\":%u,"
              "\"fixture_loader_closed\":%u,"
              "\"fixture_loader_outstanding\":%d,"
@@ -1503,6 +1520,24 @@ void PrintLifecycleStopAndExit(const Options& options,
              evidence.worker_quiescent ? "true" : "false",
              evidence.ownership_released ? "true" : "false",
              evidence.thread_baseline_restored ? "true" : "false",
+             observation.guards_intact ? "true" : "false",
+             observation.inputs_intact ? "true" : "false",
+             observation.chroma_asymmetric ? "true" : "false",
+             observation.chroma_layout_valid ? "true" : "false",
+             observation.coverage_valid ? "true" : "false",
+             observation.reference_copy_rejected ? "true" : "false",
+             observation.processing_stage_confirmed ? "true" : "false",
+             static_cast<unsigned long long>(observation.changed_total),
+             static_cast<unsigned long long>(observation.changed_y),
+             static_cast<unsigned long long>(observation.changed_chroma),
+             static_cast<unsigned>(observation.expected_vu_pairs),
+             static_cast<unsigned>(observation.expected_uv_pairs),
+             static_cast<unsigned>(observation.chroma_pairs_total),
+             static_cast<unsigned>(observation.y_tiles_changed),
+             static_cast<unsigned>(observation.y_tiles_total),
+             static_cast<unsigned>(observation.output_checksum),
+             static_cast<unsigned>(observation.y_checksum),
+             static_cast<unsigned>(observation.chroma_checksum),
              static_cast<unsigned>(ledger.opened()),
              static_cast<unsigned>(ledger.closed()),
              static_cast<int>(ledger.outstanding()));
@@ -1621,13 +1656,12 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
         opcamera_log_capture_start();
         result = probe.RunJob(options.route, job, output,
                               context_data, &evidence);
-        opcamera_log_capture_stop();
         calls = invoked ? 1 : 0;
         ReportProgress(kProgressJobAfterCall, 0, 1);
         if (!invoked) {
             PrintLifecycleStopAndExit(options, path, env.state.context, 0,
                                       0, 0, calls, evidence,
-                                      libraries.Ledger(),
+                                      libraries, observation,
                                       Result::SymbolMismatch);
         }
         evidence.ownership_released = RunOwnershipQuarantine(
@@ -1642,12 +1676,13 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                 quiescence.named_workers_absent &&
                 quiescence.baseline_restored && quiescence.sustained;
         evidence.thread_baseline_restored = quiescence.baseline_restored;
+        opcamera_log_capture_stop();
         processing_log_confirmed = EvaluateProcessingLog(
                 options, &vd_code_found, &vd_process_code);
         if (!CompletionPolicy::MayInspectBuffers(evidence)) {
             PrintLifecycleStopAndExit(options, path, env.state.context, 0,
                                       0, 0, calls, evidence,
-                                      libraries.Ledger(),
+                                      libraries, observation,
                                       Result::EvidenceMissing);
         }
         ReportProgress(kProgressJobEnd, 0, 1);
@@ -1673,7 +1708,7 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
             !may_reuse) {
             PrintLifecycleStopAndExit(
                     options, path, env.state.context, 0, 0, 0, calls,
-                    evidence, libraries.Ledger(),
+                    evidence, libraries, observation,
                     result != Result::Pass ? result :
                     (completion != Result::Pass ? completion :
                      Result::EvidenceMissing));
@@ -1704,7 +1739,6 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
             opcamera_log_capture_start();
             result = probe.RunJob(options.route, job, output,
                                   context_data, &iteration_evidence);
-            opcamera_log_capture_stop();
             if (invoked) {
                 ++calls;
             }
@@ -1713,7 +1747,7 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                 PrintLifecycleStopAndExit(
                         options, path, env.state.context, iteration,
                         succeeded_jobs, succeeded_jobs, calls,
-                        iteration_evidence, libraries.Ledger(),
+                        iteration_evidence, libraries, observation,
                         Result::SymbolMismatch);
             }
             iteration_evidence.ownership_released = RunOwnershipQuarantine(
@@ -1730,13 +1764,14 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                     quiescence.baseline_restored && quiescence.sustained;
             iteration_evidence.thread_baseline_restored =
                     quiescence.baseline_restored;
+            opcamera_log_capture_stop();
             processing_log_confirmed = EvaluateProcessingLog(
                     options, &vd_code_found, &vd_process_code);
             if (!CompletionPolicy::MayInspectBuffers(iteration_evidence)) {
                 PrintLifecycleStopAndExit(
                         options, path, env.state.context, iteration,
                         succeeded_jobs, succeeded_jobs, calls,
-                        iteration_evidence, libraries.Ledger(),
+                        iteration_evidence, libraries, observation,
                         Result::EvidenceMissing);
             }
             ReportProgress(kProgressJobEnd, iteration, 1);
@@ -1763,7 +1798,7 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                 PrintLifecycleStopAndExit(
                         options, path, env.state.context, iteration,
                         succeeded_jobs, succeeded_jobs, calls,
-                        iteration_evidence, libraries.Ledger(),
+                        iteration_evidence, libraries, observation,
                         result != Result::Pass ? result :
                         (completion != Result::Pass ? completion :
                          Result::EvidenceMissing));
@@ -1817,6 +1852,8 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
         // does not prove vendor buffer release; keep those fields
         // NotEvaluated instead of collapsing them into acceptance.
         resources.runtime_sampling_passed = accepted == Result::Pass ?
+                ResourceState::Pass : ResourceState::Fail;
+        resources.loader_balanced = libraries.Ledger().Balanced() ?
                 ResourceState::Pass : ResourceState::Fail;
         result = LifecyclePolicy::FinalResult(
                 resources, completion_ok, succeeded_jobs, 100);

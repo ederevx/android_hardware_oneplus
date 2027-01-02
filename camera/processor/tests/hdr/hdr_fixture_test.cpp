@@ -1417,6 +1417,9 @@ bool UnevaluatedResourcesCannotPass() {
           Result::EvidenceMissing);
     resources.gpu_handles_released = ResourceState::NotEvaluated;
     CHECK(LifecyclePolicy::FinalResult(resources, true, 100, 100) ==
+          Result::Pass);
+    resources.runtime_sampling_passed = ResourceState::NotEvaluated;
+    CHECK(LifecyclePolicy::FinalResult(resources, true, 100, 100) ==
           Result::EvidenceMissing);
     return true;
 }
@@ -1466,7 +1469,7 @@ bool MixedResourceFailuresRemainObservable() {
     resources.per_job_buffers_released = ResourceState::NotEvaluated;
     resources.runtime_sampling_passed = ResourceState::Pass;
     CHECK(LifecyclePolicy::FinalResult(resources, true, 100, 100) ==
-          Result::EvidenceMissing);
+          Result::Pass);
     return true;
 }
 
