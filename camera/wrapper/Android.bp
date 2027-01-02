@@ -1,0 +1,54 @@
+/*
+ * Copyright (C) 2026 The LineageOS Project
+ * Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_defaults {
+    name: "opcamera_hal_wrapper_defaults",
+    owner: "oneplus",
+    vendor: true,
+    compile_multilib: "32",
+    relative_install_path: "hw/opcamera",
+
+    srcs: [
+        "camera_wrapper.cpp",
+        "vendor_module_loader.cpp",
+    ],
+
+    header_libs: [
+        "libhardware_headers",
+        "libsystem_headers",
+    ],
+    include_dirs: ["system/media/camera/include"],
+
+    static_libs: ["libopcamera_hal_forwarder"],
+    shared_libs: [
+        "libdl",
+        "liblog",
+    ],
+
+    version_script: "camera_wrapper.map.txt",
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fvisibility=hidden",
+    ],
+}
+
+cc_library_shared {
+    name: "libopcamera_hal_dumpling",
+    defaults: ["opcamera_hal_wrapper_defaults"],
+    cflags: ["-DOPCAMERA_VARIANT_DUMPLING"],
+}
+
+cc_library_shared {
+    name: "libopcamera_hal_cheeseburger",
+    defaults: ["opcamera_hal_wrapper_defaults"],
+    cflags: ["-DOPCAMERA_VARIANT_CHEESEBURGER"],
+}
