@@ -17,7 +17,7 @@ PASSIVE_BP = "hardware/oneplus/camera/passive/Android.bp"
 PASSIVE_DIR = "hardware/oneplus/camera/passive"
 WRAPPER_BP = "hardware/oneplus/camera/wrapper/Android.bp"
 EXISTING_CHECKER = "hardware/oneplus/camera/tests/static/check_camera_contract.py"
-EXISTING_CHECKER_SHA256 = "0dd4472560f0f1108c4c60fe8b5a12a30a05945755cf987d81c88f06f58c50bb"
+EXISTING_CHECKER_SHA256 = "3a97e75eca2b5fccbf38132864c99b340f0b3fea74c7b24978fc60bbf3727560"
 
 ACCOUNTING_SRCS = ["output_accounting.cpp"]
 FORWARDER_SRCS = [

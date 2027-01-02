@@ -7,6 +7,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.lineageos.opcamera.processor">
 
+    <permission
+        android:name="org.lineageos.opcamera.processor.permission.BIND_SESSION"
+        android:protectionLevel="signature" />
+
     <queries>
         <package android:name="com.android.cameraextensions" />
     </queries>
@@ -33,7 +37,9 @@
 
         <service
             android:name=".OpCameraProcessingService"
-            android:exported="true">
+            android:exported="true"
+            android:permission="org.lineageos.opcamera.processor.permission.BIND_SESSION"
+            android:process=":hdr">
 
             <intent-filter>
                 <action android:name="org.lineageos.opcamera.processor.action.BIND_SESSION" />

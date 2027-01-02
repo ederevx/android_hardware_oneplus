@@ -13,6 +13,14 @@ KOTLINC := $(TOP)/external/kotlinc/bin/kotlinc
 PROCESSING_SRCS := $(shell find ../../../processing/src -type f -name '*.kt' | sort)
 PROCESSOR_SRCS := \
 	../../src/org/lineageos/opcamera/processor/FrameProcessorProvider.kt \
+	../../src/org/lineageos/opcamera/processor/RequestFrameProcessorProvider.kt \
+	../../src/org/lineageos/opcamera/processor/HdrJobMetadata.kt \
+	../../src/org/lineageos/opcamera/processor/HdrFrameBridge.kt \
+	../../src/org/lineageos/opcamera/processor/HdrFrameCodec.kt \
+	../../src/org/lineageos/opcamera/processor/HdrJobGate.kt \
+	../../src/org/lineageos/opcamera/processor/HdrCapabilityProvider.kt \
+	../../src/org/lineageos/opcamera/processor/HdrFrameProcessor.kt \
+	../../src/org/lineageos/opcamera/processor/HdrBackendFactory.kt \
 	../../src/org/lineageos/opcamera/processor/ProcessingSessionRegistry.kt \
 	../../src/org/lineageos/opcamera/processor/ProcessingSession.kt \
 	../../src/org/lineageos/opcamera/processor/ProcessingSessionBinder.kt \
@@ -46,6 +54,8 @@ run: clean-unlocked
 	mkdir -p "$(TEST_OUT)"
 	timeout "$(COMPILE_TIMEOUT_SECONDS)" "$(KOTLINC)" $(PROCESSING_SRCS) $(PROCESSOR_SRCS) $(SHARED_STUBS) $(LOCAL_STUBS) $(TEST_SRCS) -include-runtime -d "$(TEST_OUT)/session-test.jar"
 	timeout "$(RUN_TIMEOUT_SECONDS)" "$(JAVA_HOME)/bin/java" -jar "$(TEST_OUT)/session-test.jar"
+	timeout "$(COMPILE_TIMEOUT_SECONDS)" "$(KOTLINC)" $(PROCESSING_SRCS) $(PROCESSOR_SRCS) $(SHARED_STUBS) $(LOCAL_STUBS) HdrFrameProcessorTest.kt -include-runtime -d "$(TEST_OUT)/hdr-frame-processor-test.jar"
+	timeout "$(RUN_TIMEOUT_SECONDS)" "$(JAVA_HOME)/bin/java" -jar "$(TEST_OUT)/hdr-frame-processor-test.jar"
 
 clean:
 	mkdir -p "$(HOME)/.tmp"

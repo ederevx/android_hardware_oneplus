@@ -50,7 +50,7 @@ using ArcDetect = int32_t (*)(abi::ArcImage32*,
 using ArcProcess = int32_t (*)(void*, void*, void*, void*);
 using ArcUninit = void (*)(void**);
 
-using VdDefaults = abi::VdConfig32 (*)(uint32_t, uint32_t);
+using VdDefaults = void (*)(abi::VdConfig32*, uint32_t, uint32_t);
 using VdInit = int32_t (*)(abi::VdConfig32, uint32_t, void**);
 using VdAddFrame = int32_t (*)(void*, void*);
 using VdSetReference = int32_t (*)(int32_t, void*);

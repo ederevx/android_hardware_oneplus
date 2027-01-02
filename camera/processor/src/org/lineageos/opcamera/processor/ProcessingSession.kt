@@ -35,7 +35,7 @@ import org.lineageos.opcamera.processing.ProcessingRequest
 import org.lineageos.opcamera.processing.ProcessingStatus
 
 internal class ProcessingSession(
-    private val backends: FrameProcessorProvider,
+    private val backends: FrameBackendFactory,
     private val onClosed: () -> Unit
 ) : IBinder.DeathRecipient {
     private class Opened(
@@ -120,7 +120,7 @@ internal class ProcessingSession(
             }
 
             val backend = try {
-                backends.create()
+                backends.create(request)
             } catch (error: RuntimeException) {
                 Log.w(TAG, "processor provider failed", error)
                 status = ProcessingStatus.BACKEND_FAILURE

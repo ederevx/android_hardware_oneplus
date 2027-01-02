@@ -26,25 +26,44 @@ import android.os.Process
 
 private const val PROXY_UID = 10100
 private const val PROXY_PACKAGE = "com.android.cameraextensions"
+private const val APERTURE_UID = 10201
+private const val APERTURE_PACKAGE = "org.lineageos.aperture"
 private const val ACTION_BIND = "org.lineageos.opcamera.processor.action.BIND"
 private const val ACTION_VENDOR = "androidx.camera.extensions.action.VENDOR_ACTION"
 
+private fun systemInfo(uid: Int, system: Boolean = true): ApplicationInfo =
+    ApplicationInfo().apply {
+        this.uid = uid
+        flags = if (system) ApplicationInfo.FLAG_SYSTEM else 0
+    }
+
 private class FakePackageManager(
-    private val proxyInfo: ApplicationInfo = ApplicationInfo().apply {
-        uid = PROXY_UID
-        flags = ApplicationInfo.FLAG_SYSTEM
-    },
-    private val packages: Array<String>? = arrayOf(PROXY_PACKAGE),
+    private val packageInfos: Map<String, ApplicationInfo> = mapOf(
+        PROXY_PACKAGE to systemInfo(PROXY_UID)
+    ),
+    private val packagesByUid: Map<Int, Array<String>?> = mapOf(
+        PROXY_UID to arrayOf(PROXY_PACKAGE)
+    ),
     private val signatureResult: Int = PackageManager.SIGNATURE_MATCH,
     private val lookupFailure: Throwable? = null
 ) : PackageManager() {
+    constructor(
+        packages: Array<String>?,
+        signatureResult: Int = PackageManager.SIGNATURE_MATCH,
+        lookupFailure: Throwable? = null
+    ) : this(
+        packageInfos = mapOf(PROXY_PACKAGE to systemInfo(PROXY_UID)),
+        packagesByUid = mapOf(PROXY_UID to packages),
+        signatureResult = signatureResult,
+        lookupFailure = lookupFailure
+    )
+
     override fun getApplicationInfo(packageName: String, flags: Int): ApplicationInfo {
         lookupFailure?.let { throw it }
-        return proxyInfo
+        return packageInfos[packageName] ?: throw PackageManager.NameNotFoundException()
     }
 
-    override fun getPackagesForUid(uid: Int): Array<String>? =
-        if (uid == proxyInfo.uid) packages else null
+    override fun getPackagesForUid(uid: Int): Array<String>? = packagesByUid[uid]
 
     override fun checkSignatures(packageName: String, otherPackageName: String): Int =
         signatureResult
@@ -117,6 +136,18 @@ private fun testPolicyAllowsExactProxy() {
     )
 }
 
+private fun testPolicyAllowsAperture() {
+    check(
+        ProxyCallerPolicy.allows(
+            callingUid = APERTURE_UID,
+            expectedUid = APERTURE_UID,
+            packages = arrayOf(APERTURE_PACKAGE),
+            systemApplication = true,
+            platformSigned = true
+        )
+    )
+}
+
 private fun testPolicyRejectsOtherCallers() {
     val denied = listOf(
         Triple(10001, PROXY_UID, arrayOf(PROXY_PACKAGE)),
@@ -124,8 +155,8 @@ private fun testPolicyRejectsOtherCallers() {
         Triple(2000, PROXY_UID, arrayOf(PROXY_PACKAGE)),
         Triple(1000, PROXY_UID, arrayOf(PROXY_PACKAGE)),
         Triple(PROXY_UID + 1, PROXY_UID, arrayOf(PROXY_PACKAGE)),
-        Triple(PROXY_UID, PROXY_UID, arrayOf("org.lineageos.aperture")),
-        Triple(PROXY_UID, PROXY_UID, arrayOf(PROXY_PACKAGE, "org.lineageos.aperture")),
+        Triple(PROXY_UID, PROXY_UID, arrayOf("org.lineageos.other")),
+        Triple(PROXY_UID, PROXY_UID, arrayOf(PROXY_PACKAGE, APERTURE_PACKAGE)),
         Triple(PROXY_UID, PROXY_UID, emptyArray()),
         Triple(-1, PROXY_UID, arrayOf(PROXY_PACKAGE))
     )
@@ -179,6 +210,19 @@ private fun testAuthorizerAllowsProxyAndRestoresIdentity() {
     check(!Binder.identityCleared)
 }
 
+private fun testAuthorizerAllowsApertureAndRestoresIdentity() {
+    val pm = FakePackageManager(
+        packageInfos = mapOf(APERTURE_PACKAGE to systemInfo(APERTURE_UID)),
+        packagesByUid = mapOf(APERTURE_UID to arrayOf(APERTURE_PACKAGE))
+    )
+    resetBinder(APERTURE_UID)
+    val binder = bindService(newService(pm))
+    check(binder.getApiVersion() == IOpCameraProcessor.API_VERSION)
+    check(Binder.clearCount == 1)
+    check(Binder.restoreCount == 1)
+    check(!Binder.identityCleared)
+}
+
 private fun testAuthorizerDeniesUnauthorizedAndRestoresIdentity() {
     resetProcess()
     resetBinder(10001)
@@ -208,7 +252,7 @@ private fun testAuthorizerFailuresAreClosed() {
 
     resetBinder(PROXY_UID)
     val wrongPackages = newService(
-        FakePackageManager(packages = arrayOf(PROXY_PACKAGE, "org.lineageos.aperture"))
+        FakePackageManager(packages = arrayOf(PROXY_PACKAGE, APERTURE_PACKAGE))
     )
     expectDenied { bindService(wrongPackages).getApiVersion() }
     check(Binder.restoreCount == 1)
@@ -293,8 +337,10 @@ private fun runCase(name: String, block: () -> Unit): Boolean {
 fun main() {
     val cases = listOf(
         "policyAllowsExactProxy" to ::testPolicyAllowsExactProxy,
+        "policyAllowsAperture" to ::testPolicyAllowsAperture,
         "policyRejectsOtherCallers" to ::testPolicyRejectsOtherCallers,
         "authorizerAllowsProxyAndRestoresIdentity" to ::testAuthorizerAllowsProxyAndRestoresIdentity,
+        "authorizerAllowsApertureAndRestoresIdentity" to ::testAuthorizerAllowsApertureAndRestoresIdentity,
         "authorizerDeniesUnauthorizedAndRestoresIdentity" to ::testAuthorizerDeniesUnauthorizedAndRestoresIdentity,
         "authorizerFailuresAreClosed" to ::testAuthorizerFailuresAreClosed,
         "onBindRequiresBindAction" to ::testOnBindRequiresBindAction,

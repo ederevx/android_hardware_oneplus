@@ -42,6 +42,12 @@ class ProcessingMetadata(entries: List<MetadataEntry>) : Parcelable {
         const val KEY_STRENGTH = 1
         const val KEY_FRAME_ROLES = 2
         const val KEY_FACE_RECTS = 3
+        const val KEY_HDR_JOB = 4
+        const val KEY_HDR_DIGEST = 5
+
+        const val HDR_JOB_INTS = 22
+        const val HDR_DIGEST_INTS = 8
+        const val HDR_FRAME_COUNT = 3
 
         const val ROLE_DEFAULT = 0
         const val ROLE_DARK = 1

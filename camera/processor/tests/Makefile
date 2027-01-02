@@ -34,10 +34,16 @@ run: clean-unlocked
 	    hdr/hdr_fixture.cpp \
 	    hdr/hdr_vendor.cpp \
 	    -ldl
+	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) \
+	    -I../jni \
+	    -o "$(TEST_OUT)/hdr_engine_test" \
+	    engine/hdr_engine_test.cpp ../jni/opcamera_hdr_engine.cpp -ldl
 	timeout "$(RUN_TIMEOUT_SECONDS)" \
 	    "$(TEST_OUT)/opcamera_loader_test"
 	timeout "$(RUN_TIMEOUT_SECONDS)" \
 	    "$(TEST_OUT)/superphoto_fixture_test"
+	timeout "$(RUN_TIMEOUT_SECONDS)" \
+	    "$(TEST_OUT)/hdr_engine_test"
 	timeout "$(RUN_TIMEOUT_SECONDS)" \
 	    "$(TEST_OUT)/hdr_fixture_test"
 

@@ -594,6 +594,30 @@ bool Iso617ControlRejectsWrongSensor() {
     return true;
 }
 
+
+bool WaitForThreadBaselineAcceptsCurrent() {
+    ResourceSnapshot snapshot = {};
+    CHECK(CollectResources(&snapshot) == Result::Pass);
+    uint32_t final_threads = 0;
+    CHECK(WaitForThreadBaseline(snapshot.threads, 1000, &final_threads) ==
+          Result::Pass);
+    CHECK(final_threads <= snapshot.threads);
+    return true;
+}
+
+bool WaitForThreadBaselineRejectsNull() {
+    CHECK(WaitForThreadBaseline(0, 10, nullptr) == Result::InvalidRequest);
+    return true;
+}
+
+bool WaitForThreadBaselineDetectsGrowth() {
+    uint32_t final_threads = 0;
+    CHECK(WaitForThreadBaseline(0, 10, &final_threads) ==
+          Result::EvidenceMissing);
+    CHECK(final_threads >= 1);
+    return true;
+}
+
 bool FrontPackInventoryDoesNotImplyVisidonUse() {
     FakeCalibration fake;
     fake.exists = true;
@@ -1174,6 +1198,12 @@ int main() {
     Run("Iso617ControlRequiresExplicitSelection",
         Iso617ControlRequiresExplicitSelection);
     Run("Iso617ControlRejectsWrongSensor", Iso617ControlRejectsWrongSensor);
+    Run("WaitForThreadBaselineAcceptsCurrent",
+        WaitForThreadBaselineAcceptsCurrent);
+    Run("WaitForThreadBaselineRejectsNull",
+        WaitForThreadBaselineRejectsNull);
+    Run("WaitForThreadBaselineDetectsGrowth",
+        WaitForThreadBaselineDetectsGrowth);
     Run("Sha256KnownVector", Sha256KnownVector);
     Run("JsonStringFormattingEscapes", JsonStringFormattingEscapes);
     Run("FrontPackInventoryDoesNotImplyVisidonUse",

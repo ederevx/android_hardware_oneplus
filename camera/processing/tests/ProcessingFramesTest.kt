@@ -940,6 +940,149 @@ private fun testSuperPhotoSmokeRequestIsValid() {
     }
 }
 
+
+private const val HDR_FRAME_BYTES = 4608 * 3456 * 3 / 2
+
+private fun hdrFrame(base: Int): FrameSpec = FrameSpec(
+    4608,
+    3456,
+    FrameFormat.YUV420_PLANAR,
+    listOf(
+        PlaneSpec(base, 4608, 4608 * 3456),
+        PlaneSpec(base + 4608 * 3456, 2304, 2304 * 1728),
+        PlaneSpec(base + 4608 * 3456 + 2304 * 1728, 2304, 2304 * 1728)
+    )
+)
+
+private fun hdrJobValues(cameraId: Int = 0): IntArray {
+    val values = IntArray(ProcessingMetadata.HDR_JOB_INTS)
+    values[0] = cameraId
+    values[1] = cameraId
+    values[2] = ProcessingLimits.HDR_WIDTH
+    values[3] = ProcessingLimits.HDR_HEIGHT
+    values[4] = HDR_FRAME_BYTES
+    values[5] = 0x0103
+    values[6] = 0x696d7833
+    values[7] = if (cameraId == 0) 0x39380000 else 0x37310000
+    values[8] = -2
+    values[9] = 0
+    values[10] = 2
+    values[11] = 1_000_000
+    values[12] = 4_000_000
+    values[13] = 16_000_000
+    values[14] = 0
+    values[15] = 0
+    values[16] = 0
+    values[17] = 100
+    values[18] = 400
+    values[19] = 1600
+    values[20] = ProcessingMetadata.HDR_FRAME_COUNT
+    values[21] = 0
+    return values
+}
+
+private fun hdrRequest(
+    job: IntArray = hdrJobValues(),
+    roles: IntArray = intArrayOf(
+        ProcessingMetadata.ROLE_REFERENCE,
+        ProcessingMetadata.ROLE_DARK,
+        ProcessingMetadata.ROLE_LIGHT
+    ),
+    digest: IntArray = IntArray(8) { it + 1 }
+): ProcessingRequest = ProcessingRequest(
+    FrameSetSpec(listOf(hdrFrame(0), hdrFrame(HDR_FRAME_BYTES), hdrFrame(2 * HDR_FRAME_BYTES))),
+    hdrFrame(0),
+    ProcessingMetadata(listOf(
+        MetadataEntry(
+            ProcessingMetadata.KEY_FRAME_ROLES,
+            ProcessingMetadata.TYPE_INT_ARRAY,
+            0,
+            0f,
+            roles
+        ),
+        MetadataEntry(
+            ProcessingMetadata.KEY_HDR_JOB,
+            ProcessingMetadata.TYPE_INT_ARRAY,
+            0,
+            0f,
+            job
+        ),
+        MetadataEntry(
+            ProcessingMetadata.KEY_HDR_DIGEST,
+            ProcessingMetadata.TYPE_INT_ARRAY,
+            0,
+            0f,
+            digest
+        )
+    ))
+)
+
+private fun testHdrRequestValidation() {
+    val request = hdrRequest()
+    val inputBytes = 3 * HDR_FRAME_BYTES
+    check(
+        ProcessingLimits.checkRequest(request, inputBytes, HDR_FRAME_BYTES) ==
+            ProcessingStatus.OK
+    )
+    check(
+        ProcessingLimits.checkRequest(
+            request,
+            ProcessingLimits.HDR_MAX_REGION_BYTES + 1,
+            HDR_FRAME_BYTES
+        ) == ProcessingStatus.LIMIT_EXCEEDED
+    )
+    check(
+        ProcessingLimits.checkRequest(
+            hdrRequest(job = hdrJobValues().also { it[7] = 0x37310000 }),
+            inputBytes,
+            HDR_FRAME_BYTES
+        ) == ProcessingStatus.INVALID_FRAME
+    )
+    check(
+        ProcessingLimits.checkRequest(
+            hdrRequest(roles = intArrayOf(
+                ProcessingMetadata.ROLE_DARK,
+                ProcessingMetadata.ROLE_DARK,
+                ProcessingMetadata.ROLE_LIGHT
+            )),
+            inputBytes,
+            HDR_FRAME_BYTES
+        ) == ProcessingStatus.INVALID_FRAME
+    )
+    check(
+        ProcessingLimits.checkRequest(
+            hdrRequest(digest = IntArray(8)),
+            inputBytes,
+            HDR_FRAME_BYTES
+        ) == ProcessingStatus.INVALID_FRAME
+    )
+}
+
+private fun testHdrCapabilityParcelRoundTrip() {
+    val capability = HdrCapability(
+        "hdr",
+        "0",
+    4608,
+        3456,
+        "YUV_420_888",
+        "af31ff17eface3edfa9768ae841a3367a354472e944935c7c5db5ce294dd9a90"
+    )
+    val parcel = Parcel()
+    capability.writeToParcel(parcel, 0)
+    parcel.reset()
+    val copy = HdrCapability.CREATOR.createFromParcel(parcel)
+    check(copy.feature == capability.feature)
+    check(copy.cameraId == capability.cameraId)
+    check(copy.width == capability.width)
+    check(copy.height == capability.height)
+    check(copy.format == capability.format)
+    check(copy.digestSha256 == capability.digestSha256)
+    check(ProcessingStatus.BUSY.code == 7)
+    check(ProcessingStatus.UNQUALIFIED.code == 8)
+    check(ProcessingStatus.METADATA_INVALID.code == 9)
+    check(ProcessingStatus.DEADLINE_EXCEEDED.code == 10)
+}
+
 private fun runCase(name: String, block: () -> Unit): Boolean {
     return try {
         block()
@@ -984,7 +1127,9 @@ fun main() {
         "checkRequestRejectsMalformedMetadata" to
             ::testCheckRequestRejectsMalformedMetadata,
         "superPhotoSmokeRequestIsValid" to
-            ::testSuperPhotoSmokeRequestIsValid
+            ::testSuperPhotoSmokeRequestIsValid,
+        "hdrRequestValidation" to ::testHdrRequestValidation,
+        "hdrCapabilityParcelRoundTrip" to ::testHdrCapabilityParcelRoundTrip
     )
     var passed = 0
     var failed = 0

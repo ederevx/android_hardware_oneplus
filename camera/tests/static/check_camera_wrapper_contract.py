@@ -26,7 +26,7 @@ EXISTING_CHECKER = (
     "hardware/oneplus/camera/tests/static/check_camera_contract.py"
 )
 EXISTING_CHECKER_SHA256 = (
-    "0dd4472560f0f1108c4c60fe8b5a12a30a05945755cf987d81c88f06f58c50bb"
+    "3a97e75eca2b5fccbf38132864c99b340f0b3fea74c7b24978fc60bbf3727560"
 )
 SELECTOR_OWNER = (
     "device/oneplus/msm8998-common/prebuilts/oneplus5/Android.bp"

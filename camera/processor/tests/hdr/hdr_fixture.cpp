@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace opcamera {
@@ -1094,6 +1095,39 @@ uint32_t SyntheticFrames::Checksum(const uint8_t* data, size_t size) {
         hash *= 16777619u;
     }
     return hash;
+}
+
+uint64_t MonotonicMs() {
+    timespec now = {};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return 0;
+    }
+    return static_cast<uint64_t>(now.tv_sec) * 1000ULL +
+           static_cast<uint64_t>(now.tv_nsec) / 1000000ULL;
+}
+
+Result WaitForThreadBaseline(uint32_t baseline_threads,
+                             uint32_t timeout_ms,
+                             uint32_t* final_threads) {
+    if (final_threads == nullptr) {
+        return Result::InvalidRequest;
+    }
+    *final_threads = 0;
+    const uint64_t start_ms = MonotonicMs();
+    for (;;) {
+        const long threads = ReadStatusValue("Threads:");
+        if (threads < 0) {
+            return Result::ResourceFailure;
+        }
+        *final_threads = static_cast<uint32_t>(threads);
+        if (*final_threads <= baseline_threads) {
+            return Result::Pass;
+        }
+        if (MonotonicMs() - start_ms >= timeout_ms) {
+            return Result::EvidenceMissing;
+        }
+        usleep(5000);
+    }
 }
 
 Result CollectResources(ResourceSnapshot* snapshot) {

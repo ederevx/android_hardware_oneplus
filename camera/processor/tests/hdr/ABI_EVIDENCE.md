@@ -124,6 +124,40 @@ OOS and current vendor corpus contains no `ncf_pack_imx398.ncf`; rear
 approved `ncf_pack_imx398.ncf` appears with a pinned hash. Generic
 `ncf_pack.ncf` cannot substitute for it and is not invented as calibration.
 
+## Device run 932316d and remaining ABI evidence
+
+Device run outputs in `device-run-932316d` established:
+
+- Shell `u:r:shell:s0` is the approved fixture identity; `ncf` rear resolved
+  the pinned `iso617_4608x3456.ncf` fallback; `arc-detect` returned raw
+  status 0, three shots `[0,-1,1]`.
+- Rear `wrapper` ran `process_image_analyzed: HDR type 0` (Fotonation) because
+  `do_hdr` copies `job+0x1c4` into `ArcMessage.prefix00` and the fixture left
+  it zero. Setting `job+0x1c4 = 2` selects the ArcSoft branch
+  (`process_image_analyzed_arcsoft`), which requires the NCF path.
+- Decompiled `do_hdr` calls module dispatch then the module release slot before
+  returning; rear/front logcat confirm `init_module`, worker processing,
+  `deinit_module` complete, and no fatal error. The fixture now waits for
+  thread count to return to the pre-job baseline and validates guarded output
+  before setting completion flags; `WrapperProbe::RunJob` only records
+  `call_returned`.
+- Direct ArcSoft process call shape observed:
+  `hdrApiInit(&engine, 1, iVar20)` and
+  `hdrApiProcess(engine, &count, &image0, &result_ptr)`, where `count=3`,
+  `image0` is the first `ArcImage32` record and `result_ptr` is allocated by
+  the vendor and released with `MMemFree`; output is copied from the caller's
+  output frame descriptor. The third `hdrApiInit` argument remains unresolved,
+  so direct `arc-process` stays `unknown_abi`.
+- Direct Visidon call shape observed:
+  `VDHDRGetDefaultParams(&config, width, height)` returns void/ignored and
+  fills the 15-word/0x3c config; `VDInitializeHDRWithCores` takes the 15 config
+  words, `cores`, and `void** context`; `VDHDR_AddFrame(frame_data, context)`,
+  `VDHDR_SetFaceProcessingReferenceFrameMode(1, context)`,
+  `VDHDR_Process(out_buffer, context)` (device wrapper log returned 2, then
+  copied output), and `VDReleaseHDR(&context)`. `vd-defaults` now uses the
+  guarded 3-argument call; `vd-process` stays `unknown_abi` until raw return
+  semantics and buffer ownership are qualified.
+
 ## Remaining device qualifications
 
 The approved execution context, property accessibility, debug-property state,

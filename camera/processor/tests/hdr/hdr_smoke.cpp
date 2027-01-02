@@ -641,6 +641,7 @@ Result BuildJob(const Options& options,
         }
     }
     job->rotationCandidate = request.rotation;
+    job->word1c4 = options.route == Route::RearArcSoft ? 2u : 0u;
     job->isoCandidate = calibration == CalibrationMode::Iso617Control ?
             0 : 100;
     *output = const_cast<abi::Frame32*>(&descriptors[abi::kFrameCount]);
@@ -969,13 +970,25 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
     if (result == Result::Pass) {
         WrapperProbe probe(libraries.Symbols());
         const bool invoked = libraries.Symbols().run_wrapper != nullptr;
-        ReportProgress(kProgressJobStart, 0, 1);
-        result = probe.RunJob(options.route, job, output,
-                              context_data, &evidence);
-        calls = invoked ? 1 : 0;
-        ReportProgress(kProgressJobAfterCall, 0, 1);
-        const Result completion = CompletionPolicy::Check(evidence);
-        if (completion != Result::Pass) {
+        ResourceSnapshot pre_job = {};
+        if (!invoked || CollectResources(&pre_job) != Result::Pass) {
+            result = invoked ? Result::ResourceFailure : Result::SymbolMismatch;
+        }
+        if (result == Result::Pass) {
+            ReportProgress(kProgressJobStart, 0, 1);
+            result = probe.RunJob(options.route, job, output,
+                                  context_data, &evidence);
+            calls = 1;
+            ReportProgress(kProgressJobAfterCall, 0, 1);
+            uint32_t final_threads = 0;
+            const Result quiescent = WaitForThreadBaseline(
+                    pre_job.threads, 2000, &final_threads);
+            evidence.worker_quiescent = quiescent == Result::Pass;
+            // do_hdr/do_vdhdr invoke the module release slot before returning;
+            // only claim ownership release once worker threads are gone.
+            evidence.ownership_released = evidence.worker_quiescent;
+        }
+        if (!evidence.worker_quiescent) {
             char missing[1024] = {};
             snprintf(missing, sizeof(missing),
                      "\"calibration_path\":\"%s\",\"context\":\"%s\","
@@ -995,12 +1008,11 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
                      static_cast<unsigned>(libraries.Ledger().opened()),
                      static_cast<unsigned>(libraries.Ledger().closed()),
                      static_cast<int>(libraries.Ledger().outstanding()));
-            PrintRecord(options, missing, completion, calls);
+            PrintRecord(options, missing, Result::EvidenceMissing, calls);
             fflush(stdout);
-            _exit(ExitFor(completion));
+            _exit(ExitFor(Result::EvidenceMissing));
         }
         ReportProgress(kProgressJobEnd, 0, 1);
-        result = completion;
         output_result = frames.ValidateOutput(&observation);
         guards_intact =
                 GuardedIntact(descriptors_data, descriptors_size,
@@ -1008,10 +1020,18 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
                 GuardedIntact(job_data, job_size, job_accessible) &&
                 GuardedIntact(context_data, kServiceContextBytes,
                               context_accessible);
+        evidence.processing_succeeded =
+                output_result == Result::Pass && guards_intact &&
+                observation.inputs_intact;
+        const Result completion = CompletionPolicy::Check(evidence);
         if (!guards_intact) {
             result = Result::Corruption;
         } else if (output_result != Result::Pass) {
             result = output_result;
+        } else if (completion != Result::Pass) {
+            result = completion;
+        } else {
+            result = Result::Pass;
         }
     }
     char detail[1400] = {};
@@ -1174,18 +1194,39 @@ Result RunArcProcess(const Options& options) {
 
 Result RunVdDefaults(const Options& options) {
     const EnvironmentPreflight env = ReadEnvironment();
-    const Result result = CheckEnvironment(options, env, true, false);
+    Result result = CheckEnvironment(options, env, true, true);
+    if (result == Result::Pass && options.route != Route::FrontVisidon) {
+        result = Result::UnknownAbi;
+    }
+    VendorLibraries libraries;
+    uint32_t calls = 0;
+    abi::VdConfig32 config = {};
+    if (result == Result::Pass) {
+        result = OpenAndResolve(options, &libraries, true, true, true);
+    }
+    if (result == Result::Pass) {
+        VisidonProbe probe(libraries.Symbols());
+        const bool invoked = libraries.Symbols().vd_defaults != nullptr;
+        result = probe.RunDefaults(&config);
+        calls = invoked ? 1 : 0;
+    }
     char detail[512] = {};
     int offset = snprintf(detail, sizeof(detail), "\"words\":[");
     for (size_t i = 0; i < 15 && offset > 0 &&
                         static_cast<size_t>(offset) < sizeof(detail); ++i) {
         offset += snprintf(detail + offset, sizeof(detail) - offset,
-                           "%s0", i == 0 ? "" : ",");
+                           "%s%u", i == 0 ? "" : ",",
+                           static_cast<unsigned>(config.words[i]));
     }
     if (offset > 0 && static_cast<size_t>(offset) < sizeof(detail)) {
-        snprintf(detail + offset, sizeof(detail) - offset, "]");
+        snprintf(detail + offset, sizeof(detail) - offset,
+                 "],\"context\":\"%s\"", env.state.context);
     }
-    PrintRecord(options, detail, result, 0);
+    PrintRecord(options, detail, result, calls);
+    fflush(stdout);
+    if (calls > 0) {
+        _exit(ExitFor(result));
+    }
     return result;
 }
 
@@ -1364,15 +1405,15 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                                       0, 0, evidence, libraries.Ledger(),
                                       Result::SymbolMismatch);
         }
-        bool may_reuse = false;
-        const Result completion = LifecyclePolicy::AfterJob(
-                evidence, &may_reuse);
-        if (completion != Result::Pass || !may_reuse) {
+        uint32_t final_threads = 0;
+        const Result quiescent = WaitForThreadBaseline(
+                baseline.threads, 2000, &final_threads);
+        evidence.worker_quiescent = quiescent == Result::Pass;
+        evidence.ownership_released = evidence.worker_quiescent;
+        if (!evidence.worker_quiescent) {
             PrintLifecycleStopAndExit(options, path, env.state.context, 0,
                                       0, 0, evidence, libraries.Ledger(),
-                                      completion == Result::Pass ?
-                                              Result::EvidenceMissing :
-                                              completion);
+                                      Result::EvidenceMissing);
         }
         ReportProgress(kProgressJobEnd, 0, 1);
         result = frames.ValidateOutput(&observation);
@@ -1382,8 +1423,23 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                 GuardedIntact(job_data, job_size, job_accessible) &&
                 GuardedIntact(context_data, kServiceContextBytes,
                               context_accessible);
+        evidence.processing_succeeded =
+                result == Result::Pass && guards_intact &&
+                observation.inputs_intact;
         if (!guards_intact) {
             result = Result::Corruption;
+        }
+        bool may_reuse = false;
+        const Result completion = LifecyclePolicy::AfterJob(
+                evidence, &may_reuse);
+        if (result != Result::Pass || completion != Result::Pass ||
+            !may_reuse) {
+            PrintLifecycleStopAndExit(
+                    options, path, env.state.context, 0, 0, 0, evidence,
+                    libraries.Ledger(),
+                    result != Result::Pass ? result :
+                    (completion != Result::Pass ? completion :
+                     Result::EvidenceMissing));
         }
     }
     if (result == Result::Pass) {
@@ -1417,16 +1473,17 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                         succeeded_jobs, succeeded_jobs, iteration_evidence,
                         libraries.Ledger(), Result::SymbolMismatch);
             }
-            bool may_reuse = false;
-            const Result completion = LifecyclePolicy::AfterJob(
-                    iteration_evidence, &may_reuse);
-            if (completion != Result::Pass || !may_reuse) {
+            uint32_t final_threads = 0;
+            const Result quiescent = WaitForThreadBaseline(
+                    baseline.threads, 2000, &final_threads);
+            iteration_evidence.worker_quiescent = quiescent == Result::Pass;
+            iteration_evidence.ownership_released =
+                    iteration_evidence.worker_quiescent;
+            if (!iteration_evidence.worker_quiescent) {
                 PrintLifecycleStopAndExit(
                         options, path, env.state.context, iteration,
                         succeeded_jobs, succeeded_jobs, iteration_evidence,
-                        libraries.Ledger(),
-                        completion == Result::Pass ?
-                                Result::EvidenceMissing : completion);
+                        libraries.Ledger(), Result::EvidenceMissing);
             }
             ReportProgress(kProgressJobEnd, iteration, 1);
             result = frames.ValidateOutput(&observation);
@@ -1436,8 +1493,24 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                     GuardedIntact(job_data, job_size, job_accessible) &&
                     GuardedIntact(context_data, kServiceContextBytes,
                                   context_accessible);
+            iteration_evidence.processing_succeeded =
+                    result == Result::Pass && guards_intact &&
+                    observation.inputs_intact;
             if (!guards_intact) {
                 result = Result::Corruption;
+            }
+            bool may_reuse = false;
+            const Result completion = LifecyclePolicy::AfterJob(
+                    iteration_evidence, &may_reuse);
+            if (result != Result::Pass || completion != Result::Pass ||
+                !may_reuse) {
+                PrintLifecycleStopAndExit(
+                        options, path, env.state.context, iteration,
+                        succeeded_jobs, succeeded_jobs, iteration_evidence,
+                        libraries.Ledger(),
+                        result != Result::Pass ? result :
+                        (completion != Result::Pass ? completion :
+                         Result::EvidenceMissing));
             }
         }
         if (result == Result::Pass) {

@@ -17,7 +17,7 @@ EXISTING_CHECKER = (
     "hardware/oneplus/camera/tests/static/check_camera_contract.py"
 )
 EXISTING_CHECKER_SHA256 = (
-    "0dd4472560f0f1108c4c60fe8b5a12a30a05945755cf987d81c88f06f58c50bb"
+    "3a97e75eca2b5fccbf38132864c99b340f0b3fea74c7b24978fc60bbf3727560"
 )
 ENGINE_SHA256 = (
     "548be5158da83eef0de6deddab7fefc7a5ae4fca158a423a515de959d4aedadf"
@@ -363,13 +363,23 @@ def check_preserved_contracts(root: Path, failures: list[str]) -> None:
         failures.append("processor service source is missing")
     else:
         service_code = strip_comments(service.read_text(encoding="utf-8"))
-        if re.search(
+        null_provider = re.search(
             r"\bprivate\s+val\s+backends\s*=\s*"
             r"FrameProcessorProvider\s*\{\s*null\s*\}",
             service_code,
-        ) is None or len(re.findall(
-            r"\bFrameProcessorProvider\b", service_code)) != 1:
-            failures.append("processor provider is not the null placeholder")
+        )
+        request_provider = re.search(
+            r"\bprivate\s+val\s+backends\s*=\s*"
+            r"RequestFrameProcessorProvider\s*\{",
+            service_code,
+        )
+        provider_uses = re.findall(
+            r"\b(?:Request)?FrameProcessorProvider\s*\{",
+            service_code,
+        )
+        if (null_provider is None and request_provider is None) or \
+                len(provider_uses) != 1:
+            failures.append("processor provider is not a single approved provider")
 
     extensions = root / EXTENSIONS_DIR
     if not extensions.is_dir():
@@ -824,16 +834,13 @@ def run_self_test() -> int:
         shutil.copytree(base, mutated)
         service = mutated / PROVIDER_FILE
         service.write_text(
-            service.read_text(encoding="utf-8").replace(
-                "FrameProcessorProvider { null }",
-                "FrameProcessorProvider { backend }",
-                1,
-            ),
+            service.read_text(encoding="utf-8")
+            + "\nprivate val other = RequestFrameProcessorProvider { request -> null }\n",
             encoding="utf-8",
         )
         failures = []
         check_preserved_contracts(mutated, failures)
-        cases.append(("rejects non-null processor provider", bool(failures)))
+        cases.append(("rejects a second processor provider", bool(failures)))
     failed = 0
     for name, passed in cases:
         print(f"{'PASS' if passed else 'FAIL'} {name}")
