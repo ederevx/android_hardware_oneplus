@@ -133,10 +133,11 @@ Current capability gates (fail-closed):
   point at guarded working copies, matching production `repack` isolation:
   vendor APIs may modify those working copies in place (both ArcSoft and
   Visidon did in device runs), while the guarded source frames stay intact and
-  are used for output comparison. Completion remains
-  `evidence_missing` until independent release and processing-stage evidence
-  exists. Rear wrapper jobs set the `ArcMessage` type byte (`job+0x1c4`) to 2
-  so the ArcSoft path is exercised instead of Fotonation's type 0 path.
+  are used for output comparison. Completion stays `evidence_missing` for
+  any job lacking ownership release, worker quiescence or correlated
+  processing-stage log evidence. Rear wrapper jobs set the `ArcMessage` type
+  byte (`job+0x1c4`) to 2 so the ArcSoft path is exercised instead of
+  Fotonation's type 0 path.
 - `arc-detect` is a candidate direct probe using guarded image/count/shot
   records, the prepared reference frame (never the output poison), and the
   observed `-3, 3, 1` argument sequence; it is gated by the approved context,
@@ -157,10 +158,12 @@ Current capability gates (fail-closed):
   `gpu_handles_released`, `per_job_buffers_released`,
   `runtime_sampling_passed`), `resource_evaluated:false` and
   `resource_result:"not_evaluated"` in that state; only proven completion and
-  ownership release unlock output validation and the next iteration. The
-  final resource evaluation keeps fixture-owned loader balance and vendor
-  per-job buffer release `not_evaluated` while the fixture handle remains open
-  and release is unproven, and reports `runtime_sampling_passed` separately.
+  ownership release unlock output validation and the next iteration. After
+  the final proven-quiescent job the fixture closes its loader handle and
+  reports `loader_balanced` from the fixture ledger; `module_released`,
+  `context_released`, `gpu_handles_released` and `per_job_buffers_released`
+  remain `not_evaluated` because vendor release is unobservable. The result
+  passes only when `runtime_sampling_passed` is `pass` and no field is `fail`.
   Fixture loader accounting is separate from unobserved vendor-internal
   `dlopen` references.
 

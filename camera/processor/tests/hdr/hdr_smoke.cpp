@@ -1848,9 +1848,10 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                 baseline, &warmup, samples, sample_count, 100, &drift);
         resource_evaluated = true;
         resource_result = accepted;
-        // The fixture retains its invocation-lifetime loader handle here and
-        // does not prove vendor buffer release; keep those fields
-        // NotEvaluated instead of collapsing them into acceptance.
+        // The fixture loader was closed after proven quiescence above, so
+        // loader_balanced reflects the fixture ledger only. Vendor module,
+        // context, GPU-handle and per-job buffer release are not observable
+        // and stay NotEvaluated instead of being inferred from acceptance.
         resources.runtime_sampling_passed = accepted == Result::Pass ?
                 ResourceState::Pass : ResourceState::Fail;
         resources.loader_balanced = libraries.Ledger().Balanced() ?
