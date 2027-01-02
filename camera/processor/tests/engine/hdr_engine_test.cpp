@@ -66,6 +66,8 @@ struct FakeState {
     uint8_t *nested_out = nullptr;
     uint32_t wrapper_calls_bit = 0;
     uint32_t observed_iso = 0;
+    uint8_t *mutation_frames[3] = {nullptr, nullptr, nullptr};
+    bool mutate_dark_light_to_six = false;
 };
 
 FakeState *g_state = nullptr;
@@ -146,6 +148,14 @@ void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
             default:
                 memset(out, 0x3c, kHdrFrameBytes);
                 break;
+        }
+        if (g_state->mutate_dark_light_to_six &&
+            g_state->mutation_frames[0] != nullptr &&
+            g_state->mutation_frames[2] != nullptr) {
+            memset(g_state->mutation_frames[0], 6, kHdrFrameBytes);
+            memset(g_state->mutation_frames[2], 6, kHdrFrameBytes);
+            memset(out, 6, y_bytes);
+            memset(out + y_bytes, 0x80, kHdrFrameBytes - y_bytes);
         }
     }
     if (g_state->close_engine != nullptr) {
@@ -1056,6 +1066,328 @@ int Run() {
                     12800) {
             failures += Fail("chromaFullFrame");
         }
+    }
+    {
+        const uint32_t width = 64;
+        const uint32_t height = 64;
+        const size_t y_bytes = width * height;
+        uint8_t frame_a[64 * 64 * 3 / 2];
+        uint8_t frame_b[64 * 64 * 3 / 2];
+        memset(frame_a, 60, sizeof(frame_a));
+        for (size_t i = 0; i < y_bytes; ++i) {
+            frame_a[i] = static_cast<uint8_t>(i % 200);
+        }
+        for (size_t i = 0; i < y_bytes / 4; ++i) {
+            frame_a[y_bytes + i * 2] = 10;
+            frame_a[y_bytes + i * 2 + 1] = 200;
+        }
+        frame_a[0] = 100;
+        HdrProbePixel samples[16] = {};
+        const size_t count = CaptureHdrProbe(
+                frame_a, sizeof(frame_a), width, height, samples, 16);
+        const LumaStats luma = MeasureLuma(frame_a, width, height);
+        const ChromaStats chroma = MeasureChroma(frame_a + y_bytes,
+                                                  width, height);
+        uint64_t y_sum = 0;
+        uint64_t c0_sum = 0;
+        uint64_t c1_sum = 0;
+        for (size_t i = 0; i < count; ++i) {
+            y_sum += samples[i].y;
+            c0_sum += samples[i].c0;
+            c1_sum += samples[i].c1;
+        }
+        if (count != 16 || y_sum != luma.sum ||
+            c0_sum != chroma.c0.sum || c1_sum != chroma.c1.sum ||
+            samples[0].y != 100 || samples[0].c0 != 10 ||
+            samples[0].c1 != 200) {
+            failures += Fail("probeSnapshotMatchesMeasurement");
+        }
+        if (CaptureHdrProbe(nullptr, sizeof(frame_a), width, height,
+                            samples, 16) != 0 ||
+            CaptureHdrProbe(frame_a, sizeof(frame_a) - 1, width, height,
+                            samples, 16) != 0 ||
+            CaptureHdrProbe(frame_a, sizeof(frame_a), width, height,
+                            samples, 15) != 0 ||
+            CaptureHdrProbe(frame_a, sizeof(frame_a), 63, height,
+                            samples, 16) != 0 ||
+            CaptureHdrProbe(frame_a, sizeof(frame_a), width, 0,
+                            samples, 16) != 0) {
+            failures += Fail("probeSnapshotInvalidInputs");
+        }
+        HdrProbeDelta delta = {};
+        if (!CompareHdrProbe(samples, count, frame_a, sizeof(frame_a),
+                             width, height, &delta) ||
+            delta.samples != 16 || delta.y.changed != 0 ||
+            delta.c0.changed != 0 || delta.c1.changed != 0 ||
+            delta.y.before_checksum != delta.y.after_checksum ||
+            delta.c0.before_checksum != delta.c0.after_checksum ||
+            delta.c1.before_checksum != delta.c1.after_checksum) {
+            failures += Fail("probeUnchanged");
+        }
+        memcpy(frame_b, frame_a, sizeof(frame_a));
+        frame_b[0] = 101;
+        if (!CompareHdrProbe(samples, count, frame_b, sizeof(frame_b),
+                             width, height, &delta) ||
+            delta.y.changed != 1 || delta.c0.changed != 0 ||
+            delta.c1.changed != 0 || delta.y.absolute_difference_sum != 1) {
+            failures += Fail("probeSingleYMutation");
+        }
+        memcpy(frame_b, frame_a, sizeof(frame_a));
+        frame_b[y_bytes] = 11;
+        if (!CompareHdrProbe(samples, count, frame_b, sizeof(frame_b),
+                             width, height, &delta) ||
+            delta.y.changed != 0 || delta.c0.changed != 1 ||
+            delta.c1.changed != 0) {
+            failures += Fail("probeSingleChromaMutation");
+        }
+        memcpy(frame_b, frame_a, sizeof(frame_a));
+        frame_b[width + 1] = 255;
+        if (!CompareHdrProbe(samples, count, frame_b, sizeof(frame_b),
+                             width, height, &delta) ||
+            delta.y.changed != 0 || delta.c0.changed != 0 ||
+            delta.c1.changed != 0) {
+            failures += Fail("probeUnsampledMutation");
+        }
+        if (CompareHdrProbe(samples, 15, frame_a, sizeof(frame_a),
+                            width, height, &delta) ||
+            CompareHdrProbe(samples, count, nullptr, sizeof(frame_a),
+                            width, height, &delta) ||
+            CompareHdrProbe(nullptr, count, frame_a, sizeof(frame_a),
+                            width, height, &delta)) {
+            failures += Fail("probeDeltaInvalid");
+        }
+        uint8_t out_swap[64 * 64 * 3 / 2];
+        memcpy(out_swap, frame_a, sizeof(out_swap));
+        for (size_t i = 0; i < y_bytes / 4; ++i) {
+            out_swap[y_bytes + i * 2] = 200;
+            out_swap[y_bytes + i * 2 + 1] = 10;
+        }
+        ChromaComparison chroma_compare = {};
+        if (!CompareOriginalHdrChroma(samples, count, out_swap,
+                                      sizeof(out_swap), width, height,
+                                      &chroma_compare) ||
+            chroma_compare.samples != 16 ||
+            chroma_compare.swapped_error_sum != 0 ||
+            RatioScaled(chroma_compare.direct_error_sum,
+                        static_cast<uint64_t>(chroma_compare.samples) * 2u,
+                        100u) != 19000) {
+            failures += Fail("probeChromaDirectAndSwapped");
+        }
+    }
+    {
+        const uint32_t width = 64;
+        const uint32_t height = 64;
+        const size_t frame_bytes = width * height * 3 / 2;
+        const size_t y_bytes = width * height;
+        uint8_t dark[64 * 64 * 3 / 2];
+        uint8_t reference[64 * 64 * 3 / 2];
+        uint8_t light[64 * 64 * 3 / 2];
+        uint8_t out[64 * 64 * 3 / 2];
+        memset(dark, 8, sizeof(dark));
+        memset(reference, 20, sizeof(reference));
+        memset(light, 58, sizeof(light));
+        memset(out, 6, sizeof(out));
+        memset(dark + y_bytes, 128, sizeof(dark) - y_bytes);
+        memset(reference + y_bytes, 128, sizeof(reference) - y_bytes);
+        memset(light + y_bytes, 128, sizeof(light) - y_bytes);
+        memset(out + y_bytes, 128, sizeof(out) - y_bytes);
+        HdrProbePixel dark_probe[16] = {};
+        HdrProbePixel reference_probe[16] = {};
+        HdrProbePixel light_probe[16] = {};
+        const size_t dark_count = CaptureHdrProbe(
+                dark, sizeof(dark), width, height, dark_probe, 16);
+        const size_t reference_count = CaptureHdrProbe(
+                reference, sizeof(reference), width, height,
+                reference_probe, 16);
+        const size_t light_count = CaptureHdrProbe(
+                light, sizeof(light), width, height, light_probe, 16);
+        const HdrProbePairDelta pair_pre = CompareHdrProbePair(
+                dark_probe, light_probe, dark_count);
+        memset(dark, 6, frame_bytes);
+        memset(light, 6, frame_bytes);
+        HdrLumaComparison original_dark = {};
+        HdrLumaComparison original_reference = {};
+        HdrLumaComparison original_light = {};
+        const bool original_dark_ok = CompareOriginalHdrLuma(
+                dark_probe, dark_count, out, sizeof(out), width, height,
+                &original_dark);
+        const bool original_reference_ok = CompareOriginalHdrLuma(
+                reference_probe, reference_count, out, sizeof(out),
+                width, height, &original_reference);
+        const bool original_light_ok = CompareOriginalHdrLuma(
+                light_probe, light_count, out, sizeof(out), width, height,
+                &original_light);
+        if (!original_dark_ok || !original_reference_ok ||
+            !original_light_ok) {
+            failures += Fail("probeOriginalComparisonReturns");
+        }
+        if (dark_count != 16 || reference_count != 16 ||
+            light_count != 16 ||
+            pair_pre.samples != 16 || pair_pre.equal_y != 0 ||
+            RatioScaled(original_dark.absolute_difference_sum,
+                        original_dark.samples, 100u) != 200 ||
+            RatioScaled(original_dark.output_sum,
+                        original_dark.input_sum, 1000u) != 750 ||
+            RatioScaled(original_reference.absolute_difference_sum,
+                        original_reference.samples, 100u) != 1400 ||
+            RatioScaled(original_reference.output_sum,
+                        original_reference.input_sum, 1000u) != 300 ||
+            RatioScaled(original_light.absolute_difference_sum,
+                        original_light.samples, 100u) != 5200 ||
+            RatioScaled(original_light.output_sum,
+                        original_light.input_sum, 1000u) != 103) {
+            failures += Fail("probeOriginalComparisonConvergence");
+        }
+        HdrProbeDelta dark_delta = {};
+        HdrProbeDelta reference_delta = {};
+        if (!CompareHdrProbe(dark_probe, dark_count, dark,
+                             sizeof(dark), width, height, &dark_delta) ||
+            !CompareHdrProbe(reference_probe, reference_count, reference,
+                             sizeof(reference), width, height,
+                             &reference_delta) ||
+            dark_delta.y.changed != 16 ||
+            reference_delta.y.changed != 0) {
+            failures += Fail("probeDarkLightConvergence");
+        }
+        HdrProbePairDelta pair_post = {};
+        if (!CompareHdrFramesPair(dark, light, sizeof(dark), width, height,
+                                  &pair_post) ||
+            pair_post.samples != 16 || pair_post.equal_y != 16 ||
+            pair_post.y_absolute_difference_sum != 0) {
+            failures += Fail("probePostPairIdentical");
+        }
+        const HdrLumaComparison live_dark =
+                CompareHdrLuma(dark, out, width, height);
+        const HdrLumaComparison live_light =
+                CompareHdrLuma(light, out, width, height);
+        const HdrLumaComparison live_reference =
+                CompareHdrLuma(reference, out, width, height);
+        if (live_dark.absolute_difference_sum != 0 ||
+            RatioScaled(live_dark.output_sum, live_dark.input_sum, 1000u) !=
+                    1000 ||
+            live_light.absolute_difference_sum != 0 ||
+            RatioScaled(live_light.output_sum, live_light.input_sum,
+                        1000u) != 1000 ||
+            RatioScaled(live_reference.absolute_difference_sum,
+                        live_reference.samples, 100u) != 1400 ||
+            RatioScaled(live_reference.output_sum,
+                        live_reference.input_sum, 1000u) != 300) {
+            failures += Fail("probeLiveComparisonChanged");
+        }
+    }
+    {
+        uint8_t rows[64 * 64];
+        for (uint32_t row = 0; row < 64; ++row) {
+            memset(rows + row * 64, (row & 1u) == 0 ? 100 : 10, 64);
+        }
+        const OutputLayoutStats layout =
+                MeasureOutputLayout(rows, sizeof(rows), 64, 64);
+        if (layout.samples != 16 || layout.row_pairs != 16 ||
+            layout.row0_sum != 1600 || layout.row1_sum != 160 ||
+            layout.vertical_difference_sum != 1440 ||
+            layout.vertical_pairs != 16 ||
+            layout.horizontal_difference_sum != 0 ||
+            layout.horizontal_pairs != 16 ||
+            RatioScaled(layout.row0_sum, layout.row_pairs, 100u) != 10000 ||
+            RatioScaled(layout.row1_sum, layout.row_pairs, 100u) != 1000 ||
+            RatioScaled(layout.vertical_difference_sum,
+                        layout.vertical_pairs, 100u) != 9000) {
+            failures += Fail("probeAlternatingRows");
+        }
+        if (RangesOverlap(0x1000u, 0x1000u + 6144u, 6144u) ||
+            !RangesOverlap(0x1000u, 0x1800u, 6144u) ||
+            RangesOverlap(0x1000u, 0x2000u, 0)) {
+            failures += Fail("probePointerOverlap");
+        }
+    }
+    {
+        const uint32_t width = kMaxHdrWidth;
+        const uint32_t height = kMaxHdrHeight;
+        const uint32_t y_bytes = width * height;
+        const uint32_t uv_bytes = width * (height / 2);
+        const size_t capacity =
+                ((kMaxHdrWidth + kProbeStep - 1u) / kProbeStep) *
+                ((kMaxHdrHeight + kProbeStep - 1u) / kProbeStep);
+        HdrProbePixel *full_samples = static_cast<HdrProbePixel *>(
+                malloc(sizeof(HdrProbePixel) * capacity));
+        if (full_samples == nullptr) {
+            failures += Fail("probeFullAllocation");
+        } else {
+            memset(frames_storage[0], 60, kHdrFrameBytes);
+            memset(frames_storage[0] + y_bytes, 128, uv_bytes);
+            const size_t count = CaptureHdrProbe(
+                    frames_storage[0], kHdrFrameBytes, width, height,
+                    full_samples, capacity);
+            const LumaStats full_luma =
+                    MeasureLuma(frames_storage[0], width, height);
+            const ChromaStats full_chroma = MeasureChroma(
+                    frames_storage[0] + y_bytes, width, height);
+            uint64_t y_sum = 0;
+            uint64_t c0_sum = 0;
+            uint64_t c1_sum = 0;
+            for (size_t i = 0; i < count; ++i) {
+                y_sum += full_samples[i].y;
+                c0_sum += full_samples[i].c0;
+                c1_sum += full_samples[i].c1;
+            }
+            if (count != 62208u || capacity != 62208u ||
+                y_sum != full_luma.sum ||
+                c0_sum != full_chroma.c0.sum ||
+                c1_sum != full_chroma.c1.sum) {
+                failures += Fail("probeSnapshotFullFrame");
+            }
+            free(full_samples);
+        }
+    }
+    {
+        const size_t count = 62208u;
+        HdrProbePixel *pair_a = static_cast<HdrProbePixel *>(
+                malloc(sizeof(HdrProbePixel) * count));
+        HdrProbePixel *pair_b = static_cast<HdrProbePixel *>(
+                malloc(sizeof(HdrProbePixel) * count));
+        if (pair_a == nullptr || pair_b == nullptr) {
+            failures += Fail("probeExactPairAllocation");
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                pair_a[i] = HdrProbePixel{10, 20, 30};
+                pair_b[i] = pair_a[i];
+            }
+            const HdrProbePairDelta equal =
+                    CompareHdrProbePair(pair_a, pair_b, count);
+            pair_b[count - 1u].y = 11;
+            const HdrProbePairDelta diff =
+                    CompareHdrProbePair(pair_a, pair_b, count);
+            if (equal.samples != count || equal.equal_y != count ||
+                diff.equal_y != count - 1u ||
+                diff.y_absolute_difference_sum != 1 ||
+                Permille(diff.equal_y, diff.samples) != 1000) {
+                failures += Fail("probeExactPairCounts");
+            }
+        }
+        free(pair_a);
+        free(pair_b);
+    }
+    {
+        FakeState mutation_state;
+        mutation_state.out_ptr = output;
+        mutation_state.mutation_frames[0] = frames_storage[0];
+        mutation_state.mutation_frames[1] = frames_storage[1];
+        mutation_state.mutation_frames[2] = frames_storage[2];
+        mutation_state.mutate_dark_light_to_six = true;
+        g_state = &mutation_state;
+        memset(frames_storage[0], 8, kHdrFrameBytes);
+        memset(frames_storage[1], 20, kHdrFrameBytes);
+        memset(frames_storage[2], 58, kHdrFrameBytes);
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(job, frames, output) != kHdrOk ||
+            mutation_state.wrapper_calls != 1 ||
+            frames_storage[0][0] != 6 || frames_storage[1][0] != 20 ||
+            frames_storage[2][0] != 6 || output[0] != 6) {
+            failures += Fail("probeProcessMutationRegression");
+        }
+        engine.Close();
     }
     free(frames_storage[0]);
     free(frames_storage[1]);

@@ -83,6 +83,18 @@ constexpr uint32_t kMaxMetadataSensitivity = 100000000u;
 // The qualified IMX398 installation provides the raw ISO617 NCF.
 // Nonzero worker ISO requires a separately qualified sensor-pack path.
 constexpr uint32_t kRearRawCalibrationIso = 0u;
+constexpr size_t kProbeCapacity =
+        ((kMaxHdrWidth + kProbeStep - 1u) / kProbeStep) *
+        ((kMaxHdrHeight + kProbeStep - 1u) / kProbeStep);
+
+struct RearInputSnapshot {
+    HdrProbePixel samples[kHdrFrameCount][kProbeCapacity];
+    size_t count[kHdrFrameCount];
+};
+
+const char *const kRearRoles[kHdrFrameCount] = {
+    "dark", "reference", "light"
+};
 
 struct PlaneSample {
     uint32_t changed;
@@ -92,6 +104,8 @@ struct PlaneSample {
     uint8_t first;
     uint8_t last;
     uint32_t checksum;
+    uint64_t sum;
+    uint32_t below16;
 };
 
 PlaneSample SamplePlane(const uint8_t *data, uint32_t size) {
@@ -103,6 +117,8 @@ PlaneSample SamplePlane(const uint8_t *data, uint32_t size) {
     uint32_t hash = 2166136261u;
     for (uint32_t i = 0; i < size; ++i) {
         const uint8_t value = data[i];
+        sample.sum += value;
+        if (value < 16u) ++sample.below16;
         if ((i & 0x3ffu) == 0) {
             hash = (hash ^ value) * 16777619u;
         }
@@ -252,27 +268,23 @@ void LogLuma(const char *role,
 }
 
 void LogLumaComparison(const char *role,
-                       const uint8_t *input,
-                       const uint8_t *output,
-                       uint32_t width,
-                       uint32_t height) {
-    const HdrLumaComparison stats =
-            CompareHdrLuma(input, output, width, height);
+                       const char *source,
+                       const HdrLumaComparison &stats) {
 #ifdef __ANDROID__
     __android_log_print(
             ANDROID_LOG_INFO, "OpCameraHdr",
-            "luma_compare role=%s samples=%u mae_x100=%u gain_x1000=%u "
-            "belowInputPermille=%u equalPermille=%u",
-            role, stats.samples,
+            "luma_compare role=%s source=%s samples=%u mae_x100=%u "
+            "gain_x1000=%u belowInputPermille=%u equalPermille=%u",
+            role, source, stats.samples,
             RatioScaled(stats.absolute_difference_sum, stats.samples, 100u),
             RatioScaled(stats.output_sum, stats.input_sum, 1000u),
             Permille(stats.output_below_input, stats.samples),
             Permille(stats.output_equal_input, stats.samples));
     __android_log_print(
             ANDROID_LOG_INFO, "OpCameraHdr",
-            "luma_bands role=%s b0=%u/%u/%u b1=%u/%u/%u "
+            "luma_bands role=%s source=%s b0=%u/%u/%u b1=%u/%u/%u "
             "b2=%u/%u/%u b3=%u/%u/%u b4=%u/%u/%u",
-            role,
+            role, source,
             stats.bands[0].count,
             RatioScaled(stats.bands[0].input_sum, stats.bands[0].count, 100u),
             RatioScaled(stats.bands[0].output_sum, stats.bands[0].count, 100u),
@@ -290,6 +302,7 @@ void LogLumaComparison(const char *role,
             RatioScaled(stats.bands[4].output_sum, stats.bands[4].count, 100u));
 #else
     (void)role;
+    (void)source;
     (void)stats;
 #endif
 }
@@ -324,6 +337,144 @@ void LogChroma(const char *role,
 #else
     (void)role;
     (void)stats;
+#endif
+}
+
+void LogProbeDelta(const char *role, const HdrProbeDelta &delta) {
+#ifdef __ANDROID__
+    __android_log_print(
+            ANDROID_LOG_INFO, "OpCameraHdr",
+            "input_delta role=%s samples=%u yChanged=%u yChangedPermille=%u "
+            "yPreMean_x100=%u yPostMean_x100=%u yMae_x100=%u "
+            "yPreCk=%08x yPostCk=%08x "
+            "c0Changed=%u c0PreCk=%08x c0PostCk=%08x "
+            "c1Changed=%u c1PreCk=%08x c1PostCk=%08x",
+            role, delta.samples,
+            delta.y.changed,
+            Permille(delta.y.changed, delta.samples),
+            RatioScaled(delta.y.before_sum, delta.samples, 100u),
+            RatioScaled(delta.y.after_sum, delta.samples, 100u),
+            RatioScaled(delta.y.absolute_difference_sum, delta.samples, 100u),
+            delta.y.before_checksum, delta.y.after_checksum,
+            delta.c0.changed, delta.c0.before_checksum,
+            delta.c0.after_checksum,
+            delta.c1.changed, delta.c1.before_checksum,
+            delta.c1.after_checksum);
+#else
+    (void)role;
+    (void)delta;
+#endif
+}
+
+void LogPairDelta(const char *pair, const char *stage,
+                  const HdrProbePairDelta &delta) {
+#ifdef __ANDROID__
+    __android_log_print(
+            ANDROID_LOG_INFO, "OpCameraHdr",
+            "input_pair pair=%s stage=%s samples=%u "
+            "yEqual=%u yEqualPermille=%u yMae_x100=%u "
+            "c0Equal=%u c0EqualPermille=%u "
+            "c1Equal=%u c1EqualPermille=%u",
+            pair, stage, delta.samples,
+            delta.equal_y,
+            Permille(delta.equal_y, delta.samples),
+            RatioScaled(delta.y_absolute_difference_sum, delta.samples,
+                        100u),
+            delta.equal_c0,
+            Permille(delta.equal_c0, delta.samples),
+            delta.equal_c1,
+            Permille(delta.equal_c1, delta.samples));
+#else
+    (void)pair;
+    (void)stage;
+    (void)delta;
+#endif
+}
+
+void LogOriginalChromaComparison(const char *role,
+                                 const ChromaComparison &comparison) {
+#ifdef __ANDROID__
+    const uint64_t total = static_cast<uint64_t>(comparison.samples) * 2u;
+    __android_log_print(
+            ANDROID_LOG_INFO, "OpCameraHdr",
+            "chroma_compare role=%s source=pre_wrapper samples=%u "
+            "directMae_x100=%u swappedMae_x100=%u",
+            role, comparison.samples,
+            RatioScaled(comparison.direct_error_sum, total, 100u),
+            RatioScaled(comparison.swapped_error_sum, total, 100u));
+#else
+    (void)role;
+    (void)comparison;
+#endif
+}
+
+void LogOutputLayout(const char *role,
+                     const uint8_t *y,
+                     size_t y_bytes,
+                     uint32_t width,
+                     uint32_t height) {
+    const OutputLayoutStats stats =
+            MeasureOutputLayout(y, y_bytes, width, height);
+#ifdef __ANDROID__
+    __android_log_print(
+            ANDROID_LOG_INFO, "OpCameraHdr",
+            "output_layout role=%s samples=%u row0_x100=%u row1_x100=%u "
+            "horizontalMae_x100=%u verticalMae_x100=%u",
+            role, stats.samples,
+            RatioScaled(stats.row0_sum, stats.row_pairs, 100u),
+            RatioScaled(stats.row1_sum, stats.row_pairs, 100u),
+            RatioScaled(stats.horizontal_difference_sum,
+                        stats.horizontal_pairs, 100u),
+            RatioScaled(stats.vertical_difference_sum,
+                        stats.vertical_pairs, 100u));
+#else
+    (void)role;
+    (void)stats;
+#endif
+}
+
+void LogBufferIdentity(uint32_t frame_ptr_changed,
+                       uint32_t descriptor_changed,
+                       uint32_t prefix_order_changed,
+                       uint32_t overlap) {
+#ifdef __ANDROID__
+    __android_log_print(
+            ANDROID_LOG_INFO, "OpCameraHdr",
+            "buffer_identity framePtrChangedMask=%u descriptorChangedMask=%u "
+            "prefixOrderChangedMask=%u overlapMask=%u",
+            frame_ptr_changed, descriptor_changed,
+            prefix_order_changed, overlap);
+#else
+    (void)frame_ptr_changed;
+    (void)descriptor_changed;
+    (void)prefix_order_changed;
+    (void)overlap;
+#endif
+}
+
+void LogOutputExactY(const PlaneSample &y, uint32_t y_bytes) {
+#ifdef __ANDROID__
+    __android_log_print(
+            ANDROID_LOG_INFO, "OpCameraHdr",
+            "output_y_exact bytes=%u meanY_x100=%u below16Permille=%u",
+            y_bytes, RatioScaled(y.sum, y_bytes, 100u),
+            Permille(y.below16, y_bytes));
+#else
+    (void)y;
+    (void)y_bytes;
+#endif
+}
+
+void LogRearSnapshot(bool valid, const char *reason, uint32_t samples) {
+#ifdef __ANDROID__
+    __android_log_print(
+            ANDROID_LOG_INFO, "OpCameraHdr",
+            "rear_snapshot valid=%u reason=%s samples=%u",
+            valid ? 1u : 0u, reason, samples);
+#else
+    (void)valid;
+    (void)reason;
+    (void)samples;
 #endif
 }
 
@@ -970,6 +1121,14 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
         frame.unknown40 = 0;
         frame.formatSelector = abi::kDescriptorSelectorZero;
     }
+    RearInputSnapshot *snapshot = nullptr;
+    bool snapshot_valid = false;
+    uint32_t snapshot_samples = 0;
+    const uint8_t *original_frames[kHdrFrameCount] = {
+        nullptr, nullptr, nullptr
+    };
+    abi::Frame32 original_descriptors[4] = {};
+    abi::Address32 original_order[kHdrFrameCount] = {};
     if (!valid) {
         result = kHdrInvalid;
     } else {
@@ -1012,24 +1171,107 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
             if (entry == nullptr) {
                 result = kHdrFailure;
             } else {
-                WrapperFn wrapper = reinterpret_cast<WrapperFn>(entry);
                 if (route == kRouteRearArcSoft) {
-                    LogLuma("dark", frames[0], job.width, job.height);
-                    LogLuma("reference", frames[1], job.width, job.height);
-                    LogLuma("light", frames[2], job.width, job.height);
-                    LogChroma("dark", frames[0] + y_bytes,
+                    for (size_t i = 0; i < kHdrFrameCount; ++i) {
+                        original_frames[i] = frames[i];
+                    }
+                    memcpy(original_descriptors, descriptors,
+                           sizeof(original_descriptors));
+                    memcpy(original_order, prefix->frames,
+                           sizeof(original_order));
+                    snapshot = static_cast<RearInputSnapshot *>(
+                            calloc(1, sizeof(RearInputSnapshot)));
+                    if (snapshot == nullptr) {
+                        LogRearSnapshot(false, "allocation", 0);
+                    } else {
+                        bool complete = true;
+                        for (size_t i = 0; i < kHdrFrameCount; ++i) {
+                            snapshot->count[i] = CaptureHdrProbe(
+                                    original_frames[i], frame_bytes,
+                                    job.width, job.height,
+                                    snapshot->samples[i], kProbeCapacity);
+                            if (snapshot->count[i] != kProbeCapacity) {
+                                complete = false;
+                            }
+                        }
+                        if (complete) {
+                            snapshot_valid = true;
+                            snapshot_samples = kProbeCapacity;
+                            LogRearSnapshot(true, "ok", snapshot_samples);
+                        } else {
+                            LogRearSnapshot(false, "incomplete", 0);
+                        }
+                    }
+                    LogLuma("dark", original_frames[0],
+                            job.width, job.height);
+                    LogLuma("reference", original_frames[1],
+                            job.width, job.height);
+                    LogLuma("light", original_frames[2],
+                            job.width, job.height);
+                    LogChroma("dark", original_frames[0] + y_bytes,
                               job.width, job.height);
-                    LogChroma("reference", frames[1] + y_bytes,
+                    LogChroma("reference", original_frames[1] + y_bytes,
                               job.width, job.height);
-                    LogChroma("light", frames[2] + y_bytes,
+                    LogChroma("light", original_frames[2] + y_bytes,
                               job.width, job.height);
+                    LogOutputLayout("reference", original_frames[1],
+                                    y_bytes, job.width, job.height);
                     LogRearInvocation(job, *prefix, reference_iso,
                                       descriptors);
+                    if (snapshot_valid) {
+                        const HdrProbePairDelta pair = CompareHdrProbePair(
+                                snapshot->samples[0], snapshot->samples[2],
+                                snapshot_samples);
+                        LogPairDelta("dark_light", "pre", pair);
+                    }
                 }
+                WrapperFn wrapper = reinterpret_cast<WrapperFn>(entry);
                 LogOutputDescriptor(descriptors[3], y_bytes, uv_bytes);
                 wrapper(prefix, &descriptors[3], opaque);
                 const uint64_t after = ops_.monotonic_ms == nullptr ?
                         0 : ops_.monotonic_ms(ctx_);
+                if (route == kRouteRearArcSoft) {
+                    uint32_t frame_ptr_changed = 0;
+                    for (size_t i = 0; i < kHdrFrameCount; ++i) {
+                        if (frames[i] != original_frames[i]) {
+                            frame_ptr_changed |= 1u << i;
+                        }
+                    }
+                    uint32_t descriptor_changed = 0;
+                    for (size_t i = 0; i < 4; ++i) {
+                        if (memcmp(&descriptors[i], &original_descriptors[i],
+                                   sizeof(abi::Frame32)) != 0) {
+                            descriptor_changed |= 1u << i;
+                        }
+                    }
+                    uint32_t prefix_order_changed = 0;
+                    for (size_t i = 0; i < kHdrFrameCount; ++i) {
+                        if (prefix->frames[i] != original_order[i]) {
+                            prefix_order_changed |= 1u << i;
+                        }
+                    }
+                    uint32_t overlap = 0;
+                    uint32_t pair_bit = 0;
+                    const abi::Address32 bases[4] = {
+                        original_descriptors[0].base,
+                        original_descriptors[1].base,
+                        original_descriptors[2].base,
+                        original_descriptors[3].base,
+                    };
+                    for (size_t a = 0; a < 4; ++a) {
+                        for (size_t b = a + 1; b < 4; ++b) {
+                            if (RangesOverlap(
+                                        static_cast<uintptr_t>(bases[a]),
+                                        static_cast<uintptr_t>(bases[b]),
+                                        frame_bytes)) {
+                                overlap |= 1u << pair_bit;
+                            }
+                            ++pair_bit;
+                        }
+                    }
+                    LogBufferIdentity(frame_ptr_changed, descriptor_changed,
+                                      prefix_order_changed, overlap);
+                }
                 if (after > deadline) {
                     result = kHdrDeadline;
                 } else {
@@ -1037,15 +1279,66 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
                         LogLuma("output", out, job.width, job.height);
                         LogChroma("output", out + y_bytes,
                                   job.width, job.height);
-                        LogLumaComparison("dark", frames[0], out,
-                                          job.width, job.height);
-                        LogLumaComparison("reference", frames[1], out,
-                                          job.width, job.height);
-                        LogLumaComparison("light", frames[2], out,
-                                          job.width, job.height);
+                        LogOutputLayout("output", out, y_bytes,
+                                        job.width, job.height);
+                        for (size_t i = 0; i < kHdrFrameCount; ++i) {
+                            const char *role = kRearRoles[i];
+                            char post_role[24] = {};
+                            snprintf(post_role, sizeof(post_role), "%s_post",
+                                     role);
+                            LogLuma(post_role, original_frames[i],
+                                    job.width, job.height);
+                            LogChroma(post_role, original_frames[i] + y_bytes,
+                                      job.width, job.height);
+                            if (snapshot_valid) {
+                                HdrProbeDelta delta = {};
+                                if (CompareHdrProbe(
+                                            snapshot->samples[i],
+                                            snapshot->count[i],
+                                            original_frames[i], frame_bytes,
+                                            job.width, job.height, &delta)) {
+                                    LogProbeDelta(role, delta);
+                                }
+                                HdrLumaComparison original_stats = {};
+                                if (CompareOriginalHdrLuma(
+                                            snapshot->samples[i],
+                                            snapshot->count[i], out,
+                                            frame_bytes, job.width,
+                                            job.height, &original_stats)) {
+                                    LogLumaComparison(role, "pre_wrapper",
+                                                      original_stats);
+                                }
+                                ChromaComparison chroma_compare = {};
+                                if (CompareOriginalHdrChroma(
+                                            snapshot->samples[i],
+                                            snapshot->count[i], out,
+                                            frame_bytes, job.width,
+                                            job.height, &chroma_compare)) {
+                                    LogOriginalChromaComparison(
+                                            role, chroma_compare);
+                                }
+                            }
+                            const HdrLumaComparison live_stats =
+                                    CompareHdrLuma(original_frames[i], out,
+                                                   job.width, job.height);
+                            LogLumaComparison(role, "post_wrapper",
+                                              live_stats);
+                        }
+                        if (snapshot_valid) {
+                            HdrProbePairDelta pair = {};
+                            if (CompareHdrFramesPair(
+                                        original_frames[0],
+                                        original_frames[2], frame_bytes,
+                                        job.width, job.height, &pair)) {
+                                LogPairDelta("dark_light", "post", pair);
+                            }
+                        }
                     }
                     const PlaneSample y = SamplePlane(out, y_bytes);
                     const PlaneSample uv = SamplePlane(out + y_bytes, uv_bytes);
+                    if (route == kRouteRearArcSoft) {
+                        LogOutputExactY(y, y_bytes);
+                    }
                     LogOutputPlanes(y, uv);
                     const bool any_change =
                             y.changed != 0 || uv.changed != 0;
@@ -1057,6 +1350,7 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
             }
         }
     }
+    free(snapshot);
     free(opaque);
     free(prefix);
     in_flight_ = false;

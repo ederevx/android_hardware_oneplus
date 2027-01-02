@@ -315,6 +315,14 @@ def check_aperture_readiness(root: Path, failures: list[str]) -> None:
              "record.variant != runtime_variant",
              "if (!IsQualifiedHdrRecord(record, runtime_variant))",
              "persist.camera.ashdr.debug",
+             "pre_wrapper",
+             "input_delta",
+             "rear_snapshot",
+             "buffer_identity",
+             "output_y_exact",
+             "CaptureHdrProbe(",
+             "CompareOriginalHdrLuma(",
+             "LogLumaComparison(role, \"pre_wrapper\"",
              "IsQualifiedHdrRecord"),
     }
     for relative, tokens in processor_variant.items():
@@ -499,7 +507,14 @@ def _clean_fixture(root: Path) -> None:
         'const char* f = "MakeCandidate(HdrDeviceVariant::Cheeseburger";\n'
         'const char* g = "record.variant != runtime_variant";\n'
         'const char* h = "if (!IsQualifiedHdrRecord(record, runtime_variant))";\n'
-        'const char* i = "persist.camera.ashdr.debug";\n',
+        'const char* i = "persist.camera.ashdr.debug";\n'
+        'const char* j = "pre_wrapper";\n'
+        'const char* k = "input_delta";\n'
+        'const char* l = "rear_snapshot";\n'
+        'const char* m = "buffer_identity";\n'
+        'const char* n = "output_y_exact";\n'
+        'void diagCheck() { CaptureHdrProbe(); CompareOriginalHdrLuma(); '
+        'LogLumaComparison(role, "pre_wrapper", stats); }\n',
     )
     _write(
         root,
@@ -635,6 +650,39 @@ def run_self_test(verbose: bool = True) -> bool:
             encoding="utf-8",
         )
 
+    def remove_pre_wrapper_provenance(root: Path) -> None:
+        path = root / (PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp")
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                'pre_wrapper', 'post_wrapper'),
+            encoding="utf-8",
+        )
+
+    def remove_snapshot_capture(root: Path) -> None:
+        path = root / (PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp")
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                'CaptureHdrProbe(', 'OtherProbe('),
+            encoding="utf-8",
+        )
+
+    def remove_original_comparison(root: Path) -> None:
+        path = root / (PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp")
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                'CompareOriginalHdrLuma(', 'OtherComparison('),
+            encoding="utf-8",
+        )
+
+    def remove_luma_pre_wrapper_provenance(root: Path) -> None:
+        path = root / (PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp")
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                'LogLumaComparison(role, "pre_wrapper"',
+                'LogLumaComparison(role, "post_wrapper"'),
+            encoding="utf-8",
+        )
+
     def remove_cheeseburger_record(root: Path) -> None:
         path = root / (PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp")
         path.write_text(
@@ -664,6 +712,12 @@ def run_self_test(verbose: bool = True) -> bool:
     case("rejects missing dispatcher vendor symbol", remove_dispatcher_symbol)
     case("rejects missing variant status check", remove_variant_check)
     case("rejects missing ashdr debug gate", remove_ashdr_debug_gate)
+    case("rejects missing pre-wrapper provenance",
+         remove_pre_wrapper_provenance)
+    case("rejects missing snapshot capture", remove_snapshot_capture)
+    case("rejects missing original comparison", remove_original_comparison)
+    case("rejects missing original luma provenance",
+         remove_luma_pre_wrapper_provenance)
     case("rejects missing Cheeseburger candidate record",
          remove_cheeseburger_record)
     case("rejects Open bypassing qualification predicate",
