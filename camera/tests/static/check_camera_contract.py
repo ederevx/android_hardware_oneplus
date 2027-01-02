@@ -116,6 +116,7 @@ JNI_FILES = [
     "opcamera_hdr_engine.cpp",
     "opcamera_hdr_engine.h",
     "opcamera_hdr_jni.cpp",
+    "opcamera_hdr_luma.h",
     "opcamera_loader.cpp",
     "opcamera_loader.h",
     "opcamera_processor_jni.cpp",
