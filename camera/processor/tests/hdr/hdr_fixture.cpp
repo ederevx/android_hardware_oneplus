@@ -85,16 +85,8 @@ bool CopyPath(char* path, size_t capacity, const char* source) {
     return true;
 }
 
-Result ResolveCalibration(const char* path,
-                          const uint8_t expected[32],
-                          const CalibrationContext* context) {
-    if (context == nullptr || context->probe == nullptr) {
-        return Result::EvidenceMissing;
-    }
-    CalibrationFileEvidence evidence = {};
-    if (!context->probe(context->ctx, path, &evidence)) {
-        return Result::MissingCalibration;
-    }
+Result ValidateCalibrationEvidence(const CalibrationFileEvidence& evidence,
+                                    const uint8_t expected[32]) {
     if (!evidence.exists) {
         return Result::MissingCalibration;
     }
@@ -109,6 +101,19 @@ Result ResolveCalibration(const char* path,
         return Result::CalibrationMismatch;
     }
     return Result::Pass;
+}
+
+Result ResolveCalibration(const char* path,
+                          const uint8_t expected[32],
+                          const CalibrationContext* context) {
+    if (context == nullptr || context->probe == nullptr) {
+        return Result::EvidenceMissing;
+    }
+    CalibrationFileEvidence evidence = {};
+    if (!context->probe(context->ctx, path, &evidence)) {
+        return Result::MissingCalibration;
+    }
+    return ValidateCalibrationEvidence(evidence, expected);
 }
 
 bool HasExpectedVuPairs(const uint8_t* data, size_t size) {
@@ -544,10 +549,26 @@ Result CalibrationPolicy::Resolve(const abi::RequestV1& request,
                        abi::kSensorBytes) != 0) {
                 return Result::UnsupportedSensor;
             }
+            if (evidence == nullptr || evidence->probe == nullptr) {
+                return Result::EvidenceMissing;
+            }
             if (!CopyPath(path, capacity, kRearPack)) {
                 return Result::InvalidRequest;
             }
-            return ResolveCalibration(kRearPack, kNoApprovedPin, evidence);
+            CalibrationFileEvidence pack = {};
+            if (!evidence->probe(evidence->ctx, path, &pack)) {
+                return Result::MissingCalibration;
+            }
+            if (!pack.exists) {
+                // The stock ArcSoft path retries iso617 when the per-sensor
+                // pack cannot be opened; the pinned stock control is the
+                // verified fallback, never an invented pack.
+                if (!CopyPath(path, capacity, kIso617)) {
+                    return Result::InvalidRequest;
+                }
+                return ResolveCalibration(kIso617, kIso617Sha256, evidence);
+            }
+            return ValidateCalibrationEvidence(pack, kNoApprovedPin);
         }
         if (mode == CalibrationMode::Iso617Control) {
             if (memcmp(request.sensorName, abi::kRearSensor,

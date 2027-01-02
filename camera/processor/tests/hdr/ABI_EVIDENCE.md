@@ -93,6 +93,37 @@ Disassembly of `hdr_vendor.o` (`llvm-objdump -d`) confirms:
   `VDHDR_SetFaceProcessingReferenceFrameMode`, `VDHDR_Process`, `VDReleaseHDR`)
   and the three pinned vendor library paths.
 
+
+## Stock ArcSoft NCF selection
+
+Decompilation of `libopcamera_native_modules.so` `process_image_analyzed`
+(`ghidra-native-workers.log`, function `process_image_analyzed_arcsoft`)
+shows the rear ArcSoft NCF selection:
+
+- The per-sensor table at file/vaddr `0x2f9004` has stride `0x18c` for
+  `imx398`, `imx376k`, `imx519` and `imx371`; the byte at offset `0x188`
+  (`nfc`) is `1` for `imx398`, `imx519`, `imx371` and `0` for `imx376k`.
+- With `nfc == 1`, `param_1[0x26]` (logged as `iso value`) zero selects
+  `/vendor/etc/camera/ashdr/iso617_4608x3456.ncf` directly.
+- A nonzero ISO value first opens
+  `/vendor/etc/camera/ashdr/ncf_pack_%s.ncf` with the sensor name at
+  `param_1 + 0x27`; when `fopen` fails it opens the same
+  `iso617_4608x3456.ncf` fallback and logs `Use default path`. The fallback
+  `fopen` result is not null-checked, so the fixture requires the hash-pinned
+  fallback to exist before any vendor call.
+- The generic `/vendor/etc/camera/ashdr/ncf_pack.ncf` appears only in
+  `libmmcamera_interface.so` legacy bootstrap/copy strings
+  (`/system/etc/camera/ashdr/ncf_pack.ncf` to
+  `/data/misc/camera/ashdr/ncf_pack.ncf`) and is not read by
+  `libopcamera_native_modules.so` or the ArcSoft HDR path.
+
+Pinned stock fallback: `iso617_4608x3456.ncf`, 4096 bytes, SHA-256
+`230f0bdf1a9fce04c17560f642274d99afc6b3d9fd219e8b60d75a8d29e92dca`. The stock
+OOS and current vendor corpus contains no `ncf_pack_imx398.ncf`; rear
+`do_hdr` therefore uses the stock `iso617_4608x3456.ncf` fallback unless an
+approved `ncf_pack_imx398.ncf` appears with a pinned hash. Generic
+`ncf_pack.ncf` cannot substitute for it and is not invented as calibration.
+
 ## Remaining device qualifications
 
 The approved execution context, property accessibility, debug-property state,

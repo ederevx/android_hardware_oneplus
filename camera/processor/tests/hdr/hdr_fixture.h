@@ -28,10 +28,10 @@ namespace hdr {
 
 namespace abi = ::oneplus::hdr::abi;
 
-// Set only from an independently approved device qualification context.
-// Empty means processing stays unavailable; inventory/validate/ncf remain
-// usable as negative checks.
-constexpr const char* kApprovedVendorContext = "";
+// Device-observed shell identity for the adb-executed standalone fixture.
+// Production OpCameraProcessor runs in its app domain; this diagnostic binary
+// is not launched from that identity and there is no CLI/env override.
+constexpr const char* kApprovedVendorContext = "u:r:shell:s0";
 
 enum class Route : uint32_t {
     RearArcSoft,

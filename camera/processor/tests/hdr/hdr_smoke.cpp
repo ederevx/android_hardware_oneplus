@@ -721,6 +721,7 @@ Result RunInventory(const Options& options) {
     const char* ncf_paths[] = {
         "/vendor/etc/camera/ashdr/ncf_pack_imx398.ncf",
         "/vendor/etc/camera/ashdr/ncf_pack_imx371.ncf",
+        "/vendor/etc/camera/ashdr/ncf_pack.ncf",
         "/vendor/etc/camera/ashdr/iso617_4608x3456.ncf",
     };
     for (const char* path : ncf_paths) {
@@ -807,16 +808,24 @@ Result RunNcf(const Options& options, const abi::RequestV1& request) {
             ProbeCalibrationFile(nullptr, path, &evidence);
         }
     }
+    const bool fallback_permitted =
+            options.route == Route::RearArcSoft &&
+            options.calibration == CalibrationMode::SensorPack;
+    const bool fallback_used = fallback_permitted &&
+            strcmp(path, "/vendor/etc/camera/ashdr/iso617_4608x3456.ncf") == 0;
     char detail[768] = {};
     int offset = snprintf(detail, sizeof(detail),
                           "\"requested_path\":\"%s\","
-                          "\"fallback_permitted\":false,"
+                          "\"fallback_permitted\":%s,"
+                          "\"fallback_used\":%s,"
                           "\"vendor_open_observed\":false,"
                           "\"exists\":%s,\"readable\":%s,"
                           "\"regular\":%s,\"size\":%llu,"
                           "\"inode\":%llu,\"device\":%llu,"
                           "\"sha256\":\"",
                           path,
+                          fallback_permitted ? "true" : "false",
+                          fallback_used ? "true" : "false",
                           evidence.exists ? "true" : "false",
                           evidence.readable ? "true" : "false",
                           evidence.regular ? "true" : "false",

@@ -107,6 +107,12 @@ struct FakeCalibration {
     uint64_t inode = 0;
     uint64_t device = 0;
     uint8_t digest[32] = {};
+    bool split_iso617 = false;
+    bool iso617_exists = false;
+    bool iso617_readable = false;
+    bool iso617_regular = false;
+    uint64_t iso617_size = 0;
+    uint8_t iso617_digest[32] = {};
     int probes = 0;
     char last_path[128] = {};
 };
@@ -120,13 +126,17 @@ bool FakeProbe(void* ctx, const char* path,
     ++fake->probes;
     snprintf(fake->last_path, sizeof(fake->last_path), "%s", path);
     memset(evidence, 0, sizeof(*evidence));
-    evidence->exists = fake->exists;
-    evidence->readable = fake->readable;
-    evidence->regular = fake->regular;
-    evidence->size = fake->size;
+    const bool iso617 = fake->split_iso617 &&
+            strstr(path, "iso617") != nullptr;
+    evidence->exists = iso617 ? fake->iso617_exists : fake->exists;
+    evidence->readable = iso617 ? fake->iso617_readable : fake->readable;
+    evidence->regular = iso617 ? fake->iso617_regular : fake->regular;
+    evidence->size = iso617 ? fake->iso617_size : fake->size;
     evidence->inode = fake->inode;
     evidence->device = fake->device;
-    memcpy(evidence->sha256, fake->digest, sizeof(evidence->sha256));
+    memcpy(evidence->sha256,
+           iso617 ? fake->iso617_digest : fake->digest,
+           sizeof(evidence->sha256));
     return true;
 }
 
@@ -420,18 +430,54 @@ bool MemoryBudgetRejectsInsufficientFront() {
     return true;
 }
 
-bool MissingRearPackRejectedWithoutFallback() {
+bool MissingRearPackFallsBackToPinnedIso617() {
     FakeCalibration fake;
+    fake.split_iso617 = true;
+    fake.iso617_exists = true;
+    fake.iso617_readable = true;
+    fake.iso617_regular = true;
+    fake.iso617_size = 4096;
+    memcpy(fake.iso617_digest, kIso617Sha256, sizeof(fake.iso617_digest));
+    const CalibrationContext context = MakeContext(&fake);
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    char path[128] = {};
+    CHECK(CalibrationPolicy::Resolve(
+            request, Route::RearArcSoft, CalibrationMode::SensorPack,
+            path, sizeof(path), &context) == Result::Pass);
+    CHECK(strstr(path, "iso617_4608x3456.ncf") != nullptr);
+    CHECK(fake.probes == 2);
+    CHECK(strstr(fake.last_path, "iso617") != nullptr);
+    return true;
+}
+
+bool MissingRearPackAndIso617FailsClosed() {
+    FakeCalibration fake;
+    fake.split_iso617 = true;
     const CalibrationContext context = MakeContext(&fake);
     abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
     char path[128] = {};
     CHECK(CalibrationPolicy::Resolve(
             request, Route::RearArcSoft, CalibrationMode::SensorPack,
             path, sizeof(path), &context) == Result::MissingCalibration);
+    CHECK(strstr(path, "iso617_4608x3456.ncf") != nullptr);
+    CHECK(fake.probes == 2);
+    return true;
+}
+
+bool UnpinnedRearPackRejected() {
+    FakeCalibration fake;
+    fake.exists = true;
+    fake.readable = true;
+    fake.regular = true;
+    fake.size = 1024;
+    const CalibrationContext context = MakeContext(&fake);
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    char path[128] = {};
+    CHECK(CalibrationPolicy::Resolve(
+            request, Route::RearArcSoft, CalibrationMode::SensorPack,
+            path, sizeof(path), &context) == Result::CalibrationMismatch);
     CHECK(strstr(path, "ncf_pack_imx398.ncf") != nullptr);
     CHECK(fake.probes == 1);
-    CHECK(strstr(fake.last_path, "ncf_pack_imx398.ncf") != nullptr);
-    CHECK(strstr(fake.last_path, "iso617") == nullptr);
     return true;
 }
 
@@ -1118,8 +1164,11 @@ int main() {
     Run("GuardCorruptionDetected", GuardCorruptionDetected);
     Run("MemoryBudgetRejectsInsufficientFront",
         MemoryBudgetRejectsInsufficientFront);
-    Run("MissingRearPackRejectedWithoutFallback",
-        MissingRearPackRejectedWithoutFallback);
+    Run("MissingRearPackFallsBackToPinnedIso617",
+        MissingRearPackFallsBackToPinnedIso617);
+    Run("MissingRearPackAndIso617FailsClosed",
+        MissingRearPackAndIso617FailsClosed);
+    Run("UnpinnedRearPackRejected", UnpinnedRearPackRejected);
     Run("IncorrectCalibrationHashRejected", IncorrectCalibrationHashRejected);
     Run("UnreadableCalibrationRejected", UnreadableCalibrationRejected);
     Run("Iso617ControlRequiresExplicitSelection",

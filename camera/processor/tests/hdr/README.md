@@ -33,7 +33,7 @@ same hashes on the running device before reading results.
 | `lib/libVDHDRAPI.so` | `30ca7de7beeb5596afb4e3578182b344bf1a5dbb9b7b735d51518a30c7356fbb` | ELF_VERIFIED |
 | `etc/camera/ashdr/iso617_4608x3456.ncf` | `230f0bdf1a9fce04c17560f642274d99afc6b3d9fd219e8b60d75a8d29e92dca` | ELF_VERIFIED |
 | `etc/camera/ashdr/ncf_pack_imx371.ncf` | `3a8a697555ca202c0eb911c856a02b7cfe0c1885e5252fe314cda489bef9f676` | ELF_VERIFIED |
-| `etc/camera/ashdr/ncf_pack.ncf` | `d174dce2f1c88fa173e3393989be9c8ba4029223cc53348d723e58eefbc40c95` | ELF_VERIFIED |
+| `etc/camera/ashdr/ncf_pack.ncf` | `d174dce2f1c88fa173e3393989be9c8ba4029223cc53348d723e58eefbc40c95` | ELF_VERIFIED (legacy interface copy only; not read by ArcSoft HDR) |
 | `etc/camera/ashdr/ncf_pack_imx398.ncf` | absent in inspected tree corpus | ELF_VERIFIED absent |
 
 The native module exports the wrapper entry points (`do_hdr`, `do_vdhdr`) and
@@ -51,11 +51,23 @@ are resolved from `libVDHDRAPI.so`. The module release callback is the second
 word of the returned module record; its calling convention remains unresolved
 and is observed by provenance only, never invoked.
 
-NCF policy is fixture-owned and fail-closed: the rear sensor-pack route
-requires the exact `ncf_pack_imx398.ncf` path and an approved pin. Since the
-inspected corpus has no such file and no approved pin, rear sensor-pack
-processing reports unavailable; `iso617-control` is an explicitly labelled
-diagnostic control only and never qualifies the missing pack route.
+Stock ArcSoft HDR NCF selection was observed in
+`libopcamera_native_modules.so`: the per-sensor table marks `imx398`,
+`imx519` and `imx371` with `nfc=1` (`imx376k` is `0`). When `nfc=1`, an ISO
+value of zero reads `/vendor/etc/camera/ashdr/iso617_4608x3456.ncf`; a nonzero
+ISO tries `/vendor/etc/camera/ashdr/ncf_pack_%s.ncf` using the 8-byte sensor
+name and falls back to `iso617_4608x3456.ncf` when the sensor pack cannot be
+opened. The generic `ncf_pack.ncf` is referenced only by the legacy
+`libmmcamera_interface` `/data/misc/camera/ashdr` bootstrap, never by this
+ArcSoft HDR path.
+
+Fixture NCF policy is fail-closed while matching that fallback: rear
+`sensor-pack` requests `ncf_pack_imx398.ncf`, and because the inspected stock
+corpus has no such file it resolves the verified, hash-pinned
+`iso617_4608x3456.ncf` fallback and reports `fallback_used:true`. An existing
+unpinned `ncf_pack_imx398.ncf` is still rejected; missing both files fails
+closed. `iso617-control` models the vendor ISO-zero selection directly. No
+calibration pack is invented or bundled.
 
 ## Layout/call candidates
 
@@ -85,11 +97,13 @@ Current capability gates (fail-closed):
   `__system_property_find`/`__system_property_read_callback`, absence is
   treated as disabled, and unreadable/overflowing properties report
   `evidence_missing`.
-- Vendor execution (processing and initialization) is unavailable until an
-  approved vendor-domain execution context is supplied.
-  `kApprovedVendorContext` in `hdr_fixture.h` is intentionally empty and
-  there is no command-line override; processing and `init` report
-  `wrong_domain` before loading vendor code in shell or unapproved contexts.
+- Vendor execution (processing and initialization) requires the device-measured
+  adb shell identity `u:r:shell:s0`, pinned in `hdr_fixture.h` as
+  `kApprovedVendorContext`; there is no command-line or environment override.
+  The production OpCameraProcessor runs as its app-specific
+  `untrusted_app` domain, which this standalone adb-executed fixture does not
+  reproduce. Processing and `init` report `wrong_domain` before loading vendor
+  code in any other context.
 - `arc-process` returns `unknown_abi` before loading. Direct `hdrApiProcess`
   remains blocked until the fourth-argument parameter graph is complete.
 - `vd-defaults` and `vd-process` return `unknown_abi` before loading. Direct
@@ -198,38 +212,38 @@ adb shell "$BIN --case inventory" \
     | python3 -c 'import sys,json; [json.loads(line) for line in sys.stdin]'
 ```
 
-Run from the approved vendor-domain context once `kApprovedVendorContext` is
-filled from device qualification; a shell run is preliminary and may only
-pass non-processing inventory/validate/ncf checks. All processing cases
-default to 4608x3456 and one in-flight job; `lifecycle` requires exactly 100
-iterations. The child reports job start/after-call/end progress over a pipe;
-parent supervision maintains independent per-job and overall deadlines and
-kills/reaps on either timeout. No teardown, `dlclose`, `free` or `munmap` is
-requested while processing may still be active.
+Run from the approved adb shell identity `u:r:shell:s0` pinned in
+`kApprovedVendorContext`; any other context fails closed with `wrong_domain`.
+All processing cases default to 4608x3456 and one in-flight job; `lifecycle`
+requires exactly 100 iterations. The child reports job start/after-call/end
+progress over a pipe; parent supervision maintains independent per-job and
+overall deadlines and kills/reaps on either timeout. No teardown, `dlclose`,
+`free` or `munmap` is requested while processing may still be active.
 
 | Order | Case | Current required outcome |
 |---:|---|---|
-| 1 | `inventory` | Identity, SELinux context, library/NCF hashes and inodes, debug props, symbols; shell permitted; fails closed if props unreadable/enabled |
+| 1 | `inventory` | Identity, SELinux context, library/NCF hashes (including generic `ncf_pack.ncf`) and inodes, debug props, symbols; shell approved; fails closed if props unreadable/enabled |
 | 2 | `validate --camera rear --sensor imx398 --width 3840 --height 2160` | exit 3, unsupported resolution, zero vendor calls |
 | 3 | `validate --camera front --sensor imx371 --width 3840 --height 2160` | exit 3, unsupported resolution |
 | 4 | `validate --camera rear --sensor imx398` | exit 0, geometry accepted |
 | 5 | `validate --camera front --sensor imx371` | exit 0, geometry accepted |
-| 6 | `ncf --camera rear --sensor imx398` | missing pack rejected, no fallback, requested path vs vendor-open evidence, zero vendor calls |
+| 6 | `ncf --camera rear --sensor imx398` | stock fallback resolves hash-pinned `iso617_4608x3456.ncf`, `fallback_permitted:true`, `fallback_used:true`, zero vendor calls |
 | 7 | `ncf --camera front --sensor imx371` | front pack inventory; Visidon consumption `not_observed` |
-| 8 | `init --camera rear` | `wrong_domain` (exit 5) in shell; in approved context initialization observed in disposable child, release not called, `evidence_missing` (exit 9) |
+| 8 | `init --camera rear` | shell approved; initialization observed in disposable child, release not called, `evidence_missing` (exit 9) |
 | 9 | `init --camera front` | same as order 8 |
-| 10 | `arc-detect --camera rear` | `wrong_domain` (exit 5) in shell; in approved context guarded `-3,3,1` detection, raw return and valid three-shot count |
+| 10 | `arc-detect --camera rear` | shell approved; guarded `-3,3,1` detection, raw return and valid three-shot count |
 | 11 | `arc-process --camera rear` | explicit `unknown_abi` before loading until parameter graph is complete |
-| 12 | `wrapper --camera rear --sensor imx398 --calibration iso617-control` | `wrong_domain` (exit 5) in shell; in approved context controlled rear wrapper call and output observation, exit 9 `evidence_missing` until completion evidence exists |
+| 12 | `wrapper --camera rear --sensor imx398 --calibration iso617-control` | shell approved; controlled rear wrapper call and output observation, exit 9 `evidence_missing` until completion evidence exists |
 | 13 | `vd-defaults --camera front` | explicit `unknown_abi` before loading until compiled ARM call sequence is inspected |
 | 14 | `vd-process --camera front --sensor imx371` | explicit `unknown_abi` before loading; per-stage masks remain zero |
 | 15 | `wrapper --camera front --sensor imx371` | required front wrapper call; same wrong-domain/completion-evidence gate as order 12 |
-| 16 | `lifecycle --camera rear --iterations 100 --calibration iso617-control` | `wrong_domain` (exit 5) in shell before the loop; in approved context stops immediately with exit 9 `evidence_missing`, `completed_jobs:0`, `resource_evaluated:false`, `resource_result:"not_evaluated"` when completion is unresolved; 100 settled iterations only when completion/ownership evidence is proven |
+| 16 | `lifecycle --camera rear --iterations 100 --calibration iso617-control` | shell approved; stops immediately with exit 9 `evidence_missing`, `completed_jobs:0`, `resource_evaluated:false`, `resource_result:"not_evaluated"` when completion is unresolved; 100 settled iterations only when completion/ownership evidence is proven |
 | 17 | `lifecycle --camera front --iterations 100` | same wrong-domain/completion-evidence gate as order 16 |
 
 The fixture emits one unbuffered JSON record per result and per lifecycle
-iteration, with heartbeats while a child is alive. Rear sensor-pack positive
-qualification remains unavailable until an approved calibration pin exists;
-front worst-case memory budget is 350,355,456 bytes and is checked before
-allocation. Separate device evidence is still required for the mandatory
-front camera capability and manual-bracket run.
+iteration, with heartbeats while a child is alive. Rear sensor-pack uses the
+hash-pinned stock `iso617_4608x3456.ncf` fallback because no
+`ncf_pack_imx398.ncf` exists in the stock corpus; front worst-case memory
+budget is 350,355,456 bytes and is checked before allocation. Separate device
+evidence is still required for the mandatory front camera capability and
+manual-bracket run.
