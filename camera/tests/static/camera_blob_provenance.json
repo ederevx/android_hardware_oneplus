@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "vendor_project": "vendor/oneplus/msm8998-common",
+  "dotfix_reference": {
+    "commit": "a555e02971935460a61de3f07f8dab09131eb025",
+    "subject": "msm8998-common: Import dotfix front camera fix",
+    "must_not_be_ancestor_of_head": true
+  },
+  "libraries": [
+    {
+      "name": "libmmcamera_imx371.so",
+      "source_relative_path": "proprietary/vendor/lib/libmmcamera_imx371.so",
+      "installed_paths": [
+        "/vendor/lib/libmmcamera_imx371.so"
+      ],
+      "variant_stage_symlinks": [],
+      "stock_sha256": "3790f299e16f62db0677f805f45e44bd9e23566e79fbbdfb96e3ed9685a053c6",
+      "known_dotfix_sha256": [
+        "f03dedd1b1c4e387ba458d1f8205134e2624edc4cbb003440faf9e1b6a960a7e"
+      ],
+      "baseline_commit": "becaa0af2688e001569bc584cc7bf0bd460a0c19",
+      "baseline_subject": "Import msm8998-common from lineage-19.1 (022df07)"
+    },
+    {
+      "name": "libmmcamera_imx376k.so",
+      "source_relative_path": "proprietary/vendor/lib/libmmcamera_imx376k.so",
+      "installed_paths": [
+        "/vendor/lib/libmmcamera_imx376k.so"
+      ],
+      "variant_stage_symlinks": [],
+      "stock_sha256": "09fe1ec9061aafb42329db45edfd0e26a22152768c951e7204b5a95e4676e198",
+      "known_dotfix_sha256": [],
+      "baseline_commit": "becaa0af2688e001569bc584cc7bf0bd460a0c19",
+      "baseline_subject": "Import msm8998-common from lineage-19.1 (022df07)"
+    },
+    {
+      "name": "libmmcamera_imx398.so",
+      "source_relative_path": "proprietary/vendor/oneplus5/dumpling/lib/libmmcamera_imx398.so",
+      "installed_paths": [
+        "/vendor/lib/oneplus/dumpling/libmmcamera_imx398.so"
+      ],
+      "variant_stage_symlinks": [
+        {
+          "path": "/vendor/oneplus/dumpling/lib/libmmcamera_imx398.so",
+          "target": "/vendor/lib/oneplus/dumpling/libmmcamera_imx398.so"
+        }
+      ],
+      "stock_sha256": "44471a4f15ea48a3c4a67a556ab5c9945d033421e75df6698eaf6ab8d751b581",
+      "known_dotfix_sha256": [],
+      "baseline_commit": "e96b23528662145f513a05ff9c85d6cca6188182",
+      "baseline_subject": "msm8998-common: Import the OnePlus 5 and 5T variant blobs"
+    }
+  ]
+}
