@@ -28,8 +28,13 @@ private const val PROXY_UID = 10100
 private const val PROXY_PACKAGE = "com.android.cameraextensions"
 private const val APERTURE_UID = 10201
 private const val APERTURE_PACKAGE = "org.lineageos.aperture"
+private const val PROCESSOR_PACKAGE = "org.lineageos.opcamera.processor"
 private const val ACTION_BIND = "org.lineageos.opcamera.processor.action.BIND"
 private const val ACTION_VENDOR = "androidx.camera.extensions.action.VENDOR_ACTION"
+private val DEFAULT_SIGNER_PACKAGES = mapOf(
+    PROXY_PACKAGE to "android",
+    APERTURE_PACKAGE to PROCESSOR_PACKAGE
+)
 
 private fun systemInfo(uid: Int, system: Boolean = true): ApplicationInfo =
     ApplicationInfo().apply {
@@ -45,17 +50,21 @@ private class FakePackageManager(
         PROXY_UID to arrayOf(PROXY_PACKAGE)
     ),
     private val signatureResult: Int = PackageManager.SIGNATURE_MATCH,
-    private val lookupFailure: Throwable? = null
+    private val lookupFailure: Throwable? = null,
+    private val signerPackages: Map<String, String> = DEFAULT_SIGNER_PACKAGES,
+    private val signatureFailure: Throwable? = null
 ) : PackageManager() {
     constructor(
         packages: Array<String>?,
         signatureResult: Int = PackageManager.SIGNATURE_MATCH,
-        lookupFailure: Throwable? = null
+        lookupFailure: Throwable? = null,
+        signerPackages: Map<String, String> = DEFAULT_SIGNER_PACKAGES
     ) : this(
         packageInfos = mapOf(PROXY_PACKAGE to systemInfo(PROXY_UID)),
         packagesByUid = mapOf(PROXY_UID to packages),
         signatureResult = signatureResult,
-        lookupFailure = lookupFailure
+        lookupFailure = lookupFailure,
+        signerPackages = signerPackages
     )
 
     override fun getApplicationInfo(packageName: String, flags: Int): ApplicationInfo {
@@ -65,8 +74,13 @@ private class FakePackageManager(
 
     override fun getPackagesForUid(uid: Int): Array<String>? = packagesByUid[uid]
 
-    override fun checkSignatures(packageName: String, otherPackageName: String): Int =
-        signatureResult
+    override fun checkSignatures(packageName: String, otherPackageName: String): Int {
+        signatureFailure?.let { throw it }
+        if (signerPackages[packageName] != otherPackageName) {
+            return PackageManager.SIGNATURE_NO_MATCH
+        }
+        return signatureResult
+    }
 }
 
 private fun resetBinder(callingUid: Int) {
@@ -131,7 +145,7 @@ private fun testPolicyAllowsExactProxy() {
             expectedUid = PROXY_UID,
             packages = arrayOf(PROXY_PACKAGE),
             systemApplication = true,
-            platformSigned = true
+            signatureMatches = true
         )
     )
 }
@@ -143,7 +157,7 @@ private fun testPolicyAllowsAperture() {
             expectedUid = APERTURE_UID,
             packages = arrayOf(APERTURE_PACKAGE),
             systemApplication = true,
-            platformSigned = true
+            signatureMatches = true
         )
     )
 }
@@ -167,7 +181,7 @@ private fun testPolicyRejectsOtherCallers() {
                 expectedUid = expectedUid,
                 packages = packages,
                 systemApplication = true,
-                platformSigned = true
+                signatureMatches = true
             )
         ) { "unexpected allow for $callingUid/$expectedUid/${packages?.toList()}" }
     }
@@ -177,7 +191,7 @@ private fun testPolicyRejectsOtherCallers() {
             expectedUid = PROXY_UID,
             packages = null,
             systemApplication = true,
-            platformSigned = true
+            signatureMatches = true
         )
     )
     check(
@@ -186,7 +200,7 @@ private fun testPolicyRejectsOtherCallers() {
             expectedUid = PROXY_UID,
             packages = arrayOf(PROXY_PACKAGE),
             systemApplication = false,
-            platformSigned = true
+            signatureMatches = true
         )
     )
     check(
@@ -195,7 +209,7 @@ private fun testPolicyRejectsOtherCallers() {
             expectedUid = PROXY_UID,
             packages = arrayOf(PROXY_PACKAGE),
             systemApplication = true,
-            platformSigned = false
+            signatureMatches = false
         )
     )
 }
@@ -221,6 +235,49 @@ private fun testAuthorizerAllowsApertureAndRestoresIdentity() {
     check(Binder.clearCount == 1)
     check(Binder.restoreCount == 1)
     check(!Binder.identityCleared)
+}
+
+private fun testAuthorizerRejectsApertureWithWrongSigner() {
+    for (signer in listOf("android", "other")) {
+        val pm = FakePackageManager(
+            packageInfos = mapOf(APERTURE_PACKAGE to systemInfo(APERTURE_UID)),
+            packagesByUid = mapOf(APERTURE_UID to arrayOf(APERTURE_PACKAGE)),
+            signerPackages = mapOf(APERTURE_PACKAGE to signer)
+        )
+        resetBinder(APERTURE_UID)
+        expectDenied { bindService(newService(pm)).getApiVersion() }
+        check(Binder.clearCount == 1)
+        check(Binder.restoreCount == 1)
+        check(!Binder.identityCleared)
+    }
+}
+
+private fun testAuthorizerRejectsNonSystemAperture() {
+    val pm = FakePackageManager(
+        packageInfos = mapOf(APERTURE_PACKAGE to systemInfo(APERTURE_UID, system = false)),
+        packagesByUid = mapOf(APERTURE_UID to arrayOf(APERTURE_PACKAGE))
+    )
+    resetBinder(APERTURE_UID)
+    expectDenied { bindService(newService(pm)).getApiVersion() }
+    check(Binder.restoreCount == 1)
+}
+
+private fun testAuthorizerRejectsProxyWithProcessorSigner() {
+    val pm = FakePackageManager(
+        packageInfos = mapOf(PROXY_PACKAGE to systemInfo(PROXY_UID)),
+        packagesByUid = mapOf(PROXY_UID to arrayOf(PROXY_PACKAGE)),
+        signerPackages = mapOf(PROXY_PACKAGE to PROCESSOR_PACKAGE)
+    )
+    resetBinder(PROXY_UID)
+    expectDenied { bindService(newService(pm)).getApiVersion() }
+    check(Binder.restoreCount == 1)
+}
+
+private fun testAuthorizerRejectsSignerLookupFailure() {
+    val pm = FakePackageManager(signatureFailure = SecurityException())
+    resetBinder(PROXY_UID)
+    expectDenied { bindService(newService(pm)).getApiVersion() }
+    check(Binder.restoreCount == 1)
 }
 
 private fun testAuthorizerDeniesUnauthorizedAndRestoresIdentity() {
@@ -341,6 +398,10 @@ fun main() {
         "policyRejectsOtherCallers" to ::testPolicyRejectsOtherCallers,
         "authorizerAllowsProxyAndRestoresIdentity" to ::testAuthorizerAllowsProxyAndRestoresIdentity,
         "authorizerAllowsApertureAndRestoresIdentity" to ::testAuthorizerAllowsApertureAndRestoresIdentity,
+        "authorizerRejectsApertureWithWrongSigner" to ::testAuthorizerRejectsApertureWithWrongSigner,
+        "authorizerRejectsNonSystemAperture" to ::testAuthorizerRejectsNonSystemAperture,
+        "authorizerRejectsProxyWithProcessorSigner" to ::testAuthorizerRejectsProxyWithProcessorSigner,
+        "authorizerRejectsSignerLookupFailure" to ::testAuthorizerRejectsSignerLookupFailure,
         "authorizerDeniesUnauthorizedAndRestoresIdentity" to ::testAuthorizerDeniesUnauthorizedAndRestoresIdentity,
         "authorizerFailuresAreClosed" to ::testAuthorizerFailuresAreClosed,
         "onBindRequiresBindAction" to ::testOnBindRequiresBindAction,

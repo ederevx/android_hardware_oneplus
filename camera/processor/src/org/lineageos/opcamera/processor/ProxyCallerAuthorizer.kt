@@ -28,6 +28,7 @@ internal class ProxyCallerAuthorizer(
     private val allowedPackages: Set<String> = ProxyCallerPolicy.ALLOWED_PACKAGES
 ) {
     private val pm = context.packageManager
+    private val processorPackage = context.packageName
 
     fun enforce(operation: String) {
         val uid = Binder.getCallingUid()
@@ -44,16 +45,21 @@ internal class ProxyCallerAuthorizer(
                 } else {
                     val packageName = packages[0]
                     val info = pm.getApplicationInfo(packageName, 0)
+                    val signerPackage = when (packageName) {
+                        ProxyCallerPolicy.APERTURE_PACKAGE -> processorPackage
+                        ProxyCallerPolicy.PROXY_PACKAGE -> "android"
+                        else -> throw SecurityException()
+                    }
                     ProxyCallerPolicy.allows(
                         callingUid = uid,
                         expectedUid = info.uid,
                         packages = packages,
                         systemApplication =
                             (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
-                        platformSigned =
+                        signatureMatches =
                             pm.checkSignatures(
                                 packageName,
-                                "android"
+                                signerPackage
                             ) == PackageManager.SIGNATURE_MATCH,
                         allowedPackages = allowedPackages
                     )

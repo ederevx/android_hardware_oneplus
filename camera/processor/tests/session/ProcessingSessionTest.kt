@@ -42,6 +42,7 @@ private const val PROXY_UID = 10100
 private const val PROXY_PACKAGE = "com.android.cameraextensions"
 private const val APERTURE_UID = 10201
 private const val APERTURE_PACKAGE = "org.lineageos.aperture"
+private const val PROCESSOR_PACKAGE = "org.lineageos.opcamera.processor"
 private const val REGION_BYTES = 24
 
 private class FakePackageManager(
@@ -50,7 +51,11 @@ private class FakePackageManager(
         flags = ApplicationInfo.FLAG_SYSTEM
     },
     private val packages: Array<String>? = arrayOf(PROXY_PACKAGE),
-    private val signatureResult: Int = PackageManager.SIGNATURE_MATCH
+    private val signatureResult: Int = PackageManager.SIGNATURE_MATCH,
+    private val signerPackages: Map<String, String> = mapOf(
+        PROXY_PACKAGE to "android",
+        APERTURE_PACKAGE to PROCESSOR_PACKAGE
+    )
 ) : PackageManager() {
     override fun getApplicationInfo(packageName: String, flags: Int): ApplicationInfo =
         proxyInfo
@@ -58,8 +63,12 @@ private class FakePackageManager(
     override fun getPackagesForUid(uid: Int): Array<String>? =
         if (uid == proxyInfo.uid) packages else null
 
-    override fun checkSignatures(packageName: String, otherPackageName: String): Int =
-        signatureResult
+    override fun checkSignatures(packageName: String, otherPackageName: String): Int {
+        if (signerPackages[packageName] != otherPackageName) {
+            return PackageManager.SIGNATURE_NO_MATCH
+        }
+        return signatureResult
+    }
 }
 
 private fun aperturePackageManager(): FakePackageManager =
@@ -829,6 +838,19 @@ private fun testServiceDeniesProxyIdentity() {
     expectSecurityException { factory.getHdrCapabilities() }
 }
 
+private fun testServiceAllowsProcessorSignedApertureCapabilities() {
+    resetBinder(APERTURE_UID)
+    val service = OpCameraProcessingService()
+    service.applicationContext.packageManager = aperturePackageManager()
+    val factory = service.onBind(
+        Intent("org.lineageos.opcamera.processor.action.BIND_SESSION")
+    ) as IProcessingSessionFactory
+    factory.getHdrCapabilities()
+    check(!Binder.identityCleared)
+    check(Binder.clearCount == 1)
+    check(Binder.restoreCount == 1)
+}
+
 private fun testUnauthorizedBeginProcessCloseThrowSecurityException() {
     val backend = SyntheticFrameProcessor()
     val binder = newBinder(FrameProcessorProvider { backend })
@@ -1360,6 +1382,8 @@ fun main() {
         "serviceReturnsFactoryAndGatesAction" to
             ::testServiceReturnsFactoryAndGatesAction,
         "serviceDeniesProxyIdentity" to ::testServiceDeniesProxyIdentity,
+        "serviceAllowsProcessorSignedApertureCapabilities" to
+            ::testServiceAllowsProcessorSignedApertureCapabilities,
         "serviceUnbindDoesNotCloseFactorySessions" to
             ::testServiceUnbindDoesNotCloseFactorySessions,
         "unauthorizedBeginProcessCloseThrowSecurityException" to

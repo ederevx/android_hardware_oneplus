@@ -26,6 +26,7 @@ open class Context {
     var sharedPreferencesFailure: RuntimeException? = null
 
     open var packageManager: PackageManager = PackageManager()
+    open val packageName: String = "org.lineageos.opcamera.processor"
     open val applicationContext: Context? get() = this
 
     open fun getSharedPreferences(

@@ -331,8 +331,11 @@ def main() -> int:
         item.attrib.get(ANDROID + "name")
         for item in processor_root.findall("./queries/package")
     ]
-    require("com.android.cameraextensions" in processor_queries,
-            "processor queries the proxy package")
+    require(
+        "com.android.cameraextensions" in processor_queries and
+        "org.lineageos.aperture" in processor_queries,
+        "processor queries proxy and Aperture packages",
+    )
 
     manifest_text = processor_manifest.read_text(encoding="utf-8")
     require(
@@ -748,6 +751,28 @@ def main() -> int:
         root / "hardware/oneplus/camera/processor/src/org/lineageos/opcamera/processor/ProcessingSessionFactoryBinder.kt"
     ).read_text(encoding="utf-8")
     factory_source_code = strip_comments(factory_source)
+    bind_permission = "org.lineageos.opcamera.processor.permission.BIND_SESSION"
+    bind_declarations = [
+        item for item in processor_root.findall("./permission")
+        if item.attrib.get(ANDROID + "name") == bind_permission
+    ]
+    require(
+        len(bind_declarations) == 1 and
+        bind_declarations[0].attrib.get(ANDROID + "protectionLevel") == "signature" and
+        processing_service is not None and
+        processing_service.attrib.get(ANDROID + "permission") == bind_permission,
+        "HDR session binding requires the processor signature permission",
+    )
+    authorizer_source = (
+        root / "hardware/oneplus/camera/processor/src/org/lineageos/opcamera/processor/ProxyCallerAuthorizer.kt"
+    ).read_text(encoding="utf-8")
+    authorizer_code = strip_comments(authorizer_source)
+    require(
+        "setOf(ProxyCallerPolicy.APERTURE_PACKAGE)" in processing_service_code and
+        'ProxyCallerPolicy.APERTURE_PACKAGE -> processorPackage' in authorizer_code and
+        'ProxyCallerPolicy.PROXY_PACKAGE -> "android"' in authorizer_code,
+        "HDR factory restricts callers to Aperture with per-caller signer checks",
+    )
     require(
         processing_service is not None and
         processing_service.attrib.get(ANDROID + "exported") == "true" and

@@ -32,7 +32,7 @@ internal object ProxyCallerPolicy {
         expectedUid: Int,
         packages: Array<String>?,
         systemApplication: Boolean,
-        platformSigned: Boolean,
+        signatureMatches: Boolean,
         allowedPackages: Set<String> = ALLOWED_PACKAGES
     ): Boolean {
         return callingUid >= 0 &&
@@ -41,6 +41,6 @@ internal object ProxyCallerPolicy {
             packages.size == 1 &&
             packages[0] in allowedPackages &&
             systemApplication &&
-            platformSigned
+            signatureMatches
     }
 }

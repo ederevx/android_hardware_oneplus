@@ -22,6 +22,7 @@ open class PackageManager {
 
     companion object {
         const val SIGNATURE_MATCH = 0
+        const val SIGNATURE_NO_MATCH = -3
     }
 
     open fun getApplicationInfo(packageName: String, flags: Int): ApplicationInfo {
