@@ -1,6 +1,7 @@
 /*
  * Copyright (C) 2026 The LineageOS Project
  * Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+ * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
