@@ -51,15 +51,22 @@ From the pinned disassembly/decompilation logs (`ghidra-native-hdr.log`,
   `(&image, -3, 3, 1, &shot_count, shots)`.
 - `hdrApiProcess` takes four pointer-shaped arguments; the fourth argument's
   object graph is still unresolved, so direct `arc-process` stays `unknown_abi`.
-- `VDHDRGetDefaultParams` is an ARM-mode function that writes the `0x3c`-byte
-  configuration block through `r0` and returns after advancing `r0`; its exact
-  parameter/return contract does not match the earlier placeholder declaration
-  and remains unresolved. `VDHDR_SetFaceProcessingReferenceFrameMode(r0 mode,
+- `VDHDRGetDefaultParams` is an ARM-mode function at `0x10ef0` in
+  `libVDHDRAPI.so` (112 bytes). Direct disassembly confirms its write contract:
+  it stores constant `8` to `words[0]`, `r1` (requested width) to `words[1]`,
+  `r2` (requested height) to `words[2]`, zero to `words[3]` and `words[4]`,
+  constant `3` to `words[5]`, leaves `words[6]` untouched, and stores constant
+  blocks `{1,2,1,1}` to `words[7..10]` and `{5,1,2,1}` to `words[11..14]`.
+  It returns void/ignored after advancing `r0` to `r0+0x2c`. The fixture
+  prefills a sentinel and reports the observed write mask `0x7fbf` (written
+  words 0-5 and 7-14) plus the unresolved mask `0x0040` (word 6), rejecting
+  incomplete writes and validating width, height and frame count `3` against
+  the requested dimensions and `abi::kFrameCount`. `VDHDR_SetFaceProcessingReferenceFrameMode(r0 mode,
   r1 context)` clears/sets the reference mode field at `context+0xdbc+0x2c`
   and returns 0 or 1. `VDInitializeHDRWithCores` consumes a config structure
   plus several register/stack arguments and returns a pointer/status; exact
-  types and ownership remain unresolved. Direct Visidon calls therefore stay
-  disabled at `unknown_abi`.
+  types and ownership remain unresolved. Direct Visidon processing therefore
+  stays disabled at `unknown_abi`.
 - The module release slot is `module[1]` in the returned `Module32` record; its
   calling convention and ownership remain unresolved, so the fixture checks
   that both `module[0]` and `module[1]` point into executable mappings of the
@@ -80,6 +87,17 @@ Disassembly of `hdr_vendor.o` (`llvm-objdump -d`) confirms:
   `r2 = service_context` and calls `blx` through the resolved symbol. It does
   not pass a null third argument and returns `EvidenceMissing` with
   `call_returned = true` and the other completion flags false.
+- `CompletionPolicy::RecordThreadBaseline` records only the diagnostic
+  `thread_baseline_restored` telemetry bit; it never promotes a restored
+  thread count into `worker_quiescent` or `ownership_released`. Those bits
+  remain false until independent release-semantics evidence exists, so
+  `wrapper` and `lifecycle` stop at `evidence_missing` before any reuse.
+- `SyntheticFrames::ObserveOutput` measures changed-byte density over both Y
+  and chroma planes, expected VU pair coverage, per-Y-tile coverage, and
+  differences against each complete input frame. Structural validation can
+  accept an output candidate only when those checks pass; it leaves
+  `processing_stage_confirmed` false, so output acceptance never sets
+  `processing_succeeded`.
 - `ArcSoftProbe::RunDetect`: copies the prepared image into a guarded record,
   loads `r0 = guarded image`, `r1 = -3` (`mvn r1, #2`), `r2 = 3`, `r3 = 1`,
   passes guarded count/shots pointers on the stack, calls `blx`, then checks

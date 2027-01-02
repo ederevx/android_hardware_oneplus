@@ -211,7 +211,11 @@ class VisidonProbe final {
   public:
     explicit VisidonProbe(const VendorSymbols& symbols);
 
-    Result RunDefaults(abi::VdConfig32* config);
+    Result RunDefaults(abi::VdConfig32* config,
+                       uint32_t width,
+                       uint32_t height,
+                       uint32_t frame_count,
+                       VisidonDefaultsObservation* observation);
     Result RunProcessing(SyntheticFrames* frames,
                          uint32_t cores,
                          VdStageResults* stages);

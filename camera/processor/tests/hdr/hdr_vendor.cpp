@@ -659,11 +659,17 @@ Result ArcSoftProbe::RunProcessing() {
 
 VisidonProbe::VisidonProbe(const VendorSymbols& symbols) : symbols_(symbols) {}
 
-Result VisidonProbe::RunDefaults(abi::VdConfig32* config) {
-    if (config == nullptr) {
+Result VisidonProbe::RunDefaults(abi::VdConfig32* config,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 uint32_t frame_count,
+                                 VisidonDefaultsObservation* observation) {
+    if (config == nullptr || observation == nullptr ||
+        width == 0 || height == 0 || frame_count == 0) {
         return Result::InvalidRequest;
     }
     memset(config, 0, sizeof(*config));
+    *observation = VisidonDefaultsObservation{};
     if (symbols_.vd_defaults == nullptr) {
         return Result::SymbolMismatch;
     }
@@ -671,14 +677,25 @@ Result VisidonProbe::RunDefaults(abi::VdConfig32* config) {
     if (!record.Allocate(sizeof(*config))) {
         return Result::ResourceFailure;
     }
+    constexpr uint32_t kSentinel = 0xa5a5a5a5u;
+    memset(record.data(), 0xa5, sizeof(*config));
     symbols_.vd_defaults(static_cast<abi::VdConfig32*>(record.data()),
-                         abi::kWidth, abi::kHeight);
+                         width, height);
     const bool intact = record.Intact();
     memcpy(config, record.data(), sizeof(*config));
     if (!intact) {
         return Result::Corruption;
     }
-    return Result::Pass;
+    uint32_t write_mask = 0;
+    for (size_t i = 0; i < 15; ++i) {
+        if (config->words[i] != kSentinel) {
+            write_mask |= 1u << i;
+        }
+    }
+    observation->write_mask = write_mask;
+    observation->unresolved_mask = (~write_mask) & 0x7fffu;
+    return VisidonDefaultsPolicy::Validate(
+            *config, width, height, frame_count, *observation);
 }
 
 Result VisidonProbe::RunProcessing(SyntheticFrames* frames,

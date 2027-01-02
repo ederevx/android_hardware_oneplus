@@ -117,18 +117,19 @@ Result ResolveCalibration(const char* path,
     return ValidateCalibrationEvidence(evidence, expected);
 }
 
-bool HasExpectedVuPairs(const uint8_t* data, size_t size) {
+uint32_t CountExpectedVuPairs(const uint8_t* data, size_t size) {
     if (data == nullptr || size < 2 || (size & 1u) != 0) {
-        return false;
+        return 0;
     }
+    uint32_t pairs = 0;
     for (size_t i = 0; i < size; i += 2) {
         const uint8_t v = data[i];
         const uint8_t u = data[i + 1];
         if (v >= 176 && v <= 239 && u >= 64 && u <= 127) {
-            return true;
+            ++pairs;
         }
     }
-    return false;
+    return pairs;
 }
 
 size_t RoundUp(size_t value, size_t alignment) {
@@ -651,6 +652,17 @@ Result CheckVendorGate(Route route,
                                  processing, approved_context);
 }
 
+void CompletionPolicy::RecordThreadBaseline(CompletionEvidence* evidence,
+                                             bool restored) {
+    if (evidence == nullptr) {
+        return;
+    }
+    // Thread-count convergence is a diagnostic signal only. It cannot be
+    // promoted into worker quiescence or ownership release without independent
+    // release-semantics evidence.
+    evidence->thread_baseline_restored = restored;
+}
+
 Result CompletionPolicy::Check(const CompletionEvidence& evidence) {
     if (!evidence.call_returned || !evidence.processing_succeeded ||
         !evidence.worker_quiescent || !evidence.ownership_released) {
@@ -673,16 +685,53 @@ Result LifecyclePolicy::AfterJob(const CompletionEvidence& evidence,
     return Result::Pass;
 }
 
-Result LifecyclePolicy::FinalResult(bool resource_evaluated,
-                                    Result resource_result,
+Result LifecyclePolicy::FinalResult(const ResourceEvidence& resources,
                                     bool completion_ok,
                                     uint32_t completed_jobs,
                                     uint32_t expected_jobs) {
-    if (!resource_evaluated || !completion_ok ||
-        completed_jobs != expected_jobs) {
+    if (!completion_ok || completed_jobs != expected_jobs) {
         return Result::EvidenceMissing;
     }
-    return resource_result == Result::Pass ? Result::Pass : resource_result;
+    const ResourceState states[] = {
+        resources.loader_balanced,
+        resources.module_released,
+        resources.context_released,
+        resources.gpu_handles_released,
+        resources.per_job_buffers_released,
+    };
+    bool unevaluated = false;
+    bool failed = false;
+    for (ResourceState state : states) {
+        if (state == ResourceState::NotEvaluated) {
+            unevaluated = true;
+        } else if (state == ResourceState::Fail) {
+            failed = true;
+        }
+    }
+    if (failed) {
+        return Result::ResourceFailure;
+    }
+    if (unevaluated) {
+        return Result::EvidenceMissing;
+    }
+    return Result::Pass;
+}
+
+Result VisidonDefaultsPolicy::Validate(
+        const abi::VdConfig32& config,
+        uint32_t width,
+        uint32_t height,
+        uint32_t frame_count,
+        const VisidonDefaultsObservation& observation) {
+    if (observation.write_mask != kExpectedWriteMask ||
+        observation.unresolved_mask != kExpectedUnresolvedMask) {
+        return Result::EvidenceMissing;
+    }
+    if (config.words[0] != 8 || config.words[1] != width ||
+        config.words[2] != height || config.words[5] != frame_count) {
+        return Result::EvidenceMissing;
+    }
+    return Result::Pass;
 }
 
 Result FailurePolicy::Preserve(int32_t first_failure, int32_t release) {
@@ -907,6 +956,7 @@ Result SyntheticFrames::ObserveOutput(OutputObservation* observation) const {
         return Result::ResourceFailure;
     }
     *observation = OutputObservation{};
+    observation->processing_stage_confirmed = false;
     observation->guards_intact = true;
     for (size_t i = 0; i < kBufferCount; ++i) {
         if (!BufferIntact(buffers_[i])) {
@@ -942,10 +992,31 @@ Result SyntheticFrames::ObserveOutput(OutputObservation* observation) const {
         }
         observation->equals_input[i] =
                 memcmp(output, buffers_[i].data, frame_bytes) == 0;
+        uint64_t differences = 0;
+        for (size_t byte = 0; byte < frame_bytes; ++byte) {
+            if (output[byte] != buffers_[i].data[byte]) {
+                ++differences;
+            }
+        }
+        observation->changed_from_input[i] = differences;
     }
     const uint8_t* chroma = output + geometry_.yBytes;
+    observation->chroma_pairs_total =
+            static_cast<uint32_t>(geometry_.uvBytes / 2);
+    observation->expected_vu_pairs =
+            CountExpectedVuPairs(chroma, geometry_.uvBytes);
     observation->chroma_asymmetric =
-            HasExpectedVuPairs(chroma, geometry_.uvBytes);
+            observation->expected_vu_pairs >=
+            observation->chroma_pairs_total / 2;
+    observation->chroma_layout_valid = observation->chroma_asymmetric;
+    const uint64_t minimum_difference = frame_bytes / 16;
+    observation->reference_copy_rejected = true;
+    for (size_t i = 0; i < abi::kFrameCount; ++i) {
+        if (observation->equals_input[i] ||
+            observation->changed_from_input[i] <= minimum_difference) {
+            observation->reference_copy_rejected = false;
+        }
+    }
     observation->y_tiles_total = static_cast<uint32_t>(kTileCount);
     observation->y_tiles_changed = 0;
     for (size_t tile = 0; tile < kTileCount; ++tile) {
@@ -959,6 +1030,10 @@ Result SyntheticFrames::ObserveOutput(OutputObservation* observation) const {
             ++observation->y_tiles_changed;
         }
     }
+    observation->coverage_valid =
+            observation->changed_y > geometry_.yBytes * 3 / 4 &&
+            observation->changed_chroma > geometry_.uvBytes * 3 / 4 &&
+            observation->y_tiles_changed == observation->y_tiles_total;
     return observation->guards_intact ?
             Result::Pass : Result::Corruption;
 }
@@ -978,18 +1053,16 @@ Result SyntheticFrames::ValidateOutput(OutputObservation* observation) const {
         return Result::Corruption;
     }
     if (target->equals_poison || !target->output_changed ||
-        target->changed_y <= geometry_.yBytes / 2 ||
-        target->changed_chroma <= geometry_.uvBytes / 2 ||
-        target->y_tiles_changed != target->y_tiles_total ||
-        !target->chroma_asymmetric) {
+        !target->coverage_valid || !target->chroma_layout_valid ||
+        !target->reference_copy_rejected) {
         return Result::OutputUnproven;
     }
-    for (size_t i = 0; i < abi::kFrameCount; ++i) {
-        if (target->equals_input[i]) {
-            return Result::OutputUnproven;
-        }
-    }
     return Result::Pass;
+}
+
+bool OutputValidationPolicy::ProcessingConfirmed(
+        const OutputObservation& observation) {
+    return observation.processing_stage_confirmed;
 }
 
 Result SyntheticFrames::BuildDescriptors(abi::Frame32* descriptors) const {

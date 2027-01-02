@@ -983,19 +983,18 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
             uint32_t final_threads = 0;
             const Result quiescent = WaitForThreadBaseline(
                     pre_job.threads, 2000, &final_threads);
-            evidence.worker_quiescent = quiescent == Result::Pass;
-            // do_hdr/do_vdhdr invoke the module release slot before returning;
-            // only claim ownership release once worker threads are gone.
-            evidence.ownership_released = evidence.worker_quiescent;
+            CompletionPolicy::RecordThreadBaseline(
+                    &evidence, quiescent == Result::Pass);
         }
-        if (!evidence.worker_quiescent) {
-            char missing[1024] = {};
+        if (!evidence.thread_baseline_restored) {
+            char missing[1200] = {};
             snprintf(missing, sizeof(missing),
                      "\"calibration_path\":\"%s\",\"context\":\"%s\","
                      "\"output_inspected\":false,"
                      "\"completion\":{\"call_returned\":%s,"
                      "\"processing_succeeded\":%s,\"worker_quiescent\":%s,"
-                     "\"ownership_released\":%s},"
+                     "\"ownership_released\":%s,"
+                     "\"thread_baseline_restored\":%s},"
                      "\"fixture_loader_opened\":%u,"
                      "\"fixture_loader_closed\":%u,"
                      "\"fixture_loader_outstanding\":%d,"
@@ -1005,6 +1004,7 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
                      evidence.processing_succeeded ? "true" : "false",
                      evidence.worker_quiescent ? "true" : "false",
                      evidence.ownership_released ? "true" : "false",
+                     evidence.thread_baseline_restored ? "true" : "false",
                      static_cast<unsigned>(libraries.Ledger().opened()),
                      static_cast<unsigned>(libraries.Ledger().closed()),
                      static_cast<int>(libraries.Ledger().outstanding()));
@@ -1020,9 +1020,13 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
                 GuardedIntact(job_data, job_size, job_accessible) &&
                 GuardedIntact(context_data, kServiceContextBytes,
                               context_accessible);
+        // Structural output acceptance never confirms the vendor processing
+        // stage; keep processing_succeeded false until independent evidence
+        // exists, which leaves completion at evidence_missing.
         evidence.processing_succeeded =
                 output_result == Result::Pass && guards_intact &&
-                observation.inputs_intact;
+                observation.inputs_intact &&
+                OutputValidationPolicy::ProcessingConfirmed(observation);
         const Result completion = CompletionPolicy::Check(evidence);
         if (!guards_intact) {
             result = Result::Corruption;
@@ -1034,19 +1038,24 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
             result = Result::Pass;
         }
     }
-    char detail[1400] = {};
+    char detail[1800] = {};
     snprintf(detail, sizeof(detail),
              "\"calibration_path\":\"%s\",\"context\":\"%s\","
              "\"completion\":{\"call_returned\":%s,"
              "\"processing_succeeded\":%s,\"worker_quiescent\":%s,"
-             "\"ownership_released\":%s},"
+             "\"ownership_released\":%s,"
+             "\"thread_baseline_restored\":%s},"
              "\"output\":{\"guards_intact\":%s,"
              "\"inputs_intact\":%s,\"changed_total\":%llu,"
              "\"changed_y\":%llu,\"changed_chroma\":%llu,"
              "\"equals_poison\":%s,\"output_checksum\":%u,"
              "\"y_checksum\":%u,\"chroma_checksum\":%u,"
              "\"y_tiles\":%u,\"y_tiles_total\":%u,"
-             "\"chroma_asymmetric\":%s},"
+             "\"chroma_asymmetric\":%s,\"coverage_valid\":%s,"
+             "\"chroma_layout_valid\":%s,"
+             "\"reference_copy_rejected\":%s,"
+             "\"processing_stage_confirmed\":%s,"
+             "\"changed_from_input\":[%llu,%llu,%llu]},"
              "\"loader_opened\":%u,\"loader_closed\":%u,"
              "\"loader_outstanding\":%d",
              path, env.state.context,
@@ -1054,6 +1063,7 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
              evidence.processing_succeeded ? "true" : "false",
              evidence.worker_quiescent ? "true" : "false",
              evidence.ownership_released ? "true" : "false",
+             evidence.thread_baseline_restored ? "true" : "false",
              guards_intact ? "true" : "false",
              observation.inputs_intact ? "true" : "false",
              static_cast<unsigned long long>(observation.changed_total),
@@ -1066,6 +1076,13 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
              static_cast<unsigned>(observation.y_tiles_changed),
              static_cast<unsigned>(observation.y_tiles_total),
              observation.chroma_asymmetric ? "true" : "false",
+             observation.coverage_valid ? "true" : "false",
+             observation.chroma_layout_valid ? "true" : "false",
+             observation.reference_copy_rejected ? "true" : "false",
+             observation.processing_stage_confirmed ? "true" : "false",
+             static_cast<unsigned long long>(observation.changed_from_input[0]),
+             static_cast<unsigned long long>(observation.changed_from_input[1]),
+             static_cast<unsigned long long>(observation.changed_from_input[2]),
              static_cast<unsigned>(libraries.Ledger().opened()),
              static_cast<unsigned>(libraries.Ledger().closed()),
              static_cast<int>(libraries.Ledger().outstanding()));
@@ -1201,17 +1218,23 @@ Result RunVdDefaults(const Options& options) {
     VendorLibraries libraries;
     uint32_t calls = 0;
     abi::VdConfig32 config = {};
+    VisidonDefaultsObservation defaults = {};
     if (result == Result::Pass) {
         result = OpenAndResolve(options, &libraries, true, true, true);
     }
     if (result == Result::Pass) {
         VisidonProbe probe(libraries.Symbols());
         const bool invoked = libraries.Symbols().vd_defaults != nullptr;
-        result = probe.RunDefaults(&config);
+        result = probe.RunDefaults(&config, options.width, options.height,
+                                   abi::kFrameCount, &defaults);
         calls = invoked ? 1 : 0;
     }
-    char detail[512] = {};
-    int offset = snprintf(detail, sizeof(detail), "\"words\":[");
+    char detail[640] = {};
+    int offset = snprintf(detail, sizeof(detail),
+                          "\"write_mask\":%u,\"unresolved_mask\":%u,"
+                          "\"words\":[",
+                          static_cast<unsigned>(defaults.write_mask),
+                          static_cast<unsigned>(defaults.unresolved_mask));
     for (size_t i = 0; i < 15 && offset > 0 &&
                         static_cast<size_t>(offset) < sizeof(detail); ++i) {
         offset += snprintf(detail + offset, sizeof(detail) - offset,
@@ -1259,6 +1282,18 @@ Result RunVdProcess(const Options& options, const abi::RequestV1& request) {
     return result;
 }
 
+const char* ResourceStateName(ResourceState state) {
+    switch (state) {
+        case ResourceState::Pass:
+            return "pass";
+        case ResourceState::Fail:
+            return "fail";
+        case ResourceState::NotEvaluated:
+            return "not_evaluated";
+    }
+    return "not_evaluated";
+}
+
 void PrintLifecycleStopAndExit(const Options& options,
                                const char* path,
                                const char* context,
@@ -1268,7 +1303,7 @@ void PrintLifecycleStopAndExit(const Options& options,
                                const CompletionEvidence& evidence,
                                const LoaderLedger& ledger,
                                Result stop_result) {
-    char detail[1024] = {};
+    char detail[1200] = {};
     snprintf(detail, sizeof(detail),
              "\"calibration_path\":\"%s\",\"context\":\"%s\","
              "\"iteration\":%u,\"completed_jobs\":%u,"
@@ -1277,7 +1312,8 @@ void PrintLifecycleStopAndExit(const Options& options,
              "\"completion_evidence\":false,"
              "\"completion\":{\"call_returned\":%s,"
              "\"processing_succeeded\":%s,\"worker_quiescent\":%s,"
-             "\"ownership_released\":%s},"
+             "\"ownership_released\":%s,"
+             "\"thread_baseline_restored\":%s},"
              "\"fixture_loader_opened\":%u,"
              "\"fixture_loader_closed\":%u,"
              "\"fixture_loader_outstanding\":%d,"
@@ -1289,6 +1325,7 @@ void PrintLifecycleStopAndExit(const Options& options,
              evidence.processing_succeeded ? "true" : "false",
              evidence.worker_quiescent ? "true" : "false",
              evidence.ownership_released ? "true" : "false",
+             evidence.thread_baseline_restored ? "true" : "false",
              static_cast<unsigned>(ledger.opened()),
              static_cast<unsigned>(ledger.closed()),
              static_cast<int>(ledger.outstanding()));
@@ -1408,9 +1445,9 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
         uint32_t final_threads = 0;
         const Result quiescent = WaitForThreadBaseline(
                 baseline.threads, 2000, &final_threads);
-        evidence.worker_quiescent = quiescent == Result::Pass;
-        evidence.ownership_released = evidence.worker_quiescent;
-        if (!evidence.worker_quiescent) {
+        CompletionPolicy::RecordThreadBaseline(
+                &evidence, quiescent == Result::Pass);
+        if (!evidence.thread_baseline_restored) {
             PrintLifecycleStopAndExit(options, path, env.state.context, 0,
                                       0, 0, evidence, libraries.Ledger(),
                                       Result::EvidenceMissing);
@@ -1425,7 +1462,8 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                               context_accessible);
         evidence.processing_succeeded =
                 result == Result::Pass && guards_intact &&
-                observation.inputs_intact;
+                observation.inputs_intact &&
+                OutputValidationPolicy::ProcessingConfirmed(observation);
         if (!guards_intact) {
             result = Result::Corruption;
         }
@@ -1476,10 +1514,9 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
             uint32_t final_threads = 0;
             const Result quiescent = WaitForThreadBaseline(
                     baseline.threads, 2000, &final_threads);
-            iteration_evidence.worker_quiescent = quiescent == Result::Pass;
-            iteration_evidence.ownership_released =
-                    iteration_evidence.worker_quiescent;
-            if (!iteration_evidence.worker_quiescent) {
+            CompletionPolicy::RecordThreadBaseline(
+                    &iteration_evidence, quiescent == Result::Pass);
+            if (!iteration_evidence.thread_baseline_restored) {
                 PrintLifecycleStopAndExit(
                         options, path, env.state.context, iteration,
                         succeeded_jobs, succeeded_jobs, iteration_evidence,
@@ -1495,7 +1532,8 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                                   context_accessible);
             iteration_evidence.processing_succeeded =
                     result == Result::Pass && guards_intact &&
-                    observation.inputs_intact;
+                    observation.inputs_intact &&
+                    OutputValidationPolicy::ProcessingConfirmed(observation);
             if (!guards_intact) {
                 result = Result::Corruption;
             }
@@ -1543,20 +1581,31 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
     int64_t drift = 0;
     bool resource_evaluated = false;
     Result resource_result = Result::EvidenceMissing;
+    ResourceEvidence resources = {};
     if (result == Result::Pass) {
         const Result accepted = LifecycleAcceptance::Evaluate(
                 baseline, &warmup, samples, sample_count, 100, &drift);
         resource_evaluated = true;
         resource_result = accepted;
+        resources.loader_balanced = libraries.Ledger().Balanced() ?
+                ResourceState::Pass : ResourceState::Fail;
+        resources.per_job_buffers_released = accepted == Result::Pass ?
+                ResourceState::Pass : ResourceState::Fail;
+        // Module/context release and GPU/EGL handle release are not measured
+        // by this fixture; keep them NotEvaluated so final acceptance fails
+        // closed instead of collapsing into a single boolean.
         result = LifecyclePolicy::FinalResult(
-                resource_evaluated, resource_result, true,
-                succeeded_jobs, 100);
+                resources, true, succeeded_jobs, 100);
     }
-    char detail[1024] = {};
+    char detail[1600] = {};
     snprintf(detail, sizeof(detail),
              "\"calibration_path\":\"%s\",\"context\":\"%s\","
              "\"samples\":%zu,\"completed_jobs\":%u,\"rss_drift\":%lld,"
              "\"resource_evaluated\":%s,\"resource_result\":\"%s\","
+             "\"resource_fields\":{\"loader_balanced\":\"%s\","
+             "\"module_released\":\"%s\",\"context_released\":\"%s\","
+             "\"gpu_handles_released\":\"%s\","
+             "\"per_job_buffers_released\":\"%s\"},"
              "\"completion_evidence\":%s,\"guards_intact\":%s,"
              "\"fixture_loader_opened\":%u,\"fixture_loader_closed\":%u,"
              "\"fixture_loader_outstanding\":%d,"
@@ -1567,6 +1616,11 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
              resource_evaluated ? "true" : "false",
              resource_evaluated ? ResultName(resource_result) :
                                   "not_evaluated",
+             ResourceStateName(resources.loader_balanced),
+             ResourceStateName(resources.module_released),
+             ResourceStateName(resources.context_released),
+             ResourceStateName(resources.gpu_handles_released),
+             ResourceStateName(resources.per_job_buffers_released),
              result == Result::Pass ? "true" : "false",
              guards_intact ? "true" : "false",
              static_cast<unsigned>(libraries.Ledger().opened()),

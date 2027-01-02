@@ -108,16 +108,20 @@ Current capability gates (fail-closed):
   `hdrApiProcess(engine, &count, &image0, &result_ptr)` with a vendor-allocated
   result freed by `MMemFree`; direct processing remains blocked until the
   `hdrApiInit` third argument and result ownership are complete.
-- `vd-defaults` calls the now-observed
+- `vd-defaults` calls the disassembled
   `VDHDRGetDefaultParams(&config0x3c, width, height)` shape through a guarded
-  record after opening the front route library. `vd-process` still returns
-  `unknown_abi` before loading until the direct Visidon stage success
-  semantics (including the observed `VDHDR_Process=2` return) are qualified.
-- `wrapper` and `lifecycle` now observe completion after the wrapper returns:
-  they wait for the process thread count to return to baseline, then validate
-  guarded output/input buffers before accepting `processing_succeeded`.
-  `do_hdr`/`do_vdhdr` invoke the module release slot before returning; a
-  restored thread baseline confirms no worker retains ownership. Rear wrapper
+  sentinel-prefilled record after opening the front route library. It reports
+  the observed write mask (`0x7fbf`), unresolved mask (`0x0040`), and validates
+  width/height/frame-count against the requested dimensions and
+  `abi::kFrameCount`. `vd-process` still returns `unknown_abi` before loading
+  until the direct Visidon stage success semantics (including the observed
+  `VDHDR_Process=2` return) are qualified.
+- `wrapper` and `lifecycle` record thread-count restoration as diagnostic
+  telemetry only; it never establishes worker quiescence or ownership release.
+  Output validation checks Y/chroma coverage, expected VU pairs, per-tile Y
+  coverage, and differences from every input frame, but structural acceptance
+  never sets `processing_succeeded`. Completion remains `evidence_missing`
+  until independent release and processing-stage evidence exists. Rear wrapper
   jobs set the `ArcMessage` type byte (`job+0x1c4`) to 2 so the ArcSoft path is
   exercised instead of Fotonation's type 0 path.
 - `arc-detect` is a candidate direct probe using guarded image/count/shot
@@ -135,7 +139,9 @@ Current capability gates (fail-closed):
   quiescence, or ownership release. Immediately after the call, before any
   buffer inspection, reuse or descriptor rewrite, the child stops and exits 9
   `evidence_missing` when completion is not established. Lifecycle emits
-  `completed_jobs`, `resource_evaluated:false` and
+  `completed_jobs`, per-resource states (`loader_balanced`,
+  `module_released`, `context_released`, `gpu_handles_released`,
+  `per_job_buffers_released`), `resource_evaluated:false` and
   `resource_result:"not_evaluated"` in that state; only proven completion
   unlocks output validation and the next iteration. Fixture loader accounting
   is separate from unobserved vendor-internal `dlopen` references.
@@ -191,7 +197,7 @@ Host test invocation is the locked Makefile at
 `hardware/oneplus/camera/processor/tests/Makefile`: from the ROM root run
 `make -C hardware/oneplus/camera/processor/tests test`, or from the
 `hardware/oneplus` repo root run `make -C camera/processor/tests test`. It
-builds and runs `hdr_fixture_test` (56 host cases) together with the other
+builds and runs `hdr_fixture_test` (72 host cases) together with the other
 fixture tests.
 
 ## Device matrix (Windows-side qualification)
@@ -245,7 +251,7 @@ overall deadlines and kills/reaps on either timeout. No teardown, `dlclose`,
 | 10 | `arc-detect --camera rear` | shell approved; guarded `-3,3,1` detection, raw return and valid three-shot count |
 | 11 | `arc-process --camera rear` | explicit `unknown_abi` before loading until parameter graph is complete |
 | 12 | `wrapper --camera rear --sensor imx398 --calibration iso617-control` | shell approved; controlled rear wrapper call and output observation, exit 9 `evidence_missing` until completion evidence exists |
-| 13 | `vd-defaults --camera front` | guarded direct `VDHDRGetDefaultParams` call, 15 config words returned, zero vendor calls when route is not front |
+| 13 | `vd-defaults --camera front` | guarded direct `VDHDRGetDefaultParams` call, 15 config words, observed write/unresolved masks, width/height/frame-count validation; zero vendor calls when route is not front |
 | 14 | `vd-process --camera front --sensor imx371` | explicit `unknown_abi` before loading; per-stage masks remain zero until direct stage semantics are qualified |
 | 15 | `wrapper --camera front --sensor imx371` | required front wrapper call; same wrong-domain/completion-evidence gate as order 12 |
 | 16 | `lifecycle --camera rear --iterations 100 --calibration iso617-control` | shell approved; stops immediately with exit 9 `evidence_missing`, `completed_jobs:0`, `resource_evaluated:false`, `resource_result:"not_evaluated"` when completion is unresolved; 100 settled iterations only when completion/ownership evidence is proven |

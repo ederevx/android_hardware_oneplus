@@ -177,6 +177,9 @@ struct CompletionEvidence {
     bool processing_succeeded = false;
     bool worker_quiescent = false;
     bool ownership_released = false;
+    // Thread-count restoration is diagnostic telemetry only. It never
+    // establishes worker quiescence or ownership release.
+    bool thread_baseline_restored = false;
 };
 
 class DispatchPolicy final {
@@ -196,18 +199,50 @@ Result CheckVendorGate(Route route,
 
 class CompletionPolicy final {
   public:
+    static void RecordThreadBaseline(CompletionEvidence* evidence,
+                                     bool restored);
     static Result Check(const CompletionEvidence& evidence);
+};
+
+enum class ResourceState : uint32_t {
+    NotEvaluated,
+    Pass,
+    Fail,
+};
+
+struct ResourceEvidence {
+    ResourceState loader_balanced = ResourceState::NotEvaluated;
+    ResourceState module_released = ResourceState::NotEvaluated;
+    ResourceState context_released = ResourceState::NotEvaluated;
+    ResourceState gpu_handles_released = ResourceState::NotEvaluated;
+    ResourceState per_job_buffers_released = ResourceState::NotEvaluated;
 };
 
 class LifecyclePolicy final {
   public:
     static Result AfterJob(const CompletionEvidence& evidence,
                            bool* may_reuse);
-    static Result FinalResult(bool resource_evaluated,
-                              Result resource_result,
+    static Result FinalResult(const ResourceEvidence& resources,
                               bool completion_ok,
                               uint32_t completed_jobs,
                               uint32_t expected_jobs);
+};
+
+struct VisidonDefaultsObservation {
+    uint32_t write_mask = 0;
+    uint32_t unresolved_mask = 0;
+};
+
+class VisidonDefaultsPolicy final {
+  public:
+    static constexpr uint32_t kExpectedWriteMask = 0x7fbfu;
+    static constexpr uint32_t kExpectedUnresolvedMask = 0x0040u;
+
+    static Result Validate(const abi::VdConfig32& config,
+                           uint32_t width,
+                           uint32_t height,
+                           uint32_t frame_count,
+                           const VisidonDefaultsObservation& observation);
 };
 
 class FailurePolicy final {
@@ -254,6 +289,12 @@ struct OutputObservation {
     bool equals_poison;
     bool equals_input[abi::kFrameCount];
     bool chroma_asymmetric;
+    bool coverage_valid;
+    bool chroma_layout_valid;
+    bool reference_copy_rejected;
+    // Structural output inspection can never confirm the vendor processing
+    // stage. This remains false unless independent processing evidence exists.
+    bool processing_stage_confirmed;
     uint32_t input_checksum[abi::kFrameCount];
     uint32_t input_checksum_post[abi::kFrameCount];
     uint32_t output_checksum;
@@ -262,8 +303,16 @@ struct OutputObservation {
     uint64_t changed_total;
     uint64_t changed_y;
     uint64_t changed_chroma;
+    uint64_t changed_from_input[abi::kFrameCount];
+    uint32_t expected_vu_pairs;
+    uint32_t chroma_pairs_total;
     uint32_t y_tiles_changed;
     uint32_t y_tiles_total;
+};
+
+class OutputValidationPolicy final {
+  public:
+    static bool ProcessingConfirmed(const OutputObservation& observation);
 };
 
 class SyntheticFrames final {
