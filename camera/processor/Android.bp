@@ -51,3 +51,57 @@ java_library {
     libs: ["opcamera-processing"],
     installable: false,
 }
+
+cc_library_shared {
+    name: "libopcamera_processor_jni",
+    owner: "oneplus",
+    vendor: true,
+    compile_multilib: "32",
+
+    srcs: [
+        "jni/opcamera_frame_adapter.cpp",
+        "jni/opcamera_frame_engine.cpp",
+        "jni/opcamera_frame_jni.cpp",
+        "jni/opcamera_hdr_engine.cpp",
+        "jni/opcamera_hdr_jni.cpp",
+        "jni/opcamera_loader.cpp",
+        "jni/opcamera_processor_jni.cpp",
+    ],
+
+    header_libs: ["jni_headers"],
+    shared_libs: [
+        "libdl",
+        "liblog",
+    ],
+
+    stl: "none",
+
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
+
+android_app {
+    name: "OpCameraProcessor",
+    vendor: true,
+    compile_multilib: "32",
+
+    manifest: "AndroidManifest.xml",
+    srcs: ["src/**/*.kt"],
+
+    sdk_version: "current",
+    min_sdk_version: "30",
+
+    static_libs: [
+        "opcamera-processing",
+        "opcamera-processing-aidl",
+        "opcamera-processor-aidl",
+    ],
+    jni_libs: ["libopcamera_processor_jni"],
+    use_embedded_native_libs: true,
+
+    optimize: {
+        enabled: false,
+    },
+}
