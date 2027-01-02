@@ -1,0 +1,789 @@
+/*
+ * Copyright (C) 2026 The LineageOS Project
+ * Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "hdr_fixture.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+namespace {
+
+using namespace opcamera::hdr;
+
+int g_passed = 0;
+int g_failed = 0;
+
+#define CHECK(condition)                                                     \
+    do {                                                                     \
+        if (!(condition)) {                                                  \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition);      \
+            return false;                                                    \
+        }                                                                    \
+    } while (0)
+
+constexpr uint32_t kFullFrameBytes =
+        static_cast<uint32_t>(abi::kWidth) * abi::kHeight * 3 / 2;
+
+abi::RequestV1 MakeRequest(Route route) {
+    abi::RequestV1 request = {};
+    request.size = sizeof(request);
+    request.version = abi::kVersion;
+    request.cameraId = route == Route::RearArcSoft ? 0 : 1;
+    request.facing = route == Route::RearArcSoft ?
+            abi::kFacingBack : abi::kFacingFront;
+    request.width = abi::kWidth;
+    request.height = abi::kHeight;
+    request.format = abi::kRequestFormatProjectCandidate;
+    request.yStride = abi::kWidth;
+    request.yScanlines = abi::kHeight;
+    request.uvStride = abi::kWidth;
+    request.uvScanlines = abi::kHeight / 2;
+    request.frameCount = abi::kFrameCount;
+    request.exposureNs[0] = 1000000;
+    request.exposureNs[1] = 4000000;
+    request.exposureNs[2] = 16000000;
+    request.sensitivity[0] = 100;
+    request.sensitivity[1] = 400;
+    request.sensitivity[2] = 1600;
+    request.aeCompIndex[0] = -2;
+    request.aeCompIndex[1] = 0;
+    request.aeCompIndex[2] = 2;
+    request.aeLocked = 1;
+    request.awbLocked = 1;
+    request.flashFired = 0;
+    request.rotation = 0;
+    request.outputMaxBytes = kFullFrameBytes;
+    memcpy(request.sensorName,
+           route == Route::RearArcSoft ?
+                   abi::kRearSensor : abi::kFrontSensor,
+           abi::kSensorBytes);
+    memcpy(request.nativeModuleSha256, abi::kNativeModuleSha256,
+           sizeof(request.nativeModuleSha256));
+    request.reserved = 0;
+    return request;
+}
+
+Geometry SmallGeometry() {
+    Geometry geometry = {};
+    geometry.yBytes = 3072;
+    geometry.uvBytes = 1536;
+    geometry.frameBytes = 4608;
+    geometry.totalBytes = 4608 * 4;
+    return geometry;
+}
+
+Geometry FullGeometry() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    if (RequestValidator::Validate(request, Route::RearArcSoft,
+                                   &geometry) != Result::Pass) {
+        return Geometry{};
+    }
+    return geometry;
+}
+
+struct FakeCalibration {
+    bool exists = false;
+    bool readable = false;
+    bool regular = false;
+    uint64_t size = 0;
+    uint64_t inode = 0;
+    uint64_t device = 0;
+    uint8_t digest[32] = {};
+    int probes = 0;
+    char last_path[128] = {};
+};
+
+bool FakeProbe(void* ctx, const char* path,
+               CalibrationFileEvidence* evidence) {
+    FakeCalibration* fake = static_cast<FakeCalibration*>(ctx);
+    if (fake == nullptr || evidence == nullptr || path == nullptr) {
+        return false;
+    }
+    ++fake->probes;
+    snprintf(fake->last_path, sizeof(fake->last_path), "%s", path);
+    memset(evidence, 0, sizeof(*evidence));
+    evidence->exists = fake->exists;
+    evidence->readable = fake->readable;
+    evidence->regular = fake->regular;
+    evidence->size = fake->size;
+    evidence->inode = fake->inode;
+    evidence->device = fake->device;
+    memcpy(evidence->sha256, fake->digest, sizeof(evidence->sha256));
+    return true;
+}
+
+CalibrationContext MakeContext(FakeCalibration* fake) {
+    CalibrationContext context = {FakeProbe, fake};
+    return context;
+}
+
+void FillSamples(ResourceSnapshot samples[100],
+                 uint64_t rss, uint32_t threads,
+                 uint32_t fds, uint32_t mappings) {
+    for (size_t i = 0; i < 100; ++i) {
+        samples[i].rss_bytes = rss;
+        samples[i].hwm_bytes = rss;
+        samples[i].threads = threads;
+        samples[i].fds = fds;
+        samples[i].mappings = mappings;
+        samples[i].valid = true;
+    }
+}
+
+bool AbiLayoutsMatchObservedOffsets() {
+    CHECK(sizeof(abi::Plane32) == 0x1c);
+    CHECK(sizeof(abi::Frame32) == 0x48);
+    CHECK(sizeof(abi::JobPrefix32) == 0xacf8);
+    CHECK(sizeof(abi::VdMessage32) == 0xb4);
+    CHECK(sizeof(abi::ArcMessage32) == 0xabe4);
+    CHECK(sizeof(abi::RequestV1) == 176);
+    CHECK(offsetof(abi::RequestV1, sensorName) == 132);
+    CHECK(offsetof(abi::ArcMessage32, metadata) == 0xbc);
+    return true;
+}
+
+bool RequestSizeAndVersionAreRequired() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::Pass);
+    request.size = 0;
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::InvalidRequest);
+    request = MakeRequest(Route::RearArcSoft);
+    request.version = abi::kVersion + 1;
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::InvalidRequest);
+    return true;
+}
+
+bool UnknownBlobHashRejected() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    request.nativeModuleSha256[0] ^= 0x01;
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::UnknownAbi);
+    return true;
+}
+
+bool SensorExactlyEightBytes() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    CHECK(memcmp(request.sensorName, abi::kRearSensor, 8) == 0);
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::Pass);
+    return true;
+}
+
+bool UnterminatedSensorRejected() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    memset(request.sensorName, 0, sizeof(request.sensorName));
+    memcpy(request.sensorName, "imx398X", 7);
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::UnsupportedSensor);
+    return true;
+}
+
+bool SensorWithTrailingGarbageRejected() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    memset(request.sensorName, 0, sizeof(request.sensorName));
+    memcpy(request.sensorName, "imx398", 6);
+    request.sensorName[7] = 'X';
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::UnsupportedSensor);
+    return true;
+}
+
+bool RearFrontSensorMismatchRejected() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    memcpy(request.sensorName, abi::kFrontSensor, 8);
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::UnsupportedSensor);
+    return true;
+}
+
+bool UnknownSensorRejected() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    memset(request.sensorName, 0, sizeof(request.sensorName));
+    memcpy(request.sensorName, "ov13855", 7);
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::UnsupportedSensor);
+    return true;
+}
+
+bool UnknownFormatSelectorRejected() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    request.format = abi::kRequestFormatProjectCandidate + 1;
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::InvalidRequest);
+    return true;
+}
+
+bool FormatProfileMappingIsSeparate() {
+    FormatMapping zero = {};
+    FormatMapping one = {};
+    CHECK(FormatPolicy::Resolve(FormatProfile::SelectorZero, &zero) ==
+          Result::Pass);
+    CHECK(FormatPolicy::Resolve(FormatProfile::SelectorOne, &one) ==
+          Result::Pass);
+    CHECK(zero.descriptorSelector == abi::kDescriptorSelectorZero);
+    CHECK(zero.arcFormat == abi::kArcFormatSelectorZero);
+    CHECK(one.descriptorSelector == abi::kDescriptorSelectorOne);
+    CHECK(one.arcFormat == abi::kArcFormatSelectorOne);
+    CHECK(zero.arcFormat != abi::kRequestFormatProjectCandidate);
+    CHECK(zero.descriptorSelector != abi::kRequestFormatProjectCandidate);
+    CHECK(FormatPolicy::Resolve(static_cast<FormatProfile>(7), &zero) ==
+          Result::UnknownAbi);
+    return true;
+}
+
+bool WrongFrameOrderRejected() {
+    size_t rear[abi::kFrameCount] = {};
+    size_t front[abi::kFrameCount] = {};
+    CHECK(FrameOrder::DescriptorOrder(Route::RearArcSoft, rear) ==
+          Result::Pass);
+    CHECK(rear[0] == 0 && rear[1] == 2 && rear[2] == 1);
+    CHECK(FrameOrder::DescriptorOrder(Route::FrontVisidon, front) ==
+          Result::Pass);
+    CHECK(front[0] == 0 && front[1] == 1 && front[2] == 2);
+    CHECK(!(rear[1] == 1 && rear[2] == 2));
+    CHECK(FrameOrder::DescriptorOrder(static_cast<Route>(9), rear) ==
+          Result::UnknownAbi);
+    return true;
+}
+
+bool FullResolutionGeometryAccepted() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::FrontVisidon);
+    CHECK(RequestValidator::Validate(request, Route::FrontVisidon,
+                                     &geometry) == Result::Pass);
+    CHECK(geometry.yBytes == 15925248);
+    CHECK(geometry.uvBytes == 7962624);
+    CHECK(geometry.frameBytes == 23887872);
+    CHECK(geometry.totalBytes == 95551488);
+    return true;
+}
+
+bool UhdGeometryRejectedBeforeAllocation() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    request.width = 3840;
+    request.height = 2160;
+    request.yStride = 3840;
+    request.yScanlines = 2160;
+    request.uvStride = 3840;
+    request.uvScanlines = 1080;
+    request.outputMaxBytes = 3840u * 2160u * 3 / 2;
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) ==
+          Result::UnsupportedResolution);
+    CHECK(geometry.frameBytes == 0 && geometry.totalBytes == 0);
+    return true;
+}
+
+bool OddGeometryRejected() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    request.width = 4607;
+    request.yStride = 4607;
+    request.uvStride = 4607;
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) ==
+          Result::UnsupportedResolution);
+    return true;
+}
+
+bool StrideUnderflowRejected() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    request.yStride = 4607;
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::InvalidRequest);
+    return true;
+}
+
+bool ScanlineUnderflowRejected() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    request.yScanlines = 3455;
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::InvalidRequest);
+    return true;
+}
+
+bool SizeOverflowRejected() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    request.outputMaxBytes = UINT32_MAX;
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::InvalidRequest);
+    return true;
+}
+
+bool ShortOutputRejected() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    request.outputMaxBytes = kFullFrameBytes - 1;
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::InvalidRequest);
+    return true;
+}
+
+bool WrongFrameCountRejected() {
+    Geometry geometry = {};
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    request.frameCount = 2;
+    CHECK(RequestValidator::Validate(request, Route::RearArcSoft,
+                                     &geometry) == Result::InvalidRequest);
+    return true;
+}
+
+bool AddressNarrowingRejected() {
+    abi::Address32 value = 0;
+    CHECK(!SyntheticFrames::NarrowAddress(0x100000000ULL, &value));
+    CHECK(!SyntheticFrames::NarrowAddress(0, &value));
+    CHECK(SyntheticFrames::NarrowAddress(0x1234, &value));
+    CHECK(value == 0x1234);
+    return true;
+}
+
+bool FrameSpansDoNotOverlap() {
+    SyntheticFrames frames;
+    CHECK(frames.Allocate(SmallGeometry()) == Result::Pass);
+    const uint8_t* data[4] = {};
+    data[0] = frames.InputData(0);
+    data[1] = frames.InputData(1);
+    data[2] = frames.InputData(2);
+    data[3] = frames.OutputData();
+    const size_t frame_bytes = frames.FrameBytes();
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(data[i] != nullptr);
+        for (size_t j = i + 1; j < 4; ++j) {
+            CHECK(reinterpret_cast<uintptr_t>(data[i]) !=
+                  reinterpret_cast<uintptr_t>(data[j]));
+            const uintptr_t a_begin = reinterpret_cast<uintptr_t>(data[i]);
+            const uintptr_t a_end = a_begin + frame_bytes;
+            const uintptr_t b_begin = reinterpret_cast<uintptr_t>(data[j]);
+            const uintptr_t b_end = b_begin + frame_bytes;
+            CHECK(a_end <= b_begin || b_end <= a_begin);
+        }
+    }
+    return true;
+}
+
+bool GuardCorruptionDetected() {
+    SyntheticFrames frames;
+    CHECK(frames.Allocate(SmallGeometry()) == Result::Pass);
+    CHECK(frames.Prepare(3) == Result::Pass);
+    frames.OutputData()[frames.FrameBytes()] = 0x00;
+    CHECK(frames.CheckGuards() == Result::Corruption);
+    return true;
+}
+
+bool MemoryBudgetRejectsInsufficientFront() {
+    const Geometry geometry = FullGeometry();
+    CHECK(geometry.totalBytes == 95551488);
+    CHECK(MemoryBudget::RequiredBytes(Route::FrontVisidon, geometry) ==
+          350355456ULL);
+    CHECK(MemoryBudget::Check(Route::FrontVisidon, geometry,
+                              350355456ULL) == Result::Pass);
+    CHECK(MemoryBudget::Check(Route::FrontVisidon, geometry,
+                              350355456ULL - 1) == Result::ResourceFailure);
+    CHECK(MemoryBudget::Check(Route::RearArcSoft, geometry,
+                              MemoryBudget::kRearBudgetBytes) == Result::Pass);
+    CHECK(MemoryBudget::Check(Route::RearArcSoft, geometry,
+                              MemoryBudget::kRearBudgetBytes - 1) ==
+          Result::ResourceFailure);
+    return true;
+}
+
+bool MissingRearPackRejectedWithoutFallback() {
+    FakeCalibration fake;
+    const CalibrationContext context = MakeContext(&fake);
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    char path[128] = {};
+    CHECK(CalibrationPolicy::Resolve(
+            request, Route::RearArcSoft, CalibrationMode::SensorPack,
+            path, sizeof(path), &context) == Result::MissingCalibration);
+    CHECK(strstr(path, "ncf_pack_imx398.ncf") != nullptr);
+    CHECK(fake.probes == 1);
+    CHECK(strstr(fake.last_path, "ncf_pack_imx398.ncf") != nullptr);
+    CHECK(strstr(fake.last_path, "iso617") == nullptr);
+    return true;
+}
+
+bool IncorrectCalibrationHashRejected() {
+    FakeCalibration fake;
+    fake.exists = true;
+    fake.readable = true;
+    fake.regular = true;
+    fake.size = 1024;
+    const CalibrationContext context = MakeContext(&fake);
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    char path[128] = {};
+    CHECK(CalibrationPolicy::Resolve(
+            request, Route::RearArcSoft, CalibrationMode::Iso617Control,
+            path, sizeof(path), &context) == Result::CalibrationMismatch);
+    return true;
+}
+
+bool UnreadableCalibrationRejected() {
+    FakeCalibration fake;
+    fake.exists = true;
+    fake.readable = false;
+    fake.regular = true;
+    fake.size = 1024;
+    memcpy(fake.digest, kIso617Sha256, sizeof(fake.digest));
+    const CalibrationContext context = MakeContext(&fake);
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    char path[128] = {};
+    CHECK(CalibrationPolicy::Resolve(
+            request, Route::RearArcSoft, CalibrationMode::Iso617Control,
+            path, sizeof(path), &context) == Result::CalibrationMismatch);
+    CHECK(fake.last_path[0] != '\0');
+    return true;
+}
+
+bool Iso617ControlRequiresExplicitSelection() {
+    FakeCalibration missing;
+    const CalibrationContext missing_context = MakeContext(&missing);
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    char path[128] = {};
+    CHECK(CalibrationPolicy::Resolve(
+            request, Route::RearArcSoft, CalibrationMode::SensorPack,
+            path, sizeof(path), &missing_context) ==
+          Result::MissingCalibration);
+    FakeCalibration present;
+    present.exists = true;
+    present.readable = true;
+    present.regular = true;
+    present.size = 1024;
+    memcpy(present.digest, kIso617Sha256, sizeof(present.digest));
+    const CalibrationContext present_context = MakeContext(&present);
+    CHECK(CalibrationPolicy::Resolve(
+            request, Route::RearArcSoft, CalibrationMode::Iso617Control,
+            path, sizeof(path), &present_context) == Result::Pass);
+    CHECK(strstr(path, "iso617_4608x3456.ncf") != nullptr);
+    return true;
+}
+
+bool FrontPackInventoryDoesNotImplyVisidonUse() {
+    FakeCalibration fake;
+    fake.exists = true;
+    fake.readable = true;
+    fake.regular = true;
+    fake.size = 1024;
+    memcpy(fake.digest, kFrontPackSha256, sizeof(fake.digest));
+    const CalibrationContext context = MakeContext(&fake);
+    abi::RequestV1 request = MakeRequest(Route::FrontVisidon);
+    char path[128] = {};
+    CHECK(CalibrationPolicy::Resolve(
+            request, Route::FrontVisidon, CalibrationMode::SensorPack,
+            path, sizeof(path), &context) == Result::Pass);
+    CHECK(strstr(path, "ncf_pack_imx371.ncf") != nullptr);
+    CHECK(CalibrationPolicy::Resolve(
+            request, Route::FrontVisidon, CalibrationMode::NotApplicable,
+            path, sizeof(path), &context) == Result::Pass);
+    CHECK(path[0] == '\0');
+    return true;
+}
+
+bool UnverifiedAbiCannotDispatch() {
+    CHECK(DispatchPolicy::Check(Route::RearArcSoft, false,
+                                "u:r:vendor_test:s0", true,
+                                "u:r:vendor_test:s0") ==
+          Result::UnknownAbi);
+    return true;
+}
+
+bool WrongDomainCannotDispatch() {
+    const char* approved = "u:r:vendor_test:s0";
+    CHECK(DispatchPolicy::Check(Route::RearArcSoft, true,
+                                "u:r:untrusted_app:s0", true,
+                                approved) == Result::WrongDomain);
+    CHECK(DispatchPolicy::Check(Route::RearArcSoft, true,
+                                "u:r:shell:s0", true,
+                                approved) == Result::WrongDomain);
+    CHECK(DispatchPolicy::Check(Route::RearArcSoft, true,
+                                "", true, approved) == Result::WrongDomain);
+    CHECK(DispatchPolicy::Check(Route::RearArcSoft, true,
+                                approved, true, "") == Result::WrongDomain);
+    CHECK(DispatchPolicy::Check(Route::RearArcSoft, true,
+                                approved, true, approved) == Result::Pass);
+    return true;
+}
+
+bool SyntheticFramesDeterministic() {
+    SyntheticFrames frames;
+    CHECK(frames.Allocate(SmallGeometry()) == Result::Pass);
+    CHECK(frames.Prepare(7) == Result::Pass);
+    const uint32_t first = frames.InputChecksum(0);
+    CHECK(frames.Prepare(7) == Result::Pass);
+    CHECK(frames.InputChecksum(0) == first);
+    CHECK(frames.Prepare(8) == Result::Pass);
+    CHECK(frames.InputChecksum(0) != first);
+    return true;
+}
+
+bool AsymmetricChromaDetectsSwap() {
+    SyntheticFrames frames;
+    CHECK(frames.Allocate(SmallGeometry()) == Result::Pass);
+    CHECK(frames.Prepare(11) == Result::Pass);
+    const Geometry& geometry = frames.GetGeometry();
+    const uint8_t* input = frames.InputData(0);
+    const uint8_t* chroma = input + geometry.yBytes;
+    CHECK(chroma[0] >= 176 && chroma[0] <= 239);
+    CHECK(chroma[1] >= 64 && chroma[1] <= 127);
+    memcpy(frames.OutputData(), input, geometry.frameBytes);
+    OutputObservation observation = {};
+    CHECK(frames.ObserveOutput(&observation) == Result::Pass);
+    CHECK(observation.chroma_asymmetric);
+    uint8_t* output_chroma = frames.OutputData() + geometry.yBytes;
+    for (size_t i = 0; i + 1 < geometry.uvBytes; i += 2) {
+        const uint8_t v = output_chroma[i];
+        output_chroma[i] = output_chroma[i + 1];
+        output_chroma[i + 1] = v;
+    }
+    CHECK(frames.ObserveOutput(&observation) == Result::Pass);
+    CHECK(!observation.chroma_asymmetric);
+    CHECK(frames.ValidateOutput(&observation) == Result::OutputUnproven);
+    return true;
+}
+
+bool PoisonOutputRejected() {
+    SyntheticFrames frames;
+    CHECK(frames.Allocate(SmallGeometry()) == Result::Pass);
+    CHECK(frames.Prepare(13) == Result::Pass);
+    CHECK(frames.ValidateOutput(nullptr) == Result::OutputUnproven);
+    return true;
+}
+
+bool SparseOutputRejected() {
+    SyntheticFrames frames;
+    CHECK(frames.Allocate(SmallGeometry()) == Result::Pass);
+    CHECK(frames.Prepare(15) == Result::Pass);
+    memset(frames.OutputData(), 0x33, 32);
+    OutputObservation observation = {};
+    CHECK(frames.ValidateOutput(&observation) == Result::OutputUnproven);
+    CHECK(observation.changed_total == 32);
+    CHECK(observation.y_tiles_changed < observation.y_tiles_total);
+    return true;
+}
+
+bool InputMutationRejected() {
+    SyntheticFrames frames;
+    CHECK(frames.Allocate(SmallGeometry()) == Result::Pass);
+    CHECK(frames.Prepare(16) == Result::Pass);
+    memcpy(frames.OutputData(), frames.InputData(0), frames.FrameBytes());
+    uint8_t* input = const_cast<uint8_t*>(frames.InputData(0));
+    input[0] ^= 0xff;
+    OutputObservation observation = {};
+    CHECK(frames.ValidateOutput(&observation) == Result::Corruption);
+    CHECK(!observation.inputs_intact);
+    return true;
+}
+
+bool ReferenceCopyRejected() {
+    SyntheticFrames frames;
+    CHECK(frames.Allocate(SmallGeometry()) == Result::Pass);
+    CHECK(frames.Prepare(17) == Result::Pass);
+    memcpy(frames.OutputData(), frames.InputData(0), frames.FrameBytes());
+    CHECK(frames.ValidateOutput(nullptr) == Result::OutputUnproven);
+    return true;
+}
+
+bool FirstVendorFailurePreserved() {
+    CHECK(FailurePolicy::Preserve(5, 0) == Result::VendorFailure);
+    CHECK(FailurePolicy::Preserve(0, 0) == Result::Pass);
+    return true;
+}
+
+bool ReleaseSuccessCannotMaskProcessFailure() {
+    CHECK(FailurePolicy::Preserve(7, 0) == Result::VendorFailure);
+    CHECK(FailurePolicy::Preserve(0, 3) == Result::VendorFailure);
+    return true;
+}
+
+bool TimeoutDoesNotInvokeTeardownInFlight() {
+    CHECK(!SupervisionPolicy::AllowsTeardownInFlight());
+    CHECK(SupervisionPolicy::RequiresKillOnTimeout());
+    return true;
+}
+
+bool ThreadGrowthRejected() {
+    ResourceSnapshot baseline = {};
+    baseline.valid = true;
+    baseline.rss_bytes = 1000000;
+    baseline.threads = 10;
+    baseline.fds = 20;
+    baseline.mappings = 40;
+    ResourceSnapshot warmup = baseline;
+    ResourceSnapshot samples[100] = {};
+    FillSamples(samples, 1000000, 10, 20, 40);
+    samples[50].threads = 12;
+    int64_t drift = 0;
+    CHECK(LifecycleAcceptance::Evaluate(
+            baseline, &warmup, samples, 100, 100, &drift) ==
+          Result::ResourceFailure);
+    return true;
+}
+
+bool RssExactTwoMiBRejected() {
+    ResourceSnapshot baseline = {};
+    baseline.valid = true;
+    baseline.rss_bytes = 1000000;
+    baseline.threads = 10;
+    baseline.fds = 20;
+    baseline.mappings = 40;
+    ResourceSnapshot warmup = baseline;
+    ResourceSnapshot samples[100] = {};
+    FillSamples(samples, 1000000, 10, 20, 40);
+    samples[99].rss_bytes =
+            1000000ULL + static_cast<uint64_t>(
+                    LifecycleAcceptance::kMaxRssDriftBytes);
+    int64_t drift = 0;
+    CHECK(LifecycleAcceptance::Evaluate(
+            baseline, &warmup, samples, 100, 100, &drift) ==
+          Result::ResourceFailure);
+    CHECK(drift == LifecycleAcceptance::kMaxRssDriftBytes);
+    return true;
+}
+
+bool LoaderReferenceGrowthRejected() {
+    LoaderLedger ledger;
+    ledger.RecordOpen(true);
+    CHECK(ledger.outstanding() == 1);
+    CHECK(!ledger.Balanced());
+    ledger.RecordOpen(true);
+    ledger.RecordClose(true);
+    CHECK(ledger.outstanding() == 1);
+    CHECK(!ledger.Balanced());
+    ledger.RecordClose(true);
+    CHECK(ledger.outstanding() == 0);
+    CHECK(ledger.Balanced());
+    ledger.RecordOpen(false);
+    CHECK(!ledger.Balanced());
+    ResourceSnapshot baseline = {};
+    baseline.valid = true;
+    baseline.rss_bytes = 1000000;
+    baseline.threads = 10;
+    baseline.fds = 20;
+    baseline.mappings = 40;
+    ResourceSnapshot warmup = baseline;
+    ResourceSnapshot samples[100] = {};
+    FillSamples(samples, 1000000, 10, 20, 40);
+    samples[10].mappings = 41;
+    int64_t drift = 0;
+    CHECK(LifecycleAcceptance::Evaluate(
+            baseline, &warmup, samples, 100, 100, &drift) ==
+          Result::ResourceFailure);
+    return true;
+}
+
+bool OneHundredSettledJobsRequired() {
+    ResourceSnapshot baseline = {};
+    baseline.valid = true;
+    baseline.rss_bytes = 1000000;
+    baseline.threads = 10;
+    baseline.fds = 20;
+    baseline.mappings = 40;
+    ResourceSnapshot warmup = baseline;
+    ResourceSnapshot samples[100] = {};
+    FillSamples(samples, 1000000, 10, 20, 40);
+    int64_t drift = 0;
+    CHECK(LifecycleAcceptance::Evaluate(
+            baseline, &warmup, samples, 100, 100, &drift) == Result::Pass);
+    CHECK(LifecycleAcceptance::Evaluate(
+            baseline, &warmup, samples, 99, 100, &drift) ==
+          Result::ResourceFailure);
+    return true;
+}
+
+template <typename Test>
+void Run(const char* name, Test test) {
+    if (test()) {
+        printf("PASS %s\n", name);
+        ++g_passed;
+    } else {
+        printf("FAIL %s\n", name);
+        ++g_failed;
+    }
+}
+
+}  // namespace
+
+int main() {
+    Run("AbiLayoutsMatchObservedOffsets", AbiLayoutsMatchObservedOffsets);
+    Run("RequestSizeAndVersionAreRequired", RequestSizeAndVersionAreRequired);
+    Run("UnknownBlobHashRejected", UnknownBlobHashRejected);
+    Run("SensorExactlyEightBytes", SensorExactlyEightBytes);
+    Run("UnterminatedSensorRejected", UnterminatedSensorRejected);
+    Run("SensorWithTrailingGarbageRejected", SensorWithTrailingGarbageRejected);
+    Run("RearFrontSensorMismatchRejected", RearFrontSensorMismatchRejected);
+    Run("UnknownSensorRejected", UnknownSensorRejected);
+    Run("UnknownFormatSelectorRejected", UnknownFormatSelectorRejected);
+    Run("FormatProfileMappingIsSeparate", FormatProfileMappingIsSeparate);
+    Run("WrongFrameOrderRejected", WrongFrameOrderRejected);
+    Run("FullResolutionGeometryAccepted", FullResolutionGeometryAccepted);
+    Run("UhdGeometryRejectedBeforeAllocation",
+        UhdGeometryRejectedBeforeAllocation);
+    Run("OddGeometryRejected", OddGeometryRejected);
+    Run("StrideUnderflowRejected", StrideUnderflowRejected);
+    Run("ScanlineUnderflowRejected", ScanlineUnderflowRejected);
+    Run("SizeOverflowRejected", SizeOverflowRejected);
+    Run("ShortOutputRejected", ShortOutputRejected);
+    Run("WrongFrameCountRejected", WrongFrameCountRejected);
+    Run("AddressNarrowingRejected", AddressNarrowingRejected);
+    Run("FrameSpansDoNotOverlap", FrameSpansDoNotOverlap);
+    Run("GuardCorruptionDetected", GuardCorruptionDetected);
+    Run("MemoryBudgetRejectsInsufficientFront",
+        MemoryBudgetRejectsInsufficientFront);
+    Run("MissingRearPackRejectedWithoutFallback",
+        MissingRearPackRejectedWithoutFallback);
+    Run("IncorrectCalibrationHashRejected", IncorrectCalibrationHashRejected);
+    Run("UnreadableCalibrationRejected", UnreadableCalibrationRejected);
+    Run("Iso617ControlRequiresExplicitSelection",
+        Iso617ControlRequiresExplicitSelection);
+    Run("FrontPackInventoryDoesNotImplyVisidonUse",
+        FrontPackInventoryDoesNotImplyVisidonUse);
+    Run("UnverifiedAbiCannotDispatch", UnverifiedAbiCannotDispatch);
+    Run("WrongDomainCannotDispatch", WrongDomainCannotDispatch);
+    Run("SyntheticFramesDeterministic", SyntheticFramesDeterministic);
+    Run("AsymmetricChromaDetectsSwap", AsymmetricChromaDetectsSwap);
+    Run("PoisonOutputRejected", PoisonOutputRejected);
+    Run("SparseOutputRejected", SparseOutputRejected);
+    Run("InputMutationRejected", InputMutationRejected);
+    Run("ReferenceCopyRejected", ReferenceCopyRejected);
+    Run("FirstVendorFailurePreserved", FirstVendorFailurePreserved);
+    Run("ReleaseSuccessCannotMaskProcessFailure",
+        ReleaseSuccessCannotMaskProcessFailure);
+    Run("TimeoutDoesNotInvokeTeardownInFlight",
+        TimeoutDoesNotInvokeTeardownInFlight);
+    Run("ThreadGrowthRejected", ThreadGrowthRejected);
+    Run("RssExactTwoMiBRejected", RssExactTwoMiBRejected);
+    Run("LoaderReferenceGrowthRejected", LoaderReferenceGrowthRejected);
+    Run("OneHundredSettledJobsRequired", OneHundredSettledJobsRequired);
+    printf("SUMMARY passed=%d failed=%d\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

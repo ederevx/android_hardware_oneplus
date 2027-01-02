@@ -27,10 +27,17 @@ run: clean-unlocked
 	    -o "$(TEST_OUT)/superphoto_fixture_test" \
 	    superphoto/superphoto_fixture_test.cpp \
 	    superphoto/superphoto_fixture.cpp
+	timeout "$(COMPILE_TIMEOUT_SECONDS)" $(CXX) $(CXXFLAGS) \
+	    -I../jni/include \
+	    -o "$(TEST_OUT)/hdr_fixture_test" \
+	    hdr/hdr_fixture_test.cpp \
+	    hdr/hdr_fixture.cpp
 	timeout "$(RUN_TIMEOUT_SECONDS)" \
 	    "$(TEST_OUT)/opcamera_loader_test"
 	timeout "$(RUN_TIMEOUT_SECONDS)" \
 	    "$(TEST_OUT)/superphoto_fixture_test"
+	timeout "$(RUN_TIMEOUT_SECONDS)" \
+	    "$(TEST_OUT)/hdr_fixture_test"
 
 clean:
 	mkdir -p "$(HOME)/.tmp"

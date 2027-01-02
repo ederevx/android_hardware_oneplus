@@ -1,0 +1,303 @@
+/*
+ * Copyright (C) 2026 The LineageOS Project
+ * Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef OPCAMERA_HDR_FIXTURE_H_
+#define OPCAMERA_HDR_FIXTURE_H_
+
+#include "op_hdr_abi.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace opcamera {
+namespace hdr {
+
+namespace abi = ::oneplus::hdr::abi;
+
+// Set only from an independently approved device qualification context.
+// Empty means processing stays unavailable; inventory/validate/ncf remain
+// usable as negative checks.
+constexpr const char* kApprovedVendorContext = "";
+
+enum class Route : uint32_t {
+    RearArcSoft,
+    FrontVisidon,
+};
+
+enum class CalibrationMode : uint32_t {
+    SensorPack,
+    Iso617Control,
+    NotApplicable,
+};
+
+enum class FormatProfile : uint32_t {
+    SelectorZero,
+    SelectorOne,
+};
+
+enum class FrameRole : uint32_t {
+    Dark,
+    Reference,
+    Light,
+};
+
+enum class Result : uint32_t {
+    Pass,
+    InvalidRequest,
+    UnsupportedResolution,
+    UnsupportedSensor,
+    UnknownAbi,
+    MissingCalibration,
+    CalibrationMismatch,
+    WrongDomain,
+    SymbolMismatch,
+    VendorFailure,
+    OutputUnproven,
+    Corruption,
+    Timeout,
+    ResourceFailure,
+    EvidenceMissing,
+};
+
+struct Geometry {
+    uint32_t yBytes;
+    uint32_t uvBytes;
+    uint32_t frameBytes;
+    uint32_t totalBytes;
+};
+
+struct FormatMapping {
+    uint32_t descriptorSelector;
+    uint32_t arcFormat;
+};
+
+class FormatPolicy final {
+  public:
+    static Result Resolve(FormatProfile profile, FormatMapping* mapping);
+};
+
+class FrameOrder final {
+  public:
+    static Result DescriptorOrder(Route route,
+                                  size_t order[abi::kFrameCount]);
+};
+
+constexpr uint8_t kIso617Sha256[32] = {
+    0x23, 0x0f, 0x0b, 0xdf, 0x1a, 0x9f, 0xce, 0x04,
+    0xc1, 0x75, 0x60, 0xf6, 0x42, 0x27, 0x4d, 0x99,
+    0xaf, 0xc6, 0xb3, 0xd9, 0xfd, 0x21, 0x9e, 0x8b,
+    0x60, 0xd7, 0x5a, 0x8d, 0x29, 0xe9, 0x2d, 0xca
+};
+
+constexpr uint8_t kFrontPackSha256[32] = {
+    0x3a, 0x8a, 0x69, 0x75, 0x55, 0xca, 0x20, 0x2c,
+    0x0e, 0xb9, 0x11, 0xc8, 0x56, 0xa0, 0x2b, 0x7c,
+    0xfe, 0x0c, 0x18, 0x85, 0xe5, 0x25, 0x2f, 0xe3,
+    0x14, 0xcd, 0xa4, 0x89, 0xbe, 0xf9, 0xf6, 0x76
+};
+
+struct CalibrationFileEvidence {
+    bool exists;
+    bool readable;
+    bool regular;
+    uint64_t size;
+    uint64_t inode;
+    uint64_t device;
+    uint8_t sha256[32];
+};
+
+using CalibrationProbe = bool (*)(void* ctx,
+                                  const char* path,
+                                  CalibrationFileEvidence* evidence);
+
+struct CalibrationContext {
+    CalibrationProbe probe;
+    void* ctx;
+};
+
+class RequestValidator final {
+  public:
+    static Result Validate(const abi::RequestV1& request,
+                           Route route,
+                           Geometry* geometry);
+};
+
+class CalibrationPolicy final {
+  public:
+    static Result Resolve(const abi::RequestV1& request,
+                          Route route,
+                          CalibrationMode mode,
+                          char* path,
+                          size_t capacity,
+                          const CalibrationContext* evidence = nullptr);
+};
+
+class DispatchPolicy final {
+  public:
+    static Result Check(Route route,
+                        bool abi_verified,
+                        const char* selinux_context,
+                        bool processing,
+                        const char* approved_context);
+};
+
+class FailurePolicy final {
+  public:
+    static Result Preserve(int32_t first_failure, int32_t release);
+};
+
+class SupervisionPolicy final {
+  public:
+    static bool AllowsTeardownInFlight();
+    static bool RequiresKillOnTimeout();
+};
+
+class LoaderLedger final {
+  public:
+    void RecordOpen(bool ok);
+    void RecordClose(bool ok);
+    uint32_t opened() const;
+    uint32_t closed() const;
+    int32_t outstanding() const;
+    bool Balanced() const;
+
+  private:
+    uint32_t opened_ = 0;
+    uint32_t closed_ = 0;
+    uint32_t failed_ = 0;
+};
+
+class MemoryBudget final {
+  public:
+    static constexpr uint64_t kRearBudgetBytes = 256ULL * 1024 * 1024;
+    static constexpr uint64_t kFrontWorstCaseBytes = 350355456ULL;
+
+    static uint64_t RequiredBytes(Route route, const Geometry& geometry);
+    static Result Check(Route route,
+                        const Geometry& geometry,
+                        uint64_t available_bytes);
+};
+
+struct OutputObservation {
+    bool guards_intact;
+    bool inputs_intact;
+    bool output_changed;
+    bool equals_poison;
+    bool equals_input[abi::kFrameCount];
+    bool chroma_asymmetric;
+    uint32_t input_checksum[abi::kFrameCount];
+    uint32_t input_checksum_post[abi::kFrameCount];
+    uint32_t output_checksum;
+    uint32_t y_checksum;
+    uint32_t chroma_checksum;
+    uint64_t changed_total;
+    uint64_t changed_y;
+    uint64_t changed_chroma;
+    uint32_t y_tiles_changed;
+    uint32_t y_tiles_total;
+};
+
+class SyntheticFrames final {
+  public:
+    SyntheticFrames() = default;
+    ~SyntheticFrames();
+
+    SyntheticFrames(const SyntheticFrames&) = delete;
+    SyntheticFrames& operator=(const SyntheticFrames&) = delete;
+
+    Result Allocate(const Geometry& geometry);
+    Result Prepare(uint32_t seed);
+    Result CheckGuards() const;
+    Result ObserveOutput(OutputObservation* observation) const;
+    Result ValidateOutput(OutputObservation* observation) const;
+    Result BuildDescriptors(abi::Frame32* descriptors) const;
+    void Release();
+
+    const Geometry& GetGeometry() const;
+    const uint8_t* InputData(size_t index) const;
+    uint8_t* OutputData();
+    const uint8_t* OutputData() const;
+    uint32_t InputChecksum(size_t index) const;
+    uint32_t OutputChecksum() const;
+    size_t FrameBytes() const;
+
+    static bool NarrowAddress(uintptr_t address, abi::Address32* narrowed);
+    static uint32_t Checksum(const uint8_t* data, size_t size);
+
+  private:
+    struct GuardedBuffer {
+        void* mapping = nullptr;
+        size_t mapping_bytes = 0;
+        uint8_t* data = nullptr;
+        size_t payload_bytes = 0;
+        size_t accessible_bytes = 0;
+        size_t page_size = 0;
+        uint8_t canary = 0;
+    };
+
+    static constexpr size_t kBufferCount = abi::kFrameCount + 1;
+    static constexpr size_t kCanaryBytes = 16;
+    static constexpr uint8_t kOutputPoison = 0xa5;
+
+    static bool AllocateBuffer(GuardedBuffer* buffer,
+                               size_t payload_bytes,
+                               size_t page_size,
+                               uint8_t canary);
+    static bool BufferIntact(const GuardedBuffer& buffer);
+    void ReleaseBuffer(GuardedBuffer* buffer);
+
+    Geometry geometry_ = {};
+    GuardedBuffer buffers_[kBufferCount] = {};
+    uint32_t input_checksums_[abi::kFrameCount] = {};
+    uint32_t output_checksum_ = 0;
+    uint32_t seed_ = 0;
+    bool allocated_ = false;
+    bool prepared_ = false;
+};
+
+struct ResourceSnapshot {
+    uint64_t rss_bytes;
+    uint64_t hwm_bytes;
+    uint32_t threads;
+    uint32_t fds;
+    uint32_t mappings;
+    bool valid;
+};
+
+class LifecycleAcceptance final {
+  public:
+    static constexpr int64_t kMaxRssDriftBytes = 2 * 1024 * 1024;
+    static constexpr int32_t kMaxThreadDelta = 1;
+
+    static Result Evaluate(const ResourceSnapshot& baseline,
+                           const ResourceSnapshot* warmup,
+                           const ResourceSnapshot* samples,
+                           size_t count,
+                           size_t expected_jobs,
+                           int64_t* final_drift);
+};
+
+Result CollectResources(ResourceSnapshot* snapshot);
+
+const char* ResultName(Result result);
+const char* RouteName(Route route);
+const char* CalibrationModeName(CalibrationMode mode);
+
+}  // namespace hdr
+}  // namespace opcamera
+
+#endif  // OPCAMERA_HDR_FIXTURE_H_
