@@ -1,0 +1,163 @@
+/*
+ * Copyright (C) 2026 The LineageOS Project
+ * Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+java_library {
+    name: "opcamera-processor-aidl",
+    srcs: [
+        "aidl/org/lineageos/opcamera/processor/IOpCameraProcessor.aidl",
+    ],
+    aidl: {
+        local_include_dirs: ["aidl"],
+    },
+    sdk_version: "current",
+    installable: false,
+}
+
+java_library {
+    name: "opcamera-processing-aidl",
+    vendor: true,
+    srcs: [
+        "aidl/org/lineageos/opcamera/processing/FrameSetSpec.aidl",
+        "aidl/org/lineageos/opcamera/processing/FrameSpec.aidl",
+        "aidl/org/lineageos/opcamera/processing/MetadataEntry.aidl",
+        "aidl/org/lineageos/opcamera/processing/PlaneSpec.aidl",
+        "aidl/org/lineageos/opcamera/processing/ProcessingMetadata.aidl",
+        "aidl/org/lineageos/opcamera/processing/ProcessingRequest.aidl",
+        "aidl/org/lineageos/opcamera/processing/HdrCapability.aidl",
+        "aidl/org/lineageos/opcamera/processor/IProcessingSession.aidl",
+        "aidl/org/lineageos/opcamera/processor/IProcessingSessionFactory.aidl",
+    ],
+    aidl: {
+        local_include_dirs: ["aidl"],
+    },
+    sdk_version: "current",
+    libs: ["opcamera-processing"],
+    installable: false,
+}
+
+cc_library_shared {
+    name: "libopcamera_processor_jni",
+    owner: "oneplus",
+    vendor: true,
+    compile_multilib: "32",
+
+    srcs: [
+        "jni/opcamera_frame_adapter.cpp",
+        "jni/opcamera_frame_engine.cpp",
+        "jni/opcamera_frame_jni.cpp",
+        "jni/opcamera_hdr_engine.cpp",
+        "jni/opcamera_hdr_jni.cpp",
+        "jni/opcamera_loader.cpp",
+        "jni/opcamera_processor_jni.cpp",
+    ],
+
+    header_libs: ["jni_headers"],
+    shared_libs: [
+        "libdl",
+        "liblog",
+    ],
+
+    stl: "none",
+
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
+
+android_app {
+    name: "OpCameraProcessor",
+    vendor: true,
+    compile_multilib: "32",
+
+    manifest: "AndroidManifest.xml",
+    srcs: ["src/**/*.kt"],
+
+    sdk_version: "current",
+    min_sdk_version: "30",
+
+    static_libs: [
+        "opcamera-processing",
+        "opcamera-processing-aidl",
+        "opcamera-processor-aidl",
+    ],
+    jni_libs: ["libopcamera_processor_jni"],
+    use_embedded_native_libs: true,
+
+    optimize: {
+        enabled: false,
+    },
+}
+
+cc_test {
+    name: "opcamera_superphoto_smoke",
+    owner: "oneplus",
+    vendor: true,
+    compile_multilib: "32",
+
+    srcs: [
+        "jni/opcamera_loader.cpp",
+        "tests/superphoto/superphoto_fixture.cpp",
+        "tests/superphoto/superphoto_smoke.cpp",
+    ],
+
+    local_include_dirs: ["jni"],
+    shared_libs: ["libdl"],
+
+    gtest: false,
+    stl: "none",
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+cc_test {
+    name: "opcamera_hdr_abi_smoke",
+    owner: "oneplus",
+    vendor: true,
+    compile_multilib: "32",
+
+    srcs: [
+        "tests/hdr/hdr_fixture.cpp",
+        "tests/hdr/hdr_log_capture.cpp",
+        "tests/hdr/hdr_vendor.cpp",
+        "tests/hdr/hdr_smoke.cpp",
+    ],
+
+    local_include_dirs: ["jni/include"],
+    shared_libs: [
+        "libdl",
+    ],
+    ldflags: [
+        "-Wl,--export-dynamic",
+    ],
+
+    gtest: false,
+    stl: "none",
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}

@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Copyright (C) 2026 The LineageOS Project
+  Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+  SPDX-License-Identifier: Apache-2.0
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.lineageos.opcamera.processor">
+
+    <permission
+        android:name="org.lineageos.opcamera.processor.permission.BIND_SESSION"
+        android:protectionLevel="signature" />
+
+    <queries>
+        <package android:name="com.android.cameraextensions" />
+        <package android:name="org.lineageos.aperture" />
+    </queries>
+
+    <application
+        android:name=".OpCameraProcessorApplication"
+        android:allowBackup="false"
+        android:extractNativeLibs="false"
+        android:hasCode="true"
+        android:label="OnePlus Camera Processor">
+
+        <service
+            android:name=".OpCameraProcessorService"
+            android:exported="true">
+
+            <intent-filter>
+                <action android:name="org.lineageos.opcamera.processor.action.BIND" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="androidx.camera.extensions.action.VENDOR_ACTION" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".OpCameraProcessingService"
+            android:exported="true"
+            android:permission="org.lineageos.opcamera.processor.permission.BIND_SESSION"
+            android:process=":hdr">
+
+            <intent-filter>
+                <action android:name="org.lineageos.opcamera.processor.action.BIND_SESSION" />
+            </intent-filter>
+        </service>
+
+    </application>
+</manifest>
