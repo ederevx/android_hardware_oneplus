@@ -344,8 +344,10 @@ const HdrEngineOps kPlatformOps = {
     PlatformReadDeviceVariant,
 };
 
-// Stored 5T candidates remain disabled until wrapper completion, ownership
-// release and output validation are independently proven.
+// Rear ArcSoft on 5T is qualified by wrapper completion, ownership release,
+// output validation, and correlated process PASS evidence. Front Visidon
+// remains disabled until VDHDR_Process=2 success semantics are independently
+// established (qualification plan 3.A/6).
 const HdrQualificationRecord kCandidateRecords[] = {
     {
         HdrDeviceVariant::Dumpling,
@@ -363,8 +365,8 @@ const HdrQualificationRecord kCandidateRecords[] = {
          0xc1, 0x75, 0x60, 0xf6, 0x42, 0x27, 0x4d, 0x99,
          0xaf, 0xc6, 0xb3, 0xd9, 0xfd, 0x21, 0x9e, 0x8b,
          0x60, 0xd7, 0x5a, 0x8d, 0x29, 0xe9, 0x2d, 0xca},
-        false,
-        false,
+        true,
+        true,
     },
     {
         HdrDeviceVariant::Dumpling,

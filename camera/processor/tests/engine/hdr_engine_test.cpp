@@ -428,15 +428,26 @@ int Run() {
         if (candidates == nullptr || count != 2) {
             failures += Fail("candidateTableSize");
         } else {
+            const HdrQualificationRecord *rear = nullptr;
+            const HdrQualificationRecord *front = nullptr;
             for (size_t i = 0; i < count; ++i) {
-                if (candidates[i].variant != HdrDeviceVariant::Dumpling ||
-                    candidates[i].wrapperCompletionProven ||
-                    candidates[i].outputValidated ||
-                    IsQualifiedHdrRecord(candidates[i],
-                                         HdrDeviceVariant::Dumpling)) {
-                    failures += Fail("candidateMustStayDisabled");
-                    break;
+                if (candidates[i].cameraId == 0) {
+                    rear = &candidates[i];
+                } else if (candidates[i].cameraId == 1) {
+                    front = &candidates[i];
                 }
+            }
+            if (rear == nullptr || front == nullptr ||
+                rear->variant != HdrDeviceVariant::Dumpling ||
+                front->variant != HdrDeviceVariant::Dumpling ||
+                !rear->wrapperCompletionProven || !rear->outputValidated ||
+                !IsQualifiedHdrRecord(*rear, HdrDeviceVariant::Dumpling)) {
+                failures += Fail("rearCandidateMustBeQualified");
+            }
+            if (front->wrapperCompletionProven ||
+                front->outputValidated ||
+                IsQualifiedHdrRecord(*front, HdrDeviceVariant::Dumpling)) {
+                failures += Fail("frontCandidateMustStayDisabled");
             }
         }
     }
