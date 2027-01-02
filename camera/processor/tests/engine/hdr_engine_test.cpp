@@ -48,6 +48,7 @@ struct FakeState {
     uint64_t now = 1000;
     uint64_t now_after = 1000;
     bool advanced = false;
+    HdrDeviceVariant variant = HdrDeviceVariant::Dumpling;
     HdrEngine *engine = nullptr;
     HdrJob nested_job = {};
     uint8_t *out_ptr = nullptr;
@@ -167,6 +168,10 @@ bool FakeDebugPropsClear(void *) {
     return g_state->debug_props_clear;
 }
 
+HdrDeviceVariant FakeReadDeviceVariant(void *) {
+    return g_state->variant;
+}
+
 HdrEngineOps MakeOps() {
     HdrEngineOps ops = {};
     ops.open = FakeOpen;
@@ -179,11 +184,13 @@ HdrEngineOps MakeOps() {
     ops.narrow_address = FakeNarrow;
     ops.is_32bit = FakeIs32Bit;
     ops.debug_props_clear = FakeDebugPropsClear;
+    ops.read_device_variant = FakeReadDeviceVariant;
     return ops;
 }
 
 HdrQualificationRecord MakeRecord() {
     HdrQualificationRecord record = {};
+    record.variant = HdrDeviceVariant::Dumpling;
     record.route = kRouteRearArcSoft;
     record.cameraId = 0;
     record.facing = 0;
@@ -364,6 +371,56 @@ int Run() {
             failures += Fail("debugPropsNoWrapper");
         }
         engine.Close();
+    }
+    {
+        FakeState variant_state;
+        variant_state.out_ptr = output;
+        variant_state.variant = HdrDeviceVariant::Cheeseburger;
+        g_state = &variant_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(job, frames, output) != kHdrUnqualified ||
+            variant_state.wrapper_calls != 0) {
+            failures += Fail("cheeseburgerRejected");
+        }
+        engine.Close();
+    }
+    {
+        FakeState variant_state;
+        variant_state.out_ptr = output;
+        variant_state.variant = HdrDeviceVariant::Unknown;
+        g_state = &variant_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(job, frames, output) != kHdrUnqualified ||
+            variant_state.wrapper_calls != 0) {
+            failures += Fail("unknownVariantRejected");
+        }
+        engine.Close();
+    }
+    {
+        FakeState candidate_state;
+        candidate_state.out_ptr = output;
+        candidate_state.variant = HdrDeviceVariant::Dumpling;
+        g_state = &candidate_state;
+        const HdrQualificationRecord *candidates = HdrCandidateRecords();
+        const size_t count = HdrCandidateRecordCount();
+        if (candidates == nullptr || count != 2) {
+            failures += Fail("candidateTableSize");
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                if (candidates[i].variant != HdrDeviceVariant::Dumpling ||
+                    candidates[i].wrapperCompletionProven ||
+                    candidates[i].outputValidated ||
+                    IsQualifiedHdrRecord(candidates[i],
+                                         HdrDeviceVariant::Dumpling)) {
+                    failures += Fail("candidateMustStayDisabled");
+                    break;
+                }
+            }
+        }
     }
     {
         FakeState rotation_state;

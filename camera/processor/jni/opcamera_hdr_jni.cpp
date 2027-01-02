@@ -142,8 +142,8 @@ Java_org_lineageos_opcamera_processor_HdrFrameBridge_nativeOpen(
         return 0;
     }
     engine->Init(opcamera::hdr::PlatformHdrEngineOps(), nullptr,
-                 opcamera::hdr::QualifiedHdrRecords(),
-                 opcamera::hdr::QualifiedHdrRecordCount());
+                 opcamera::hdr::HdrCandidateRecords(),
+                 opcamera::hdr::HdrCandidateRecordCount());
     if (engine->Open() != opcamera::hdr::kHdrOk) {
         free(engine);
         return 0;
@@ -211,32 +211,33 @@ Java_org_lineageos_opcamera_processor_HdrFrameBridge_nativeCapabilities(
         return nullptr;
     }
     const opcamera::hdr::HdrQualificationRecord *records =
-            opcamera::hdr::QualifiedHdrRecords();
-    const size_t count = opcamera::hdr::QualifiedHdrRecordCount();
+            opcamera::hdr::HdrCandidateRecords();
+    const size_t count = opcamera::hdr::HdrCandidateRecordCount();
+    const opcamera::hdr::HdrDeviceVariant runtime_variant =
+            opcamera::hdr::ReadHdrDeviceVariant();
+    if (count == 0 || records == nullptr) {
+        return env->NewObjectArray(0, stringClass, nullptr);
+    }
+    const opcamera::hdr::HdrQualificationRecord **eligible =
+            static_cast<const opcamera::hdr::HdrQualificationRecord **>(
+                    calloc(count, sizeof(*eligible)));
+    if (eligible == nullptr) {
+        return nullptr;
+    }
     size_t qualified = 0;
     for (size_t i = 0; i < count; ++i) {
-        const opcamera::hdr::HdrQualificationRecord &record = records[i];
-        if (record.wrapperCompletionProven && record.outputValidated &&
-            record.cameraId <= 1 &&
-            record.width == opcamera::hdr::kMaxHdrWidth &&
-            record.height == opcamera::hdr::kMaxHdrHeight) {
-            ++qualified;
+        if (opcamera::hdr::IsQualifiedHdrRecord(records[i], runtime_variant)) {
+            eligible[qualified++] = &records[i];
         }
     }
     jobjectArray result = env->NewObjectArray(
             static_cast<jsize>(qualified), stringClass, nullptr);
     if (result == nullptr) {
+        free(eligible);
         return nullptr;
     }
-    size_t index = 0;
-    for (size_t i = 0; i < count; ++i) {
-        const opcamera::hdr::HdrQualificationRecord &record = records[i];
-        if (!record.wrapperCompletionProven || !record.outputValidated ||
-            record.cameraId > 1 ||
-            record.width != opcamera::hdr::kMaxHdrWidth ||
-            record.height != opcamera::hdr::kMaxHdrHeight) {
-            continue;
-        }
+    for (size_t i = 0; i < qualified; ++i) {
+        const opcamera::hdr::HdrQualificationRecord &record = *eligible[i];
         char line[256];
         char digest[65];
         for (size_t byte = 0; byte < 32; ++byte) {
@@ -248,11 +249,12 @@ Java_org_lineageos_opcamera_processor_HdrFrameBridge_nativeCapabilities(
                  record.cameraId, record.width, record.height, digest);
         jstring value = env->NewStringUTF(line);
         if (value == nullptr) {
+            free(eligible);
             return nullptr;
         }
-        env->SetObjectArrayElement(result, static_cast<jsize>(index), value);
+        env->SetObjectArrayElement(result, static_cast<jsize>(i), value);
         env->DeleteLocalRef(value);
-        ++index;
     }
+    free(eligible);
     return result;
 }

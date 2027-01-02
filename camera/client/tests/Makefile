@@ -14,12 +14,14 @@ JAVA_HOME := $(TOP)/prebuilts/jdk/jdk21/linux-x86
 KOTLINC := $(TOP)/external/kotlinc/bin/kotlinc
 CLIENT_DIR := ../src/org/lineageos/opcamera/client
 CLIENT_SRCS := \
+	$(CLIENT_DIR)/HdrCapabilityClient.kt \
+	$(CLIENT_DIR)/HdrProcessingRequestBuilder.kt \
 	$(CLIENT_DIR)/ProcessorConnection.kt \
 	$(CLIENT_DIR)/ProcessingSessionClient.kt
 PROCESSING_SRCS := $(shell find ../../processing/src -type f -name '*.kt' | sort)
 STUBS := $(shell find stubs -type f -name '*.kt' | sort)
 SHARED_STUBS := $(shell find ../../processing/tests/stubs -type f -name '*.kt' | sort)
-TEST_SRCS := ProcessorConnectionTest.kt ProcessingSessionClientTest.kt
+TEST_SRCS := ProcessorConnectionTest.kt ProcessingSessionClientTest.kt HdrCapabilityClientTest.kt
 
 export JAVA_HOME
 
@@ -34,12 +36,15 @@ test:
 run: clean-unlocked
 	mkdir -p "$(TEST_OUT)"
 	timeout "$(COMPILE_TIMEOUT_SECONDS)" "$(KOTLINC)" $(PROCESSING_SRCS) $(CLIENT_SRCS) $(SHARED_STUBS) $(STUBS) $(TEST_SRCS) -include-runtime -d "$(TEST_OUT)/client-test.jar"
-	timeout "$(RUN_TIMEOUT_SECONDS)" "$(JAVA_HOME)/bin/java" -cp "$(TEST_OUT)/client-test.jar" org.lineageos.opcamera.client.ProcessorConnectionTestKt
 	timeout "$(RUN_TIMEOUT_SECONDS)" "$(JAVA_HOME)/bin/java" \
 	    -Dopcamera.test.timeoutSeconds="$(TEST_TIMEOUT_SECONDS)" \
 	    -Dopcamera.request.timeoutMillis="$(REQUEST_TIMEOUT_MILLIS)" \
 	    -cp "$(TEST_OUT)/client-test.jar" \
 	    org.lineageos.opcamera.client.ProcessingSessionClientTestKt
+	timeout "$(RUN_TIMEOUT_SECONDS)" "$(JAVA_HOME)/bin/java" \
+	    -Dopcamera.request.timeoutMillis="$(REQUEST_TIMEOUT_MILLIS)" \
+	    -cp "$(TEST_OUT)/client-test.jar" \
+	    org.lineageos.opcamera.client.HdrCapabilityClientTestKt
 
 clean:
 	mkdir -p "$(HOME)/.tmp"

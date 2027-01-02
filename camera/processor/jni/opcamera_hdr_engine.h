@@ -52,7 +52,14 @@ enum HdrResult : int {
     kHdrWrongDomain = 9,
 };
 
+enum class HdrDeviceVariant : uint32_t {
+    Unknown = 0,
+    Dumpling = 1,
+    Cheeseburger = 2,
+};
+
 struct HdrQualificationRecord {
+    HdrDeviceVariant variant;
     uint32_t route;
     uint32_t cameraId;
     uint32_t facing;
@@ -93,11 +100,15 @@ struct HdrEngineOps {
     bool (*narrow_address)(void *ctx, const void *ptr, uint32_t *out);
     bool (*is_32bit)(void *ctx);
     bool (*debug_props_clear)(void *ctx);
+    HdrDeviceVariant (*read_device_variant)(void *ctx);
 };
 
 const HdrEngineOps &PlatformHdrEngineOps();
-const HdrQualificationRecord *QualifiedHdrRecords();
-size_t QualifiedHdrRecordCount();
+HdrDeviceVariant ReadHdrDeviceVariant();
+bool IsQualifiedHdrRecord(const HdrQualificationRecord &record,
+                          HdrDeviceVariant runtime_variant);
+const HdrQualificationRecord *HdrCandidateRecords();
+size_t HdrCandidateRecordCount();
 
 class HdrEngine {
   public:

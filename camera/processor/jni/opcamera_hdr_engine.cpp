@@ -71,6 +71,13 @@ constexpr uint8_t kFrontPackSha256[32] = {
     0x14, 0xcd, 0xa4, 0x89, 0xbe, 0xf9, 0xf6, 0x76
 };
 
+constexpr uint8_t kNativeModuleSha256[32] = {
+    0xaf, 0x31, 0xff, 0x17, 0xef, 0xac, 0xe3, 0xed,
+    0xfa, 0x97, 0x68, 0xae, 0x84, 0x1a, 0x33, 0x67,
+    0xa3, 0x54, 0x47, 0x2e, 0x94, 0x49, 0x35, 0xc7,
+    0xc5, 0xdb, 0x5c, 0xe2, 0x94, 0xdd, 0x9a, 0x90
+};
+
 constexpr size_t kMaxHashBytes = 32u * 1024u * 1024u;
 constexpr uint32_t kOpaqueContextBytes = 256;
 constexpr uint8_t kOutputPoison = 0xa5;
@@ -309,6 +316,27 @@ bool PlatformDebugPropsClear(void *) {
 #endif
 }
 
+HdrDeviceVariant PlatformReadDeviceVariant(void *) {
+#ifdef __ANDROID__
+    char variant[PROP_VALUE_MAX] = {};
+    char status[PROP_VALUE_MAX] = {};
+    if (__system_property_get("ro.vendor.oneplus.variant", variant) <= 0 ||
+        __system_property_get("ro.vendor.oneplus.variant_status", status) <= 0) {
+        return HdrDeviceVariant::Unknown;
+    }
+    if (strcmp(status, "ok") != 0) {
+        return HdrDeviceVariant::Unknown;
+    }
+    if (strcmp(variant, "dumpling") == 0) {
+        return HdrDeviceVariant::Dumpling;
+    }
+    if (strcmp(variant, "cheeseburger") == 0) {
+        return HdrDeviceVariant::Cheeseburger;
+    }
+#endif
+    return HdrDeviceVariant::Unknown;
+}
+
 const HdrEngineOps kPlatformOps = {
     PlatformOpen,
     PlatformClose,
@@ -320,9 +348,51 @@ const HdrEngineOps kPlatformOps = {
     PlatformNarrowAddress,
     PlatformIs32Bit,
     PlatformDebugPropsClear,
+    PlatformReadDeviceVariant,
 };
 
-const HdrQualificationRecord kEmptyRecord = {};
+// Stored 5T candidates remain disabled until wrapper completion, ownership
+// release and output validation are independently proven.
+const HdrQualificationRecord kCandidateRecords[] = {
+    {
+        HdrDeviceVariant::Dumpling,
+        kRouteRearArcSoft,
+        0,
+        0,
+        kMaxHdrWidth,
+        kMaxHdrHeight,
+        {'i', 'm', 'x', '3', '9', '8', '\0', '\0'},
+        {0xaf, 0x31, 0xff, 0x17, 0xef, 0xac, 0xe3, 0xed,
+         0xfa, 0x97, 0x68, 0xae, 0x84, 0x1a, 0x33, 0x67,
+         0xa3, 0x54, 0x47, 0x2e, 0x94, 0x49, 0x35, 0xc7,
+         0xc5, 0xdb, 0x5c, 0xe2, 0x94, 0xdd, 0x9a, 0x90},
+        {0x23, 0x0f, 0x0b, 0xdf, 0x1a, 0x9f, 0xce, 0x04,
+         0xc1, 0x75, 0x60, 0xf6, 0x42, 0x27, 0x4d, 0x99,
+         0xaf, 0xc6, 0xb3, 0xd9, 0xfd, 0x21, 0x9e, 0x8b,
+         0x60, 0xd7, 0x5a, 0x8d, 0x29, 0xe9, 0x2d, 0xca},
+        false,
+        false,
+    },
+    {
+        HdrDeviceVariant::Dumpling,
+        kRouteFrontVisidon,
+        1,
+        1,
+        kMaxHdrWidth,
+        kMaxHdrHeight,
+        {'i', 'm', 'x', '3', '7', '1', '\0', '\0'},
+        {0xaf, 0x31, 0xff, 0x17, 0xef, 0xac, 0xe3, 0xed,
+         0xfa, 0x97, 0x68, 0xae, 0x84, 0x1a, 0x33, 0x67,
+         0xa3, 0x54, 0x47, 0x2e, 0x94, 0x49, 0x35, 0xc7,
+         0xc5, 0xdb, 0x5c, 0xe2, 0x94, 0xdd, 0x9a, 0x90},
+        {0x3a, 0x8a, 0x69, 0x75, 0x55, 0xca, 0x20, 0x2c,
+         0x0e, 0xb9, 0x11, 0xc8, 0x56, 0xa0, 0x2b, 0x7c,
+         0xfe, 0x0c, 0x18, 0x85, 0xe5, 0x25, 0x2f, 0xe3,
+         0x14, 0xcd, 0xa4, 0x89, 0xbe, 0xf9, 0xf6, 0x76},
+        false,
+        false,
+    },
+};
 
 const char *BaseName(const char *path) {
     if (path == nullptr) {
@@ -338,12 +408,43 @@ const HdrEngineOps &PlatformHdrEngineOps() {
     return kPlatformOps;
 }
 
-const HdrQualificationRecord *QualifiedHdrRecords() {
-    return &kEmptyRecord;
+HdrDeviceVariant ReadHdrDeviceVariant() {
+    if (kPlatformOps.read_device_variant == nullptr) {
+        return HdrDeviceVariant::Unknown;
+    }
+    return kPlatformOps.read_device_variant(nullptr);
 }
 
-size_t QualifiedHdrRecordCount() {
-    return 0;
+bool IsQualifiedHdrRecord(const HdrQualificationRecord &record,
+                          HdrDeviceVariant runtime_variant) {
+    if (runtime_variant == HdrDeviceVariant::Unknown ||
+        record.variant != runtime_variant) {
+        return false;
+    }
+    if (!record.wrapperCompletionProven || !record.outputValidated) {
+        return false;
+    }
+    if (record.cameraId > 1 || record.facing != record.cameraId) {
+        return false;
+    }
+    const uint32_t expected_route = record.cameraId == 0
+            ? kRouteRearArcSoft : kRouteFrontVisidon;
+    if (record.route != expected_route) {
+        return false;
+    }
+    const char *expected_sensor = record.cameraId == 0 ? "imx398" : "imx371";
+    if (memcmp(record.sensorName, expected_sensor, 6) != 0) {
+        return false;
+    }
+    return record.width == kMaxHdrWidth && record.height == kMaxHdrHeight;
+}
+
+const HdrQualificationRecord *HdrCandidateRecords() {
+    return kCandidateRecords;
+}
+
+size_t HdrCandidateRecordCount() {
+    return sizeof(kCandidateRecords) / sizeof(kCandidateRecords[0]);
 }
 
 void HdrEngine::Init(const HdrEngineOps &ops, void *ctx,
@@ -433,11 +534,16 @@ const HdrQualificationRecord *HdrEngine::FindRecord(const HdrJob &job) const {
     if (records_ == nullptr) {
         return nullptr;
     }
+    const HdrDeviceVariant runtime_variant =
+            ops_.read_device_variant == nullptr
+            ? HdrDeviceVariant::Unknown
+            : ops_.read_device_variant(ctx_);
     const uint32_t route = job.cameraId == 0 ? kRouteRearArcSoft
                                               : kRouteFrontVisidon;
     for (size_t i = 0; i < record_count_; ++i) {
         const HdrQualificationRecord &record = records_[i];
-        if (record.route == route &&
+        if (IsQualifiedHdrRecord(record, runtime_variant) &&
+            record.route == route &&
             record.cameraId == job.cameraId &&
             record.facing == job.facing &&
             record.width == job.width &&

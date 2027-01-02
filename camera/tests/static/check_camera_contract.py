@@ -931,6 +931,9 @@ def main() -> int:
             if path == (
                 root / "hardware/oneplus/camera/client/src/org/lineageos/"
                 "opcamera/client/ProcessingSessionClient.kt"
+            ) or path == (
+                root / "hardware/oneplus/camera/client/src/org/lineageos/"
+                "opcamera/client/HdrCapabilityClient.kt"
             ):
                 service_text = text.replace(
                     '"$PACKAGE.OpCameraProcessingService"', '""', 1

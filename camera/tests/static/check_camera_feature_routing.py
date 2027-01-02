@@ -17,7 +17,7 @@ EXISTING_CHECKER = (
     "hardware/oneplus/camera/tests/static/check_camera_contract.py"
 )
 EXISTING_CHECKER_SHA256 = (
-    "3a97e75eca2b5fccbf38132864c99b340f0b3fea74c7b24978fc60bbf3727560"
+    "c3fa8560b22ffae2a475cb85321842aee0a3fa957c711779f8b44e6de1cb9d84"
 )
 ENGINE_SHA256 = (
     "548be5158da83eef0de6deddab7fefc7a5ae4fca158a423a515de959d4aedadf"

@@ -274,6 +274,56 @@ def check_aperture_readiness(root: Path, failures: list[str]) -> None:
                     f"{capture.relative_to(root)} missing capture-only token "
                     f"{token}")
 
+    # Authorized integration points: processor capability query, request
+    # construction, submission, saving and the fail-closed processor link.
+    required_integration = {
+        "app/src/main/java/org/lineageos/aperture/utils/"
+        "VendorHdrCapabilityRepository.kt": ("HdrCapabilityClient", "query"),
+        "app/src/main/java/org/lineageos/aperture/utils/"
+        "HdrProcessingCoordinator.kt": ("ProcessingSessionClient", "awaitReleased"),
+        "app/src/main/java/org/lineageos/aperture/utils/HdrPhotoSaver.kt":
+            ("compressToJpeg", "ExifInterface"),
+        "app/src/main/java/org/lineageos/aperture/utils/HdrCaptureSupport.kt":
+            ("HdrCapturePolicy.plan", "openCamera"),
+    }
+    for relative, tokens in required_integration.items():
+        path = root / APERTURE_DIR / relative
+        if not path.is_file():
+            failures.append(f"{path.relative_to(root)} is missing")
+            continue
+        code = _read_code(path)
+        for token in tokens:
+            if token not in code:
+                failures.append(
+                    f"{path.relative_to(root)} missing integration token {token}")
+
+    bp = root / APERTURE_DIR / "app/Android.bp"
+    if bp.is_file() and "opcamera-processor-client" not in bp.read_text(
+            encoding="utf-8", errors="replace"):
+        failures.append(
+            f"{bp.relative_to(root)} missing opcamera-processor-client dependency")
+
+    processor_variant = {
+        PROCESSOR_DIR + "/jni/opcamera_hdr_engine.h":
+            ("HdrDeviceVariant", "IsQualifiedHdrRecord",
+             "HdrCandidateRecords", "read_device_variant"),
+        PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp":
+            ("ro.vendor.oneplus.variant", "ro.vendor.oneplus.variant_status",
+             "strcmp(status, \"ok\")", "HdrDeviceVariant::Dumpling",
+             "HdrDeviceVariant::Cheeseburger", "IsQualifiedHdrRecord"),
+    }
+    for relative, tokens in processor_variant.items():
+        path = root / relative
+        if not path.is_file():
+            failures.append(f"{path.relative_to(root)} is missing")
+            continue
+        code = _read_code(path)
+        for token in tokens:
+            if token not in code:
+                failures.append(
+                    f"{path.relative_to(root)} missing device-variant token "
+                    f"{token}")
+
 
 def check_processor_vendor_symbols(root: Path, failures: list[str]) -> None:
     base = root / PROCESSOR_DIR
@@ -396,6 +446,54 @@ def _clean_fixture(root: Path) -> None:
     _write(root, APERTURE_REQUIRED_FILES[8], "<layout />\n")
     _write(
         root,
+        APERTURE_DIR + "/app/Android.bp",
+        'static_libs: ["opcamera-processor-client"],\n',
+    )
+    _write(
+        root,
+        APERTURE_DIR + "/app/src/main/java/org/lineageos/aperture/utils/"
+        "VendorHdrCapabilityRepository.kt",
+        'val a = "HdrCapabilityClient"; val b = "query"\n',
+    )
+    _write(
+        root,
+        APERTURE_DIR + "/app/src/main/java/org/lineageos/aperture/utils/"
+        "HdrProcessingCoordinator.kt",
+        'val a = "ProcessingSessionClient"; val b = "awaitReleased"\n',
+    )
+    _write(
+        root,
+        APERTURE_DIR + "/app/src/main/java/org/lineageos/aperture/utils/"
+        "HdrPhotoSaver.kt",
+        'val a = "compressToJpeg"; val b = "ExifInterface"\n',
+    )
+    _write(
+        root,
+        APERTURE_DIR + "/app/src/main/java/org/lineageos/aperture/utils/"
+        "HdrCaptureSupport.kt",
+        'val a = "HdrCapturePolicy.plan"; val b = "openCamera"\n',
+    )
+    _write(
+        root,
+        PROCESSOR_DIR + "/jni/opcamera_hdr_engine.h",
+        "enum class HdrDeviceVariant { Unknown, Dumpling, Cheeseburger };\n"
+        "struct HdrQualificationRecord { HdrDeviceVariant variant; };\n"
+        "struct HdrEngineOps { HdrDeviceVariant (*read_device_variant)(void*); };\n"
+        "bool IsQualifiedHdrRecord(const HdrQualificationRecord&, HdrDeviceVariant);\n"
+        "const HdrQualificationRecord* HdrCandidateRecords();\n",
+    )
+    _write(
+        root,
+        PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp",
+        'const char* a = "ro.vendor.oneplus.variant";\n'
+        'const char* b = "ro.vendor.oneplus.variant_status";\n'
+        'bool ok() { return strcmp(status, "ok") == 0; }\n'
+        'const char* c = "HdrDeviceVariant::Dumpling";\n'
+        'const char* d = "HdrDeviceVariant::Cheeseburger";\n'
+        'const char* e = "IsQualifiedHdrRecord";\n',
+    )
+    _write(
+        root,
         PROCESSOR_DIR + "/jni/opcamera_loader.cpp",
         'const char* a = "init_op_hdr_module";\n'
         'const char* b = "do_hdr";\n'
@@ -512,7 +610,25 @@ def run_self_test(verbose: bool = True) -> bool:
     case("rejects fusion wording in HDR strings", add_fusion_string)
     case("rejects non-allowlisted processor symbol", add_unknown_processor_symbol)
     case("rejects own processor processing math", add_processor_math)
+    def remove_variant_check(root: Path) -> None:
+        path = root / (PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp")
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                'ro.vendor.oneplus.variant_status', 'other.property'),
+            encoding="utf-8",
+        )
+
+    def remove_processor_client(root: Path) -> None:
+        path = root / (APERTURE_DIR + "/app/Android.bp")
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                'opcamera-processor-client', 'other-client'),
+            encoding="utf-8",
+        )
+
     case("rejects missing dispatcher vendor symbol", remove_dispatcher_symbol)
+    case("rejects missing variant status check", remove_variant_check)
+    case("rejects missing processor client link", remove_processor_client)
     case("rejects non-fail-closed engine without vendor call",
          non_fail_closed_engine)
     case("rejects missing production engine", remove_engine)

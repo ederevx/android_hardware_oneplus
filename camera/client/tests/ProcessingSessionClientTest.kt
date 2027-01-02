@@ -198,6 +198,9 @@ private class FakeSessionFactory(
             createReturned?.countDown()
         }
     }
+
+    override fun getHdrCapabilities(): Array<org.lineageos.opcamera.processing.HdrCapability>? =
+        emptyArray()
 }
 
 private class FakeSession(
