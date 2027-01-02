@@ -373,6 +373,24 @@ int Run() {
         engine.Close();
     }
     {
+        if (ClassifyHdrDeviceVariant("17801", "dumpling", "ok") !=
+            HdrDeviceVariant::Dumpling ||
+            ClassifyHdrDeviceVariant("17801", "", "") !=
+            HdrDeviceVariant::Dumpling ||
+            ClassifyHdrDeviceVariant("16859", "cheeseburger", "ok") !=
+            HdrDeviceVariant::Cheeseburger ||
+            ClassifyHdrDeviceVariant("17801", "cheeseburger", "ok") !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant("17801", "dumpling", "partial:dumpling") !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant("", "dumpling", "ok") !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant("99999", "dumpling", "ok") !=
+            HdrDeviceVariant::Unknown) {
+            failures += Fail("projectNameVariantClassification");
+        }
+    }
+    {
         FakeState variant_state;
         variant_state.out_ptr = output;
         variant_state.variant = HdrDeviceVariant::Cheeseburger;

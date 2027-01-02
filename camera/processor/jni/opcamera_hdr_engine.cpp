@@ -318,23 +318,16 @@ bool PlatformDebugPropsClear(void *) {
 
 HdrDeviceVariant PlatformReadDeviceVariant(void *) {
 #ifdef __ANDROID__
+    char project_name[PROP_VALUE_MAX] = {};
     char variant[PROP_VALUE_MAX] = {};
     char status[PROP_VALUE_MAX] = {};
-    if (__system_property_get("ro.vendor.oneplus.variant", variant) <= 0 ||
-        __system_property_get("ro.vendor.oneplus.variant_status", status) <= 0) {
-        return HdrDeviceVariant::Unknown;
-    }
-    if (strcmp(status, "ok") != 0) {
-        return HdrDeviceVariant::Unknown;
-    }
-    if (strcmp(variant, "dumpling") == 0) {
-        return HdrDeviceVariant::Dumpling;
-    }
-    if (strcmp(variant, "cheeseburger") == 0) {
-        return HdrDeviceVariant::Cheeseburger;
-    }
-#endif
+    __system_property_get("ro.boot.project_name", project_name);
+    __system_property_get("ro.vendor.oneplus.variant", variant);
+    __system_property_get("ro.vendor.oneplus.variant_status", status);
+    return ClassifyHdrDeviceVariant(project_name, variant, status);
+#else
     return HdrDeviceVariant::Unknown;
+#endif
 }
 
 const HdrEngineOps kPlatformOps = {
@@ -415,10 +408,38 @@ HdrDeviceVariant ReadHdrDeviceVariant() {
     return kPlatformOps.read_device_variant(nullptr);
 }
 
+HdrDeviceVariant ClassifyHdrDeviceVariant(const char *project_name,
+                                          const char *variant,
+                                          const char *status) {
+    if (project_name == nullptr) {
+        return HdrDeviceVariant::Unknown;
+    }
+    HdrDeviceVariant expected = HdrDeviceVariant::Unknown;
+    const char *expected_name = nullptr;
+    if (strcmp(project_name, "17801") == 0) {
+        expected = HdrDeviceVariant::Dumpling;
+        expected_name = "dumpling";
+    } else if (strcmp(project_name, "16859") == 0) {
+        expected = HdrDeviceVariant::Cheeseburger;
+        expected_name = "cheeseburger";
+    } else {
+        return HdrDeviceVariant::Unknown;
+    }
+    if (variant != nullptr && variant[0] != '\0' &&
+        strcmp(variant, expected_name) != 0) {
+        return HdrDeviceVariant::Unknown;
+    }
+    if (status != nullptr && status[0] != '\0' &&
+        strcmp(status, "ok") != 0) {
+        return HdrDeviceVariant::Unknown;
+    }
+    return expected;
+}
+
 bool IsQualifiedHdrRecord(const HdrQualificationRecord &record,
                           HdrDeviceVariant runtime_variant) {
-    if (runtime_variant == HdrDeviceVariant::Unknown ||
-        record.variant != runtime_variant) {
+    if (runtime_variant != HdrDeviceVariant::Dumpling ||
+        record.variant != HdrDeviceVariant::Dumpling) {
         return false;
     }
     if (!record.wrapperCompletionProven || !record.outputValidated) {

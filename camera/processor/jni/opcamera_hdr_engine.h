@@ -105,6 +105,9 @@ struct HdrEngineOps {
 
 const HdrEngineOps &PlatformHdrEngineOps();
 HdrDeviceVariant ReadHdrDeviceVariant();
+HdrDeviceVariant ClassifyHdrDeviceVariant(const char *project_name,
+                                          const char *variant,
+                                          const char *status);
 bool IsQualifiedHdrRecord(const HdrQualificationRecord &record,
                           HdrDeviceVariant runtime_variant);
 const HdrQualificationRecord *HdrCandidateRecords();
