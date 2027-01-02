@@ -677,23 +677,18 @@ Result VisidonProbe::RunDefaults(abi::VdConfig32* config,
     if (!record.Allocate(sizeof(*config))) {
         return Result::ResourceFailure;
     }
-    constexpr uint32_t kSentinel = 0xa5a5a5a5u;
-    memset(record.data(), 0xa5, sizeof(*config));
-    symbols_.vd_defaults(static_cast<abi::VdConfig32*>(record.data()),
-                         width, height);
+    abi::VdConfig32* observed =
+            static_cast<abi::VdConfig32*>(record.data());
+    for (size_t i = 0; i < 15; ++i) {
+        observed->words[i] = VisidonDefaultsPolicy::kSentinel;
+    }
+    symbols_.vd_defaults(observed, width, height);
     const bool intact = record.Intact();
     memcpy(config, record.data(), sizeof(*config));
     if (!intact) {
         return Result::Corruption;
     }
-    uint32_t write_mask = 0;
-    for (size_t i = 0; i < 15; ++i) {
-        if (config->words[i] != kSentinel) {
-            write_mask |= 1u << i;
-        }
-    }
-    observation->write_mask = write_mask;
-    observation->unresolved_mask = (~write_mask) & 0x7fffu;
+    VisidonDefaultsPolicy::Observe(*config, observation);
     return VisidonDefaultsPolicy::Validate(
             *config, width, height, frame_count, *observation);
 }

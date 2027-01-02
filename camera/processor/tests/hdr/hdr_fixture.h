@@ -201,6 +201,7 @@ class CompletionPolicy final {
   public:
     static void RecordThreadBaseline(CompletionEvidence* evidence,
                                      bool restored);
+    static bool MayInspectBuffers(const CompletionEvidence& evidence);
     static Result Check(const CompletionEvidence& evidence);
 };
 
@@ -216,6 +217,7 @@ struct ResourceEvidence {
     ResourceState context_released = ResourceState::NotEvaluated;
     ResourceState gpu_handles_released = ResourceState::NotEvaluated;
     ResourceState per_job_buffers_released = ResourceState::NotEvaluated;
+    ResourceState runtime_sampling_passed = ResourceState::NotEvaluated;
 };
 
 class LifecyclePolicy final {
@@ -237,7 +239,10 @@ class VisidonDefaultsPolicy final {
   public:
     static constexpr uint32_t kExpectedWriteMask = 0x7fbfu;
     static constexpr uint32_t kExpectedUnresolvedMask = 0x0040u;
+    static constexpr uint32_t kSentinel = 0xa5a5a5a5u;
 
+    static void Observe(const abi::VdConfig32& config,
+                        VisidonDefaultsObservation* observation);
     static Result Validate(const abi::VdConfig32& config,
                            uint32_t width,
                            uint32_t height,
@@ -325,6 +330,7 @@ class SyntheticFrames final {
 
     Result Allocate(const Geometry& geometry);
     Result Prepare(uint32_t seed);
+    Result PerturbExposure(uint32_t seed);
     Result CheckGuards() const;
     Result ObserveOutput(OutputObservation* observation) const;
     Result ValidateOutput(OutputObservation* observation) const;

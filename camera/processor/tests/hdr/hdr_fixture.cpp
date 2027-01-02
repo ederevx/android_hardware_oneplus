@@ -663,6 +663,11 @@ void CompletionPolicy::RecordThreadBaseline(CompletionEvidence* evidence,
     evidence->thread_baseline_restored = restored;
 }
 
+bool CompletionPolicy::MayInspectBuffers(const CompletionEvidence& evidence) {
+    return evidence.call_returned && evidence.worker_quiescent &&
+           evidence.ownership_released;
+}
+
 Result CompletionPolicy::Check(const CompletionEvidence& evidence) {
     if (!evidence.call_returned || !evidence.processing_succeeded ||
         !evidence.worker_quiescent || !evidence.ownership_released) {
@@ -689,15 +694,13 @@ Result LifecyclePolicy::FinalResult(const ResourceEvidence& resources,
                                     bool completion_ok,
                                     uint32_t completed_jobs,
                                     uint32_t expected_jobs) {
-    if (!completion_ok || completed_jobs != expected_jobs) {
-        return Result::EvidenceMissing;
-    }
     const ResourceState states[] = {
         resources.loader_balanced,
         resources.module_released,
         resources.context_released,
         resources.gpu_handles_released,
         resources.per_job_buffers_released,
+        resources.runtime_sampling_passed,
     };
     bool unevaluated = false;
     bool failed = false;
@@ -711,10 +714,26 @@ Result LifecyclePolicy::FinalResult(const ResourceEvidence& resources,
     if (failed) {
         return Result::ResourceFailure;
     }
-    if (unevaluated) {
+    if (!completion_ok || completed_jobs != expected_jobs || unevaluated) {
         return Result::EvidenceMissing;
     }
     return Result::Pass;
+}
+
+void VisidonDefaultsPolicy::Observe(
+        const abi::VdConfig32& config,
+        VisidonDefaultsObservation* observation) {
+    if (observation == nullptr) {
+        return;
+    }
+    uint32_t write_mask = 0;
+    for (size_t i = 0; i < 15; ++i) {
+        if (config.words[i] != kSentinel) {
+            write_mask |= 1u << i;
+        }
+    }
+    observation->write_mask = write_mask;
+    observation->unresolved_mask = (~write_mask) & 0x7fffu;
 }
 
 Result VisidonDefaultsPolicy::Validate(
@@ -936,6 +955,23 @@ Result SyntheticFrames::Prepare(uint32_t seed) {
                                 geometry_.frameBytes);
     seed_ = seed;
     prepared_ = true;
+    return CheckGuards();
+}
+
+Result SyntheticFrames::PerturbExposure(uint32_t seed) {
+    if (!allocated_ || !prepared_) {
+        return Result::ResourceFailure;
+    }
+    for (size_t i = 0; i < abi::kFrameCount; ++i) {
+        if (i == 1) {
+            continue;
+        }
+        FillFrame(buffers_[i].data, geometry_,
+                  static_cast<uint32_t>(i), seed);
+        input_checksums_[i] = Checksum(buffers_[i].data,
+                                       geometry_.frameBytes);
+    }
+    seed_ = seed;
     return CheckGuards();
 }
 

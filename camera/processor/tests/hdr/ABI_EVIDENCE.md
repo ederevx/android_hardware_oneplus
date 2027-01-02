@@ -92,6 +92,10 @@ Disassembly of `hdr_vendor.o` (`llvm-objdump -d`) confirms:
   thread count into `worker_quiescent` or `ownership_released`. Those bits
   remain false until independent release-semantics evidence exists, so
   `wrapper` and `lifecycle` stop at `evidence_missing` before any reuse.
+  `CompletionPolicy::MayInspectBuffers` additionally gates every output and
+  guard inspection on `call_returned && worker_quiescent &&
+  ownership_released`, keeping inspection separate from
+  `processing_succeeded`.
 - `SyntheticFrames::ObserveOutput` measures changed-byte density over both Y
   and chroma planes, expected VU pair coverage, per-Y-tile coverage, and
   differences against each complete input frame. Structural validation can

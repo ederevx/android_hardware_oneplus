@@ -986,7 +986,7 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
             CompletionPolicy::RecordThreadBaseline(
                     &evidence, quiescent == Result::Pass);
         }
-        if (!evidence.thread_baseline_restored) {
+        if (!CompletionPolicy::MayInspectBuffers(evidence)) {
             char missing[1200] = {};
             snprintf(missing, sizeof(missing),
                      "\"calibration_path\":\"%s\",\"context\":\"%s\","
@@ -1209,9 +1209,18 @@ Result RunArcProcess(const Options& options) {
     return result;
 }
 
-Result RunVdDefaults(const Options& options) {
+Result RunVdDefaults(const Options& options,
+                     const abi::RequestV1& request) {
+    Geometry geometry = {};
+    Result result = RequestValidator::Validate(
+            request, options.route, &geometry);
+    if (result != Result::Pass) {
+        PrintRecord(options, "\"stage\":\"vd_defaults_preflight\"",
+                    result, 0);
+        return result;
+    }
     const EnvironmentPreflight env = ReadEnvironment();
-    Result result = CheckEnvironment(options, env, true, true);
+    result = CheckEnvironment(options, env, true, true);
     if (result == Result::Pass && options.route != Route::FrontVisidon) {
         result = Result::UnknownAbi;
     }
@@ -1225,7 +1234,7 @@ Result RunVdDefaults(const Options& options) {
     if (result == Result::Pass) {
         VisidonProbe probe(libraries.Symbols());
         const bool invoked = libraries.Symbols().vd_defaults != nullptr;
-        result = probe.RunDefaults(&config, options.width, options.height,
+        result = probe.RunDefaults(&config, request.width, request.height,
                                    abi::kFrameCount, &defaults);
         calls = invoked ? 1 : 0;
     }
@@ -1294,21 +1303,46 @@ const char* ResourceStateName(ResourceState state) {
     return "not_evaluated";
 }
 
+const char* FormatResourceFields(const ResourceEvidence& resources,
+                                 char* output,
+                                 size_t capacity) {
+    if (output == nullptr || capacity == 0) {
+        return "";
+    }
+    snprintf(output, capacity,
+             "\"resource_fields\":{\"loader_balanced\":\"%s\","
+             "\"module_released\":\"%s\",\"context_released\":\"%s\","
+             "\"gpu_handles_released\":\"%s\","
+             "\"per_job_buffers_released\":\"%s\","
+             "\"runtime_sampling_passed\":\"%s\"}",
+             ResourceStateName(resources.loader_balanced),
+             ResourceStateName(resources.module_released),
+             ResourceStateName(resources.context_released),
+             ResourceStateName(resources.gpu_handles_released),
+             ResourceStateName(resources.per_job_buffers_released),
+             ResourceStateName(resources.runtime_sampling_passed));
+    return output;
+}
+
 void PrintLifecycleStopAndExit(const Options& options,
                                const char* path,
                                const char* context,
                                uint32_t iteration,
                                uint32_t completed_jobs,
                                uint32_t succeeded_jobs,
+                               uint32_t vendor_calls,
                                const CompletionEvidence& evidence,
                                const LoaderLedger& ledger,
                                Result stop_result) {
-    char detail[1200] = {};
+    ResourceEvidence resources = {};
+    char fields[256] = {};
+    FormatResourceFields(resources, fields, sizeof(fields));
+    char detail[1600] = {};
     snprintf(detail, sizeof(detail),
              "\"calibration_path\":\"%s\",\"context\":\"%s\","
              "\"iteration\":%u,\"completed_jobs\":%u,"
              "\"succeeded_jobs\":%u,\"resource_evaluated\":false,"
-             "\"resource_result\":\"not_evaluated\","
+             "\"resource_result\":\"not_evaluated\",%s,"
              "\"completion_evidence\":false,"
              "\"completion\":{\"call_returned\":%s,"
              "\"processing_succeeded\":%s,\"worker_quiescent\":%s,"
@@ -1320,7 +1354,7 @@ void PrintLifecycleStopAndExit(const Options& options,
              "\"vendor_internal_loader_refs\":\"not_observed\"",
              path, context, static_cast<unsigned>(iteration),
              static_cast<unsigned>(completed_jobs),
-             static_cast<unsigned>(succeeded_jobs),
+             static_cast<unsigned>(succeeded_jobs), fields,
              evidence.call_returned ? "true" : "false",
              evidence.processing_succeeded ? "true" : "false",
              evidence.worker_quiescent ? "true" : "false",
@@ -1329,7 +1363,7 @@ void PrintLifecycleStopAndExit(const Options& options,
              static_cast<unsigned>(ledger.opened()),
              static_cast<unsigned>(ledger.closed()),
              static_cast<int>(ledger.outstanding()));
-    PrintRecord(options, detail, stop_result, 0);
+    PrintRecord(options, detail, stop_result, vendor_calls);
     fflush(stdout);
     _exit(ExitFor(stop_result));
 }
@@ -1358,13 +1392,16 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
         result = CheckEnvironment(options, env, true, true);
     }
     if (result != Result::Pass) {
-        char detail[512] = {};
+        ResourceEvidence resources = {};
+        char fields[256] = {};
+        FormatResourceFields(resources, fields, sizeof(fields));
+        char detail[900] = {};
         snprintf(detail, sizeof(detail),
                  "\"calibration_path\":\"%s\",\"context\":\"%s\","
                  "\"props_ok\":%s,\"resource_evaluated\":false,"
-                 "\"resource_result\":\"not_evaluated\"",
+                 "\"resource_result\":\"not_evaluated\",%s",
                  path, env.state.context,
-                 env.state.props_disabled ? "true" : "false");
+                 env.state.props_disabled ? "true" : "false", fields);
         PrintRecord(options, detail, result, 0);
         return result;
     }
@@ -1415,6 +1452,8 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
     WrapperProbe probe(libraries.Symbols());
     bool guards_intact = true;
     CompletionEvidence evidence = {};
+    CompletionEvidence completion_evidence = {};
+    bool completion_ok = false;
     OutputObservation observation = {};
     if (result == Result::Pass) {
         result = CollectResources(&baseline);
@@ -1439,7 +1478,8 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
         ReportProgress(kProgressJobAfterCall, 0, 1);
         if (!invoked) {
             PrintLifecycleStopAndExit(options, path, env.state.context, 0,
-                                      0, 0, evidence, libraries.Ledger(),
+                                      0, 0, calls, evidence,
+                                      libraries.Ledger(),
                                       Result::SymbolMismatch);
         }
         uint32_t final_threads = 0;
@@ -1447,9 +1487,10 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                 baseline.threads, 2000, &final_threads);
         CompletionPolicy::RecordThreadBaseline(
                 &evidence, quiescent == Result::Pass);
-        if (!evidence.thread_baseline_restored) {
+        if (!CompletionPolicy::MayInspectBuffers(evidence)) {
             PrintLifecycleStopAndExit(options, path, env.state.context, 0,
-                                      0, 0, evidence, libraries.Ledger(),
+                                      0, 0, calls, evidence,
+                                      libraries.Ledger(),
                                       Result::EvidenceMissing);
         }
         ReportProgress(kProgressJobEnd, 0, 1);
@@ -1473,12 +1514,15 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
         if (result != Result::Pass || completion != Result::Pass ||
             !may_reuse) {
             PrintLifecycleStopAndExit(
-                    options, path, env.state.context, 0, 0, 0, evidence,
-                    libraries.Ledger(),
+                    options, path, env.state.context, 0, 0, 0, calls,
+                    evidence, libraries.Ledger(),
                     result != Result::Pass ? result :
                     (completion != Result::Pass ? completion :
                      Result::EvidenceMissing));
         }
+        completion_evidence = evidence;
+        completion_ok = CompletionPolicy::Check(completion_evidence) ==
+                        Result::Pass;
     }
     if (result == Result::Pass) {
         result = CollectResources(&warmup);
@@ -1508,19 +1552,21 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
             if (!invoked) {
                 PrintLifecycleStopAndExit(
                         options, path, env.state.context, iteration,
-                        succeeded_jobs, succeeded_jobs, iteration_evidence,
-                        libraries.Ledger(), Result::SymbolMismatch);
+                        succeeded_jobs, succeeded_jobs, calls,
+                        iteration_evidence, libraries.Ledger(),
+                        Result::SymbolMismatch);
             }
             uint32_t final_threads = 0;
             const Result quiescent = WaitForThreadBaseline(
                     baseline.threads, 2000, &final_threads);
             CompletionPolicy::RecordThreadBaseline(
                     &iteration_evidence, quiescent == Result::Pass);
-            if (!iteration_evidence.thread_baseline_restored) {
+            if (!CompletionPolicy::MayInspectBuffers(iteration_evidence)) {
                 PrintLifecycleStopAndExit(
                         options, path, env.state.context, iteration,
-                        succeeded_jobs, succeeded_jobs, iteration_evidence,
-                        libraries.Ledger(), Result::EvidenceMissing);
+                        succeeded_jobs, succeeded_jobs, calls,
+                        iteration_evidence, libraries.Ledger(),
+                        Result::EvidenceMissing);
             }
             ReportProgress(kProgressJobEnd, iteration, 1);
             result = frames.ValidateOutput(&observation);
@@ -1544,12 +1590,16 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                 !may_reuse) {
                 PrintLifecycleStopAndExit(
                         options, path, env.state.context, iteration,
-                        succeeded_jobs, succeeded_jobs, iteration_evidence,
-                        libraries.Ledger(),
+                        succeeded_jobs, succeeded_jobs, calls,
+                        iteration_evidence, libraries.Ledger(),
                         result != Result::Pass ? result :
                         (completion != Result::Pass ? completion :
                          Result::EvidenceMissing));
             }
+            completion_evidence = iteration_evidence;
+            completion_ok =
+                    CompletionPolicy::Check(completion_evidence) ==
+                    Result::Pass;
         }
         if (result == Result::Pass) {
             result = CollectResources(&samples[sample_count]);
@@ -1587,25 +1637,22 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                 baseline, &warmup, samples, sample_count, 100, &drift);
         resource_evaluated = true;
         resource_result = accepted;
-        resources.loader_balanced = libraries.Ledger().Balanced() ?
+        // The fixture retains its invocation-lifetime loader handle here and
+        // does not prove vendor buffer release; keep those fields
+        // NotEvaluated instead of collapsing them into acceptance.
+        resources.runtime_sampling_passed = accepted == Result::Pass ?
                 ResourceState::Pass : ResourceState::Fail;
-        resources.per_job_buffers_released = accepted == Result::Pass ?
-                ResourceState::Pass : ResourceState::Fail;
-        // Module/context release and GPU/EGL handle release are not measured
-        // by this fixture; keep them NotEvaluated so final acceptance fails
-        // closed instead of collapsing into a single boolean.
         result = LifecyclePolicy::FinalResult(
-                resources, true, succeeded_jobs, 100);
+                resources, completion_ok, succeeded_jobs, 100);
     }
-    char detail[1600] = {};
+    char fields[256] = {};
+    FormatResourceFields(resources, fields, sizeof(fields));
+    char detail[1800] = {};
     snprintf(detail, sizeof(detail),
              "\"calibration_path\":\"%s\",\"context\":\"%s\","
              "\"samples\":%zu,\"completed_jobs\":%u,\"rss_drift\":%lld,"
              "\"resource_evaluated\":%s,\"resource_result\":\"%s\","
-             "\"resource_fields\":{\"loader_balanced\":\"%s\","
-             "\"module_released\":\"%s\",\"context_released\":\"%s\","
-             "\"gpu_handles_released\":\"%s\","
-             "\"per_job_buffers_released\":\"%s\"},"
+             "%s,"
              "\"completion_evidence\":%s,\"guards_intact\":%s,"
              "\"fixture_loader_opened\":%u,\"fixture_loader_closed\":%u,"
              "\"fixture_loader_outstanding\":%d,"
@@ -1616,12 +1663,8 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
              resource_evaluated ? "true" : "false",
              resource_evaluated ? ResultName(resource_result) :
                                   "not_evaluated",
-             ResourceStateName(resources.loader_balanced),
-             ResourceStateName(resources.module_released),
-             ResourceStateName(resources.context_released),
-             ResourceStateName(resources.gpu_handles_released),
-             ResourceStateName(resources.per_job_buffers_released),
-             result == Result::Pass ? "true" : "false",
+             fields,
+             completion_ok ? "true" : "false",
              guards_intact ? "true" : "false",
              static_cast<unsigned>(libraries.Ledger().opened()),
              static_cast<unsigned>(libraries.Ledger().closed()),
@@ -1654,7 +1697,7 @@ Result RunCase(const Options& options, const abi::RequestV1& request) {
         return RunArcProcess(options);
     }
     if (strcmp(options.case_name, "vd-defaults") == 0) {
-        return RunVdDefaults(options);
+        return RunVdDefaults(options, request);
     }
     if (strcmp(options.case_name, "vd-process") == 0) {
         return RunVdProcess(options, request);

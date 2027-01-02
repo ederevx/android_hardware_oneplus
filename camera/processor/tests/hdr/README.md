@@ -108,22 +108,29 @@ Current capability gates (fail-closed):
   `hdrApiProcess(engine, &count, &image0, &result_ptr)` with a vendor-allocated
   result freed by `MMemFree`; direct processing remains blocked until the
   `hdrApiInit` third argument and result ownership are complete.
-- `vd-defaults` calls the disassembled
+- `vd-defaults` runs the common `RequestValidator` preflight before any
+  environment, loader or vendor call, then calls the disassembled
   `VDHDRGetDefaultParams(&config0x3c, width, height)` shape through a guarded
   sentinel-prefilled record after opening the front route library. It reports
   the observed write mask (`0x7fbf`), unresolved mask (`0x0040`), and validates
   width/height/frame-count against the requested dimensions and
-  `abi::kFrameCount`. `vd-process` still returns `unknown_abi` before loading
+  `abi::kFrameCount`; mask extraction is shared through
+  `VisidonDefaultsPolicy::Observe`. A sentinel value written explicitly would
+  be indistinguishable from an unwritten word, but the pinned candidate
+  values are known. `vd-process` still returns `unknown_abi` before loading
   until the direct Visidon stage success semantics (including the observed
   `VDHDR_Process=2` return) are qualified.
 - `wrapper` and `lifecycle` record thread-count restoration as diagnostic
   telemetry only; it never establishes worker quiescence or ownership release.
-  Output validation checks Y/chroma coverage, expected VU pairs, per-tile Y
-  coverage, and differences from every input frame, but structural acceptance
-  never sets `processing_succeeded`. Completion remains `evidence_missing`
-  until independent release and processing-stage evidence exists. Rear wrapper
-  jobs set the `ArcMessage` type byte (`job+0x1c4`) to 2 so the ArcSoft path is
-  exercised instead of Fotonation's type 0 path.
+  `CompletionPolicy::MayInspectBuffers` requires `call_returned`,
+  `worker_quiescent`, and `ownership_released`, and every path exits
+  `evidence_missing` before `ValidateOutput` or any guard scan until that gate
+  opens. Once open, output validation checks Y/chroma coverage, expected VU
+  pairs, per-tile Y coverage, and differences from every input frame, but
+  structural acceptance never sets `processing_succeeded`. Completion remains
+  `evidence_missing` until independent release and processing-stage evidence
+  exists. Rear wrapper jobs set the `ArcMessage` type byte (`job+0x1c4`) to 2
+  so the ArcSoft path is exercised instead of Fotonation's type 0 path.
 - `arc-detect` is a candidate direct probe using guarded image/count/shot
   records, the prepared reference frame (never the output poison), and the
   observed `-3, 3, 1` argument sequence; it is gated by the approved context,
@@ -138,13 +145,18 @@ Current capability gates (fail-closed):
   A void wrapper return does not establish processing success, worker
   quiescence, or ownership release. Immediately after the call, before any
   buffer inspection, reuse or descriptor rewrite, the child stops and exits 9
-  `evidence_missing` when completion is not established. Lifecycle emits
-  `completed_jobs`, per-resource states (`loader_balanced`,
-  `module_released`, `context_released`, `gpu_handles_released`,
-  `per_job_buffers_released`), `resource_evaluated:false` and
-  `resource_result:"not_evaluated"` in that state; only proven completion
-  unlocks output validation and the next iteration. Fixture loader accounting
-  is separate from unobserved vendor-internal `dlopen` references.
+  `evidence_missing` when completion is not established. Lifecycle emits the
+  actual `vendor_calls`, `completed_jobs`, per-resource states
+  (`loader_balanced`, `module_released`, `context_released`,
+  `gpu_handles_released`, `per_job_buffers_released`,
+  `runtime_sampling_passed`), `resource_evaluated:false` and
+  `resource_result:"not_evaluated"` in that state; only proven completion and
+  ownership release unlock output validation and the next iteration. The
+  final resource evaluation keeps fixture-owned loader balance and vendor
+  per-job buffer release `not_evaluated` while the fixture handle remains open
+  and release is unproven, and reports `runtime_sampling_passed` separately.
+  Fixture loader accounting is separate from unobserved vendor-internal
+  `dlopen` references.
 
 Detailed static ELF/disassembly and compiled-fixture ARM verification notes are in `ABI_EVIDENCE.md`.
 
@@ -197,7 +209,7 @@ Host test invocation is the locked Makefile at
 `hardware/oneplus/camera/processor/tests/Makefile`: from the ROM root run
 `make -C hardware/oneplus/camera/processor/tests test`, or from the
 `hardware/oneplus` repo root run `make -C camera/processor/tests test`. It
-builds and runs `hdr_fixture_test` (72 host cases) together with the other
+builds and runs `hdr_fixture_test` (76 host cases) together with the other
 fixture tests.
 
 ## Device matrix (Windows-side qualification)

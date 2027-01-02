@@ -786,11 +786,32 @@ bool UnchangedOutputUnderExposurePerturbationUnproven() {
     SyntheticFrames frames;
     CHECK(frames.Allocate(SmallGeometry()) == Result::Pass);
     CHECK(frames.Prepare(21) == Result::Pass);
-    memcpy(frames.OutputData(), frames.InputData(1), frames.FrameBytes());
-    OutputObservation observation = {};
-    CHECK(frames.ValidateOutput(&observation) == Result::OutputUnproven);
-    CHECK(observation.equals_input[1]);
-    CHECK(!observation.reference_copy_rejected);
+    uint8_t* candidate = static_cast<uint8_t*>(
+            malloc(frames.FrameBytes()));
+    CHECK(candidate != nullptr);
+    if (candidate == nullptr) {
+        return false;
+    }
+    memcpy(candidate, frames.InputData(0), frames.FrameBytes());
+    for (size_t i = 0; i < frames.FrameBytes(); ++i) {
+        candidate[i] ^= 0x5a;
+    }
+    memcpy(frames.OutputData(), candidate, frames.FrameBytes());
+    const uint32_t dark_before = frames.InputChecksum(0);
+    const uint32_t reference_before = frames.InputChecksum(1);
+    const uint32_t light_before = frames.InputChecksum(2);
+    OutputObservation first = {};
+    CHECK(frames.ValidateOutput(&first) == Result::OutputUnproven);
+    CHECK(!first.processing_stage_confirmed);
+    CHECK(frames.PerturbExposure(77) == Result::Pass);
+    CHECK(frames.InputChecksum(1) == reference_before);
+    CHECK(frames.InputChecksum(0) != dark_before);
+    CHECK(frames.InputChecksum(2) != light_before);
+    memcpy(frames.OutputData(), candidate, frames.FrameBytes());
+    OutputObservation second = {};
+    CHECK(frames.ValidateOutput(&second) == Result::OutputUnproven);
+    CHECK(!second.processing_stage_confirmed);
+    free(candidate);
     return true;
 }
 
@@ -1186,12 +1207,55 @@ bool MissingCompletionStopsBeforeReuse() {
     return true;
 }
 
+bool RestoredBaselineCannotAuthorizeBufferInspection() {
+    CompletionEvidence evidence = {};
+    evidence.call_returned = true;
+    evidence.processing_succeeded = true;
+    CompletionPolicy::RecordThreadBaseline(&evidence, true);
+    CHECK(evidence.thread_baseline_restored);
+    CHECK(!CompletionPolicy::MayInspectBuffers(evidence));
+    bool may_reuse = true;
+    CHECK(LifecyclePolicy::AfterJob(evidence, &may_reuse) ==
+          Result::EvidenceMissing);
+    CHECK(!may_reuse);
+    return true;
+}
+
+bool UnreleasedOwnershipStopsBeforeGuardInspection() {
+    CompletionEvidence evidence = {};
+    evidence.call_returned = true;
+    evidence.processing_succeeded = true;
+    evidence.worker_quiescent = true;
+    evidence.ownership_released = false;
+    CHECK(!CompletionPolicy::MayInspectBuffers(evidence));
+    return true;
+}
+
+bool ReleasedOwnershipAllowsStructuralInspection() {
+    CompletionEvidence evidence = {};
+    evidence.call_returned = true;
+    evidence.worker_quiescent = true;
+    evidence.ownership_released = true;
+    CHECK(CompletionPolicy::MayInspectBuffers(evidence));
+    evidence.call_returned = false;
+    CHECK(!CompletionPolicy::MayInspectBuffers(evidence));
+    return true;
+}
+
 bool MissingCompletionDoesNotEmitPass() {
     CompletionEvidence evidence = {};
     CHECK(CompletionPolicy::Check(evidence) == Result::EvidenceMissing);
     ResourceEvidence resources = {};
     CHECK(LifecyclePolicy::FinalResult(resources, false, 0, 100) ==
           Result::EvidenceMissing);
+    return true;
+}
+
+bool ResourceFailureObservableDespiteIncompleteCompletion() {
+    ResourceEvidence resources = {};
+    resources.loader_balanced = ResourceState::Fail;
+    CHECK(LifecyclePolicy::FinalResult(resources, false, 0, 100) ==
+          Result::ResourceFailure);
     return true;
 }
 
@@ -1211,7 +1275,7 @@ bool ThreadBaselineAloneCannotReleaseOwnership() {
     return true;
 }
 
-bool ReplacementThreadCannotProveQuiescence() {
+bool BaselineRestorationCannotSetQuiescence() {
     CompletionEvidence evidence = {};
     evidence.call_returned = true;
     evidence.processing_succeeded = true;
@@ -1239,16 +1303,40 @@ bool MissingReleaseEvidenceStopsLifecycleReuse() {
     return true;
 }
 
+void BuildSyntheticVdConfig(abi::VdConfig32* config,
+                            uint32_t width,
+                            uint32_t height,
+                            uint32_t frame_count) {
+    for (size_t i = 0; i < 15; ++i) {
+        config->words[i] = VisidonDefaultsPolicy::kSentinel;
+    }
+    config->words[0] = 8;
+    config->words[1] = width;
+    config->words[2] = height;
+    config->words[3] = 0;
+    config->words[4] = 0;
+    config->words[5] = frame_count;
+    // word[6] remains kSentinel (unresolved/unwritten).
+    config->words[7] = 1;
+    config->words[8] = 2;
+    config->words[9] = 1;
+    config->words[10] = 1;
+    config->words[11] = 5;
+    config->words[12] = 1;
+    config->words[13] = 2;
+    config->words[14] = 1;
+}
+
 bool VisidonDefaultsValidatesRequest() {
     abi::VdConfig32 config = {};
-    config.words[0] = 8;
-    config.words[1] = abi::kWidth;
-    config.words[2] = abi::kHeight;
-    config.words[5] = abi::kFrameCount;
+    BuildSyntheticVdConfig(&config, abi::kWidth, abi::kHeight,
+                           abi::kFrameCount);
     VisidonDefaultsObservation observation = {};
-    observation.write_mask = VisidonDefaultsPolicy::kExpectedWriteMask;
-    observation.unresolved_mask =
-            VisidonDefaultsPolicy::kExpectedUnresolvedMask;
+    VisidonDefaultsPolicy::Observe(config, &observation);
+    CHECK(observation.write_mask ==
+          VisidonDefaultsPolicy::kExpectedWriteMask);
+    CHECK(observation.unresolved_mask ==
+          VisidonDefaultsPolicy::kExpectedUnresolvedMask);
     CHECK(VisidonDefaultsPolicy::Validate(
                   config, abi::kWidth, abi::kHeight, abi::kFrameCount,
                   observation) == Result::Pass);
@@ -1271,20 +1359,19 @@ bool VisidonDefaultsValidatesRequest() {
 
 bool VisidonDefaultsRejectsIncompleteWrites() {
     abi::VdConfig32 config = {};
-    config.words[0] = 8;
-    config.words[1] = abi::kWidth;
-    config.words[2] = abi::kHeight;
-    config.words[5] = abi::kFrameCount;
+    BuildSyntheticVdConfig(&config, abi::kWidth, abi::kHeight,
+                           abi::kFrameCount);
+    config.words[11] = VisidonDefaultsPolicy::kSentinel;
     VisidonDefaultsObservation observation = {};
-    observation.write_mask = VisidonDefaultsPolicy::kExpectedWriteMask;
-    observation.unresolved_mask =
-            VisidonDefaultsPolicy::kExpectedUnresolvedMask;
-    observation.write_mask &= ~(1u << 11);
+    VisidonDefaultsPolicy::Observe(config, &observation);
+    CHECK((observation.write_mask & (1u << 11)) == 0);
     CHECK(VisidonDefaultsPolicy::Validate(
                   config, abi::kWidth, abi::kHeight, abi::kFrameCount,
                   observation) == Result::EvidenceMissing);
-    observation.write_mask = VisidonDefaultsPolicy::kExpectedWriteMask;
-    observation.unresolved_mask = 0;
+    config.words[11] = 5;
+    config.words[6] = 0;
+    VisidonDefaultsPolicy::Observe(config, &observation);
+    CHECK(observation.unresolved_mask == 0);
     CHECK(VisidonDefaultsPolicy::Validate(
                   config, abi::kWidth, abi::kHeight, abi::kFrameCount,
                   observation) == Result::EvidenceMissing);
@@ -1298,6 +1385,7 @@ bool UnevaluatedResourcesCannotPass() {
     resources.context_released = ResourceState::Pass;
     resources.gpu_handles_released = ResourceState::Pass;
     resources.per_job_buffers_released = ResourceState::Pass;
+    resources.runtime_sampling_passed = ResourceState::Pass;
     CHECK(LifecyclePolicy::FinalResult(resources, true, 100, 100) ==
           Result::Pass);
     CHECK(LifecyclePolicy::FinalResult(resources, false, 100, 100) ==
@@ -1317,6 +1405,7 @@ bool MixedResourceFailuresRemainObservable() {
     resources.context_released = ResourceState::Pass;
     resources.gpu_handles_released = ResourceState::Pass;
     resources.per_job_buffers_released = ResourceState::Pass;
+    resources.runtime_sampling_passed = ResourceState::Pass;
     resources.loader_balanced = ResourceState::Fail;
     CHECK(LifecyclePolicy::FinalResult(resources, true, 100, 100) ==
           Result::ResourceFailure);
@@ -1340,6 +1429,21 @@ bool MixedResourceFailuresRemainObservable() {
     resources.gpu_handles_released = ResourceState::NotEvaluated;
     CHECK(LifecyclePolicy::FinalResult(resources, true, 100, 100) ==
           Result::ResourceFailure);
+    resources.loader_balanced = ResourceState::Pass;
+    resources.gpu_handles_released = ResourceState::Pass;
+    resources.per_job_buffers_released = ResourceState::Pass;
+    resources.runtime_sampling_passed = ResourceState::Fail;
+    CHECK(LifecyclePolicy::FinalResult(resources, true, 100, 100) ==
+          Result::ResourceFailure);
+    resources.runtime_sampling_passed = ResourceState::Pass;
+    resources.loader_balanced = ResourceState::NotEvaluated;
+    resources.module_released = ResourceState::NotEvaluated;
+    resources.context_released = ResourceState::NotEvaluated;
+    resources.gpu_handles_released = ResourceState::NotEvaluated;
+    resources.per_job_buffers_released = ResourceState::NotEvaluated;
+    resources.runtime_sampling_passed = ResourceState::Pass;
+    CHECK(LifecyclePolicy::FinalResult(resources, true, 100, 100) ==
+          Result::EvidenceMissing);
     return true;
 }
 
@@ -1443,10 +1547,18 @@ int main() {
         MissingCompletionStopsBeforeReuse);
     Run("MissingCompletionDoesNotEmitPass",
         MissingCompletionDoesNotEmitPass);
+    Run("ResourceFailureObservableDespiteIncompleteCompletion",
+        ResourceFailureObservableDespiteIncompleteCompletion);
+    Run("RestoredBaselineCannotAuthorizeBufferInspection",
+        RestoredBaselineCannotAuthorizeBufferInspection);
+    Run("UnreleasedOwnershipStopsBeforeGuardInspection",
+        UnreleasedOwnershipStopsBeforeGuardInspection);
+    Run("ReleasedOwnershipAllowsStructuralInspection",
+        ReleasedOwnershipAllowsStructuralInspection);
     Run("ThreadBaselineAloneCannotReleaseOwnership",
         ThreadBaselineAloneCannotReleaseOwnership);
-    Run("ReplacementThreadCannotProveQuiescence",
-        ReplacementThreadCannotProveQuiescence);
+    Run("BaselineRestorationCannotSetQuiescence",
+        BaselineRestorationCannotSetQuiescence);
     Run("MissingReleaseEvidenceStopsLifecycleReuse",
         MissingReleaseEvidenceStopsLifecycleReuse);
     Run("VisidonDefaultsValidatesRequest",
