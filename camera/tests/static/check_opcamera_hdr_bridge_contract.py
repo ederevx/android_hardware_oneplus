@@ -314,6 +314,7 @@ def check_aperture_readiness(root: Path, failures: list[str]) -> None:
              "MakeCandidate(HdrDeviceVariant::Cheeseburger",
              "record.variant != runtime_variant",
              "if (!IsQualifiedHdrRecord(record, runtime_variant))",
+             "persist.camera.ashdr.debug",
              "IsQualifiedHdrRecord"),
     }
     for relative, tokens in processor_variant.items():
@@ -497,7 +498,8 @@ def _clean_fixture(root: Path) -> None:
         'const char* e = "IsQualifiedHdrRecord";\n'
         'const char* f = "MakeCandidate(HdrDeviceVariant::Cheeseburger";\n'
         'const char* g = "record.variant != runtime_variant";\n'
-        'const char* h = "if (!IsQualifiedHdrRecord(record, runtime_variant))";\n',
+        'const char* h = "if (!IsQualifiedHdrRecord(record, runtime_variant))";\n'
+        'const char* i = "persist.camera.ashdr.debug";\n',
     )
     _write(
         root,
@@ -625,6 +627,14 @@ def run_self_test(verbose: bool = True) -> bool:
             encoding="utf-8",
         )
 
+    def remove_ashdr_debug_gate(root: Path) -> None:
+        path = root / (PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp")
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                'persist.camera.ashdr.debug', 'other.property'),
+            encoding="utf-8",
+        )
+
     def remove_cheeseburger_record(root: Path) -> None:
         path = root / (PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp")
         path.write_text(
@@ -653,6 +663,7 @@ def run_self_test(verbose: bool = True) -> bool:
 
     case("rejects missing dispatcher vendor symbol", remove_dispatcher_symbol)
     case("rejects missing variant status check", remove_variant_check)
+    case("rejects missing ashdr debug gate", remove_ashdr_debug_gate)
     case("rejects missing Cheeseburger candidate record",
          remove_cheeseburger_record)
     case("rejects Open bypassing qualification predicate",

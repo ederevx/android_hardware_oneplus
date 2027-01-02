@@ -114,9 +114,11 @@ void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
     for (size_t i = 0; i < 4; ++i) {
         selectors_ok = selectors_ok &&
                 base[i].formatSelector ==
-                        ::oneplus::hdr::abi::kDescriptorSelectorZero;
+                        ::oneplus::hdr::abi::kDescriptorSelectorZero &&
+                base[i].unknown40 == 0;
     }
-    if (job->frameCount == 3 && job->word1c4 == 2 &&
+    if (job->frameCount == 3 && job->word1bc == 0 &&
+        job->word1c0 == 0 && job->word1c4 == 2 &&
         job->rotationCandidate == 0 && selectors_ok &&
         memcmp(job->name04, "imx398\0\0", 8) == 0 &&
         memcmp(job->name24, "imx398\0\0", 8) == 0 &&
@@ -874,6 +876,185 @@ int Run() {
         }
         if (MeasureLuma(nullptr, width, height).count != 0) {
             failures += Fail("lumaNull");
+        }
+    }
+    {
+        const uint32_t width = 64;
+        const uint32_t height = 64;
+        uint8_t input[64 * 64];
+        uint8_t output[64 * 64];
+        memset(input, 100, sizeof(input));
+        memset(output, 100, sizeof(output));
+        const HdrLumaComparison equal =
+                CompareHdrLuma(input, output, width, height);
+        if (equal.samples != 16 || equal.input_sum != 1600u ||
+            equal.output_sum != 1600u ||
+            equal.absolute_difference_sum != 0 ||
+            equal.output_below_input != 0 ||
+            equal.output_equal_input != 16 ||
+            RatioScaled(equal.absolute_difference_sum, equal.samples, 100u) !=
+                    0 ||
+            RatioScaled(equal.output_sum, equal.input_sum, 1000u) != 1000 ||
+            Permille(equal.output_equal_input, equal.samples) != 1000 ||
+            equal.bands[3].count != 16) {
+            failures += Fail("lumaCompareEqual");
+        }
+        memset(output, 50, sizeof(output));
+        const HdrLumaComparison decreasing =
+                CompareHdrLuma(input, output, width, height);
+        if (decreasing.samples != 16 ||
+            decreasing.input_sum != 1600u ||
+            decreasing.output_sum != 800u ||
+            decreasing.absolute_difference_sum != 800u ||
+            decreasing.output_below_input != 16 ||
+            decreasing.output_equal_input != 0 ||
+            RatioScaled(decreasing.absolute_difference_sum,
+                        decreasing.samples, 100u) != 5000 ||
+            RatioScaled(decreasing.output_sum, decreasing.input_sum,
+                        1000u) != 500) {
+            failures += Fail("lumaCompareDecreasing");
+        }
+        for (uint32_t row = 0; row < height; ++row) {
+            const uint8_t value = row < 16 ? 0 :
+                    (row < 32 ? 64 : (row < 48 ? 128 : 255));
+            memset(input + row * width, value, width);
+        }
+        memset(output, 0, sizeof(output));
+        const HdrLumaComparison bands =
+                CompareHdrLuma(input, output, width, height);
+        if (bands.samples != 16 || bands.input_sum != 1788u ||
+            bands.output_sum != 0 || bands.absolute_difference_sum != 1788u ||
+            bands.output_below_input != 12 ||
+            bands.output_equal_input != 4 ||
+            RatioScaled(bands.absolute_difference_sum, bands.samples,
+                        100u) != 11175 ||
+            RatioScaled(bands.output_sum, bands.input_sum, 1000u) != 0 ||
+            Permille(bands.output_below_input, bands.samples) != 750 ||
+            Permille(bands.output_equal_input, bands.samples) != 250 ||
+            bands.bands[0].count != 4 || bands.bands[0].input_sum != 0 ||
+            bands.bands[1].count != 0 ||
+            bands.bands[2].count != 0 ||
+            bands.bands[3].count != 4 ||
+            bands.bands[3].input_sum != 256u ||
+            bands.bands[4].count != 8 ||
+            bands.bands[4].input_sum != 1532u ||
+            RatioScaled(bands.bands[4].input_sum, bands.bands[4].count,
+                        100u) != 19150) {
+            failures += Fail("lumaCompareBands");
+        }
+        memset(input, 0, sizeof(input));
+        memset(output, 0, sizeof(output));
+        const HdrLumaComparison zero =
+                CompareHdrLuma(input, output, width, height);
+        if (zero.samples != 16 || zero.input_sum != 0 ||
+            zero.absolute_difference_sum != 0 ||
+            RatioScaled(zero.output_sum, zero.input_sum, 1000u) != 0 ||
+            CompareHdrLuma(nullptr, output, width, height).samples != 0 ||
+            CompareHdrLuma(input, nullptr, width, height).samples != 0 ||
+            CompareHdrLuma(input, output, 0, 0).samples != 0) {
+            failures += Fail("lumaCompareZeroDenominator");
+        }
+    }
+    {
+        const uint32_t width = 64;
+        const uint32_t height = 32;
+        uint8_t chroma[64 * 16];
+        uint8_t chroma_copy[64 * 16];
+        memset(chroma, 10, sizeof(chroma));
+        for (size_t i = 1; i < sizeof(chroma); i += 2) {
+            chroma[i] = 200;
+        }
+        memcpy(chroma_copy, chroma, sizeof(chroma));
+        const ChromaStats stats = MeasureChroma(chroma, width, height);
+        if (memcmp(chroma, chroma_copy, sizeof(chroma)) != 0) {
+            failures += Fail("chromaSamplingImmutable");
+        }
+        if (stats.c0.count != 8 || stats.c0.sum != 80u ||
+            stats.c0.minimum != 10 || stats.c0.maximum != 10 ||
+            stats.c0.absolute_deviation_sum != 8u * 118u ||
+            ChromaPercentile(stats.c0, 5u) != 10 ||
+            ChromaPercentile(stats.c0, 50u) != 10 ||
+            ChromaPercentile(stats.c0, 95u) != 10 ||
+            RatioScaled(stats.c0.sum, stats.c0.count, 100u) != 1000 ||
+            RatioScaled(stats.c0.absolute_deviation_sum, stats.c0.count,
+                        100u) != 11800 ||
+            stats.c1.count != 8 || stats.c1.sum != 1600u ||
+            stats.c1.minimum != 200 || stats.c1.maximum != 200 ||
+            stats.c1.absolute_deviation_sum != 8u * 72u ||
+            ChromaPercentile(stats.c1, 5u) != 200 ||
+            ChromaPercentile(stats.c1, 50u) != 200 ||
+            ChromaPercentile(stats.c1, 95u) != 200 ||
+            RatioScaled(stats.c1.sum, stats.c1.count, 100u) != 20000 ||
+            RatioScaled(stats.c1.absolute_deviation_sum, stats.c1.count,
+                        100u) != 7200) {
+            failures += Fail("chromaDistinctComponents");
+        }
+        memset(chroma, 128, sizeof(chroma));
+        const ChromaStats neutral = MeasureChroma(chroma, width, height);
+        if (neutral.c0.count != 8 || neutral.c1.count != 8 ||
+            RatioScaled(neutral.c0.sum, neutral.c0.count, 100u) != 12800 ||
+            RatioScaled(neutral.c1.sum, neutral.c1.count, 100u) != 12800 ||
+            neutral.c0.minimum != 128 || neutral.c0.maximum != 128 ||
+            neutral.c1.minimum != 128 || neutral.c1.maximum != 128 ||
+            neutral.c0.absolute_deviation_sum != 0 ||
+            neutral.c1.absolute_deviation_sum != 0) {
+            failures += Fail("chromaNeutral");
+        }
+        if (MeasureChroma(nullptr, width, height).c0.count != 0 ||
+            MeasureChroma(chroma, 0, height).c0.count != 0 ||
+            MeasureChroma(chroma, width, 0).c0.count != 0) {
+            failures += Fail("chromaNullAndZero");
+        }
+    }
+    {
+        const uint32_t width = 64;
+        const uint32_t height = 64;
+        uint8_t input[64 * 64];
+        uint8_t output[64 * 64];
+        uint8_t input_copy[64 * 64];
+        uint8_t output_copy[64 * 64];
+        for (size_t i = 0; i < sizeof(input); ++i) {
+            input[i] = static_cast<uint8_t>(i);
+            output[i] = static_cast<uint8_t>(255u - i);
+        }
+        memcpy(input_copy, input, sizeof(input));
+        memcpy(output_copy, output, sizeof(output));
+        (void)CompareHdrLuma(input, output, width, height);
+        if (memcmp(input, input_copy, sizeof(input)) != 0 ||
+            memcmp(output, output_copy, sizeof(output)) != 0) {
+            failures += Fail("lumaComparisonImmutable");
+        }
+    }
+    {
+        const uint32_t width = kMaxHdrWidth;
+        const uint32_t height = kMaxHdrHeight;
+        const uint32_t y_bytes = width * height;
+        const uint32_t uv_bytes = width * (height / 2);
+        memset(frames_storage[0], 60, kHdrFrameBytes);
+        memset(output, 60, kHdrFrameBytes);
+        const HdrLumaComparison full =
+                CompareHdrLuma(frames_storage[0], output, width, height);
+        if (full.samples != 62208u || full.input_sum != 62208u * 60u ||
+            full.output_sum != 62208u * 60u ||
+            full.absolute_difference_sum != 0 ||
+            full.output_equal_input != 62208u ||
+            full.bands[2].count != 62208u) {
+            failures += Fail("lumaCompareFullFrame");
+        }
+        memset(frames_storage[0] + y_bytes, 128, uv_bytes);
+        const ChromaStats full_chroma = MeasureChroma(
+                frames_storage[0] + y_bytes, width, height);
+        if (full_chroma.c0.count != 62208u ||
+            full_chroma.c1.count != 62208u ||
+            full_chroma.c0.minimum != 128 ||
+            full_chroma.c0.maximum != 128 ||
+            full_chroma.c1.minimum != 128 ||
+            full_chroma.c1.maximum != 128 ||
+            RatioScaled(full_chroma.c0.sum, full_chroma.c0.count, 100u) !=
+                    12800 ||
+            RatioScaled(full_chroma.c1.sum, full_chroma.c1.count, 100u) !=
+                    12800) {
+            failures += Fail("chromaFullFrame");
         }
     }
     free(frames_storage[0]);

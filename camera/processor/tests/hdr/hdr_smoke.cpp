@@ -453,6 +453,7 @@ bool ReadProperty(const char* name, char* buffer, size_t size,
 
 struct EnvironmentPreflight {
     EnvironmentState state = {};
+    char ashdr_debug[PROP_VALUE_MAX] = {};
     char ashdr[PROP_VALUE_MAX] = {};
     char vdhdr[PROP_VALUE_MAX] = {};
     char hdrdump[PROP_VALUE_MAX] = {};
@@ -473,6 +474,10 @@ EnvironmentPreflight ReadEnvironment() {
     bool a_present = false;
     bool v_present = false;
     bool h_present = false;
+    bool d_present = false;
+    const bool d = ReadProperty("persist.camera.ashdr.debug",
+                                env.ashdr_debug, sizeof(env.ashdr_debug),
+                                &d_present);
     const bool a = ReadProperty("persist.camera.ashdrdump",
                                 env.ashdr, sizeof(env.ashdr), &a_present);
     const bool v = ReadProperty("persist.camera.vdhdrdump",
@@ -480,15 +485,18 @@ EnvironmentPreflight ReadEnvironment() {
     const bool h = ReadProperty("persist.camera.hdrdump",
                                 env.hdrdump, sizeof(env.hdrdump), &h_present);
     env.state.control_prop_readable = control_ok;
-    env.state.props_readable = control_ok && a && v && h;
+    env.state.props_readable = control_ok && d && a && v && h;
     const bool a_disabled = !a_present || env.ashdr[0] == '\0' ||
                             strcmp(env.ashdr, "0") == 0;
     const bool v_disabled = !v_present || env.vdhdr[0] == '\0' ||
                             strcmp(env.vdhdr, "0") == 0;
     const bool h_disabled = !h_present || env.hdrdump[0] == '\0' ||
                             strcmp(env.hdrdump, "0") == 0;
+    const bool d_disabled = !d_present || env.ashdr_debug[0] == '\0' ||
+                            strcmp(env.ashdr_debug, "0") == 0;
     env.state.props_disabled = env.state.props_readable &&
-                               a_disabled && v_disabled && h_disabled;
+                               a_disabled && v_disabled && h_disabled &&
+                               d_disabled;
     return env;
 }
 
@@ -799,10 +807,12 @@ Result RunInventory(const Options& options) {
            ResultName(native));
     PrintHex(native_digest, sizeof(native_digest));
     printf("\",\"native_size\":%llu,\"props_readable\":%s,"
-           "\"props_ok\":%s,\"ashdrdump\":",
+           "\"props_ok\":%s,\"ashdr_debug\":",
            static_cast<unsigned long long>(size),
            env.state.props_readable ? "true" : "false",
            env.state.props_disabled ? "true" : "false");
+    PrintQuoted(env.ashdr_debug);
+    printf(",\"ashdrdump\":");
     PrintQuoted(env.ashdr);
     printf(",\"vdhdrdump\":");
     PrintQuoted(env.vdhdr);
