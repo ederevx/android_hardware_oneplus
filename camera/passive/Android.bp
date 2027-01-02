@@ -1,0 +1,57 @@
+/*
+ * Copyright (C) 2026 The LineageOS Project
+ * Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_static {
+    name: "libopcamera_output_accounting",
+    owner: "oneplus",
+    vendor: true,
+    compile_multilib: "32",
+
+    srcs: [
+        "output_accounting.cpp",
+    ],
+
+    local_include_dirs: ["include"],
+    export_include_dirs: ["include"],
+    header_libs: ["libsystem_headers"],
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+cc_library_static {
+    name: "libopcamera_hal_forwarder",
+    owner: "oneplus",
+    vendor: true,
+    compile_multilib: "32",
+
+    srcs: [
+        "camera_callbacks.cpp",
+        "camera_device.cpp",
+        "camera_module.cpp",
+    ],
+
+    local_include_dirs: ["include"],
+    export_include_dirs: ["include"],
+    header_libs: [
+        "libhardware_headers",
+        "libsystem_headers",
+    ],
+    include_dirs: ["system/media/camera/include"],
+    whole_static_libs: ["libopcamera_output_accounting"],
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
