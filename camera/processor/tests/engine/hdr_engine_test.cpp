@@ -66,8 +66,14 @@ struct FakeState {
     uint8_t *nested_out = nullptr;
     uint32_t wrapper_calls_bit = 0;
     uint32_t observed_iso = 0;
-    uint8_t *mutation_frames[3] = {nullptr, nullptr, nullptr};
-    bool mutate_dark_light_to_six = false;
+    int alloc_calls = 0;
+    int free_calls = 0;
+    int fail_alloc_at = -1;
+    uint8_t *scratch[3] = {nullptr, nullptr, nullptr};
+    const uint8_t *caller_frames[3] = {nullptr, nullptr, nullptr};
+    bool descriptors_use_scratch = false;
+    bool scratch_copy_exact = false;
+    bool mutate_scratch_dark_light = false;
 };
 
 FakeState *g_state = nullptr;
@@ -127,6 +133,31 @@ void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
         order[0] == 0 && order[1] == 2 && order[2] == 1) {
         g_state->wrapper_calls_bit = 1;
     }
+    const uint32_t y_bytes_all = ::oneplus::hdr::abi::kWidth *
+            ::oneplus::hdr::abi::kHeight;
+    if (g_state->scratch[0] && g_state->scratch[1] &&
+        g_state->scratch[2]) {
+        bool uses = true;
+        bool exact = true;
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t s = static_cast<uint32_t>(
+                    reinterpret_cast<uintptr_t>(g_state->scratch[i]));
+            const uint32_t c = static_cast<uint32_t>(
+                    reinterpret_cast<uintptr_t>(
+                            g_state->scratch[i] + y_bytes_all));
+            uses = uses && base[i].y.data == s && base[i].base == s &&
+                    base[i].chroma.data == c;
+            if (g_state->caller_frames[i] != nullptr) {
+                uses = uses && base[i].y.data != static_cast<uint32_t>(
+                        reinterpret_cast<uintptr_t>(
+                                g_state->caller_frames[i]));
+                exact = exact && memcmp(g_state->scratch[i],
+                        g_state->caller_frames[i], kHdrFrameBytes) == 0;
+            }
+        }
+        g_state->descriptors_use_scratch = uses;
+        g_state->scratch_copy_exact = exact;
+    }
     if (g_state->write_output && g_state->out_ptr != nullptr) {
         uint8_t *out = g_state->out_ptr;
         const uint32_t y_bytes = ::oneplus::hdr::abi::kWidth *
@@ -149,11 +180,12 @@ void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
                 memset(out, 0x3c, kHdrFrameBytes);
                 break;
         }
-        if (g_state->mutate_dark_light_to_six &&
-            g_state->mutation_frames[0] != nullptr &&
-            g_state->mutation_frames[2] != nullptr) {
-            memset(g_state->mutation_frames[0], 6, kHdrFrameBytes);
-            memset(g_state->mutation_frames[2], 6, kHdrFrameBytes);
+        if (g_state->mutate_scratch_dark_light &&
+            g_state->scratch[0] != nullptr &&
+            g_state->scratch[2] != nullptr) {
+            memset(g_state->scratch[0], 6, kHdrFrameBytes);
+            memcpy(g_state->scratch[2], g_state->scratch[0],
+                   kHdrFrameBytes);
             memset(out, 6, y_bytes);
             memset(out + y_bytes, 0x80, kHdrFrameBytes - y_bytes);
         }
@@ -226,6 +258,23 @@ HdrDeviceVariant FakeReadDeviceVariant(void *) {
     return g_state->variant;
 }
 
+void *FakeAllocScratch(void *, size_t bytes) {
+    const int index = g_state->alloc_calls++;
+    if (index == g_state->fail_alloc_at) {
+        return nullptr;
+    }
+    uint8_t *ptr = static_cast<uint8_t *>(malloc(bytes));
+    g_state->scratch[index % 3] = ptr;
+    return ptr;
+}
+
+void FakeFreeScratch(void *, void *ptr) {
+    if (ptr != nullptr) {
+        ++g_state->free_calls;
+    }
+    free(ptr);
+}
+
 HdrEngineOps MakeOps() {
     HdrEngineOps ops = {};
     ops.open = FakeOpen;
@@ -239,6 +288,8 @@ HdrEngineOps MakeOps() {
     ops.is_32bit = FakeIs32Bit;
     ops.debug_props_clear = FakeDebugPropsClear;
     ops.read_device_variant = FakeReadDeviceVariant;
+    ops.alloc_scratch = FakeAllocScratch;
+    ops.free_scratch = FakeFreeScratch;
     return ops;
 }
 
@@ -353,6 +404,9 @@ int Run() {
     {
         FakeState success_state;
         success_state.out_ptr = output;
+        for (size_t i = 0; i < 3; ++i) {
+            success_state.caller_frames[i] = frames[i];
+        }
         g_state = &success_state;
         HdrEngine engine;
         InitEngine(&engine, ops, &record, 1);
@@ -369,6 +423,12 @@ int Run() {
             success_state.wrapper_calls_bit != 1 ||
             success_state.observed_iso != 0) {
             failures += Fail("wrapperLayout");
+        }
+        if (!success_state.descriptors_use_scratch ||
+            !success_state.scratch_copy_exact ||
+            success_state.alloc_calls != 3 ||
+            success_state.free_calls != 3) {
+            failures += Fail("scratchDescriptors");
         }
         const LumaStats input_after =
                 MeasureLuma(frames[0], kMaxHdrWidth, kMaxHdrHeight);
@@ -413,6 +473,10 @@ int Run() {
             engine.Process(job, frames, output) != kHdrOutputInvalid) {
             failures += Fail("outputInvalid");
         }
+        if (state_no_write.alloc_calls != 3 ||
+            state_no_write.free_calls != 3) {
+            failures += Fail("outputInvalidScratchFreed");
+        }
         engine.Close();
     }
     {
@@ -430,8 +494,62 @@ int Run() {
                 engine.Process(job, frames, output) != kHdrOutputInvalid) {
                 failures += Fail(names[index]);
             }
+            if (mode_state.alloc_calls != 3 || mode_state.free_calls != 3) {
+                failures += Fail("invalidModeScratchFreed");
+            }
             engine.Close();
         }
+    }
+    {
+        for (int fail_index = 0; fail_index < 3; ++fail_index) {
+            FakeState fail_state;
+            fail_state.out_ptr = output;
+            fail_state.fail_alloc_at = fail_index;
+            g_state = &fail_state;
+            memset(output, 0x11, kHdrFrameBytes);
+            HdrEngine engine;
+            InitEngine(&engine, ops, &record, 1);
+            if (engine.Open() != kHdrOk ||
+                engine.Process(job, frames, output) != kHdrFailure ||
+                fail_state.wrapper_calls != 0 ||
+                fail_state.free_calls != fail_index ||
+                output[0] != 0x11) {
+                failures += Fail("scratchAllocFailure");
+            }
+            fail_state.fail_alloc_at = -1;
+            if (engine.Process(job, frames, output) != kHdrOk ||
+                fail_state.free_calls != fail_index + 3) {
+                failures += Fail("scratchAllocRecovery");
+            }
+            engine.Close();
+        }
+    }
+    {
+        HdrEngineOps missing_alloc = ops;
+        missing_alloc.alloc_scratch = nullptr;
+        FakeState state_missing_alloc;
+        state_missing_alloc.out_ptr = output;
+        g_state = &state_missing_alloc;
+        HdrEngine engine;
+        InitEngine(&engine, missing_alloc, &record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(job, frames, output) != kHdrFailure ||
+            state_missing_alloc.wrapper_calls != 0) {
+            failures += Fail("scratchMissingAllocHook");
+        }
+        engine.Close();
+        HdrEngineOps missing_free = ops;
+        missing_free.free_scratch = nullptr;
+        FakeState state_missing_free;
+        state_missing_free.out_ptr = output;
+        g_state = &state_missing_free;
+        InitEngine(&engine, missing_free, &record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(job, frames, output) != kHdrFailure ||
+            state_missing_free.wrapper_calls != 0) {
+            failures += Fail("scratchMissingFreeHook");
+        }
+        engine.Close();
     }
     {
         FakeState busy_state;
@@ -771,6 +889,10 @@ int Run() {
         if (engine.Open() != kHdrOk ||
             engine.Process(job, frames, output) != kHdrDeadline) {
             failures += Fail("deadline");
+        }
+        if (deadline_state.alloc_calls != 3 ||
+            deadline_state.free_calls != 3) {
+            failures += Fail("deadlineScratchFreed");
         }
         engine.Close();
     }
@@ -1368,12 +1490,55 @@ int Run() {
         free(pair_b);
     }
     {
+        const uint32_t y_bytes = 6000u;
+        const uint32_t uv_bytes = 4000u;
+        uint8_t *a = static_cast<uint8_t *>(malloc(y_bytes + uv_bytes));
+        uint8_t *b = static_cast<uint8_t *>(malloc(y_bytes + uv_bytes));
+        if (a == nullptr || b == nullptr) {
+            failures += Fail("bufferDiffAllocation");
+        } else {
+            memset(a, 1, y_bytes + uv_bytes);
+            memset(b, 1, y_bytes + uv_bytes);
+            HdrBufferDiff diff = {};
+            if (!CompareHdrBuffers(a, b, y_bytes, uv_bytes, &diff) ||
+                diff.y_changed != 0 || diff.uv_changed != 0 ||
+                diff.first_changed != UINT32_MAX) {
+                failures += Fail("bufferDiffIdentical");
+            }
+            b[5] = 2;
+            b[y_bytes + uv_bytes - 1u] = 3;
+            if (!CompareHdrBuffers(a, b, y_bytes, uv_bytes, &diff) ||
+                diff.y_changed != 1 || diff.uv_changed != 1 ||
+                diff.first_changed != 5) {
+                failures += Fail("bufferDiffCounts");
+            }
+            if (CompareHdrBuffers(nullptr, b, y_bytes, uv_bytes, &diff)) {
+                failures += Fail("bufferDiffNull");
+            }
+        }
+        free(a);
+        free(b);
+    }
+    {
+        if (InferArcResultIndex(5u, true, false) != 1u ||
+            InferArcResultIndex(5u, false, false) !=
+                    kArcResultIndexAmbiguous ||
+            InferArcResultIndex(6u, false, true) != 0u ||
+            InferArcResultIndex(4u, false, false) != 2u ||
+            InferArcResultIndex(0u, false, false) !=
+                    kArcResultIndexNone ||
+            InferArcResultIndex(7u, true, true) !=
+                    kArcResultIndexAmbiguous) {
+            failures += Fail("inferArcResultIndex");
+        }
+    }
+    {
         FakeState mutation_state;
         mutation_state.out_ptr = output;
-        mutation_state.mutation_frames[0] = frames_storage[0];
-        mutation_state.mutation_frames[1] = frames_storage[1];
-        mutation_state.mutation_frames[2] = frames_storage[2];
-        mutation_state.mutate_dark_light_to_six = true;
+        mutation_state.mutate_scratch_dark_light = true;
+        for (size_t i = 0; i < 3; ++i) {
+            mutation_state.caller_frames[i] = frames[i];
+        }
         g_state = &mutation_state;
         memset(frames_storage[0], 8, kHdrFrameBytes);
         memset(frames_storage[1], 20, kHdrFrameBytes);
@@ -1383,9 +1548,15 @@ int Run() {
         if (engine.Open() != kHdrOk ||
             engine.Process(job, frames, output) != kHdrOk ||
             mutation_state.wrapper_calls != 1 ||
-            frames_storage[0][0] != 6 || frames_storage[1][0] != 20 ||
-            frames_storage[2][0] != 6 || output[0] != 6) {
-            failures += Fail("probeProcessMutationRegression");
+            !mutation_state.descriptors_use_scratch ||
+            !mutation_state.scratch_copy_exact ||
+            mutation_state.alloc_calls != 3 ||
+            mutation_state.free_calls != 3 ||
+            output[0] != 6 ||
+            frames_storage[0][0] != 8 ||
+            frames_storage[1][kHdrFrameBytes / 2u] != 20 ||
+            frames_storage[2][kHdrFrameBytes - 1u] != 58) {
+            failures += Fail("scratchMutationIsolatedFromCaller");
         }
         engine.Close();
     }

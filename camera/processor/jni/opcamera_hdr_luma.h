@@ -9,6 +9,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 namespace opcamera {
 namespace hdr {
@@ -419,6 +420,65 @@ inline bool CompareHdrFramesPair(const uint8_t *a,
         }
     }
     return true;
+}
+
+struct HdrBufferDiff {
+    uint32_t y_changed;
+    uint32_t uv_changed;
+    uint32_t first_changed;
+};
+
+constexpr size_t kBufferDiffChunk = 4096u;
+
+inline bool CompareHdrBuffers(const uint8_t *a, const uint8_t *b,
+                              size_t y_bytes, size_t uv_bytes,
+                              HdrBufferDiff *out) {
+    if (a == nullptr || b == nullptr || out == nullptr ||
+        y_bytes > UINT32_MAX || uv_bytes > UINT32_MAX - y_bytes) {
+        return false;
+    }
+    *out = HdrBufferDiff{0u, 0u, UINT32_MAX};
+    const size_t total = y_bytes + uv_bytes;
+    for (size_t chunk = 0; chunk < total; chunk += kBufferDiffChunk) {
+        const size_t n = total - chunk < kBufferDiffChunk ?
+                total - chunk : kBufferDiffChunk;
+        if (memcmp(a + chunk, b + chunk, n) == 0) {
+            continue;
+        }
+        for (size_t i = chunk; i < chunk + n; ++i) {
+            if (a[i] == b[i]) {
+                continue;
+            }
+            if (out->first_changed == UINT32_MAX) {
+                out->first_changed = static_cast<uint32_t>(i);
+            }
+            if (i < y_bytes) {
+                ++out->y_changed;
+            } else {
+                ++out->uv_changed;
+            }
+        }
+    }
+    return true;
+}
+
+constexpr uint32_t kArcResultIndexNone = 3u;
+constexpr uint32_t kArcResultIndexAmbiguous = 4u;
+
+// Engine role bits: 0=dark, 1=reference, 2=light. CHdrDenoise passes
+// images as [reference, dark, light]; ARC_HDR_Process copies
+// images[result] into images[count-1] (light) when result != 2.
+inline uint32_t InferArcResultIndex(uint32_t changed_mask,
+                                    bool dark_equals_light,
+                                    bool reference_equals_light) {
+    switch (changed_mask & 7u) {
+        case 0u: return kArcResultIndexNone;
+        case 4u: return 2u;
+        case 5u: return dark_equals_light ? 1u : kArcResultIndexAmbiguous;
+        case 6u: return reference_equals_light ? 0u :
+                kArcResultIndexAmbiguous;
+        default: return kArcResultIndexAmbiguous;
+    }
 }
 
 inline bool CompareOriginalHdrLuma(const HdrProbePixel *original,

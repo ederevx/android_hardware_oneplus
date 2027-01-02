@@ -323,6 +323,10 @@ def check_aperture_readiness(root: Path, failures: list[str]) -> None:
              "CaptureHdrProbe(",
              "CompareOriginalHdrLuma(",
              "LogLumaComparison(role, \"pre_wrapper\"",
+             "input_ownership",
+             "scratch_result",
+             "alloc_scratch(",
+             "free_scratch(",
              "IsQualifiedHdrRecord"),
     }
     for relative, tokens in processor_variant.items():
@@ -513,8 +517,11 @@ def _clean_fixture(root: Path) -> None:
         'const char* l = "rear_snapshot";\n'
         'const char* m = "buffer_identity";\n'
         'const char* n = "output_y_exact";\n'
+        'const char* o = "input_ownership";\n'
+        'const char* p = "scratch_result";\n'
         'void diagCheck() { CaptureHdrProbe(); CompareOriginalHdrLuma(); '
-        'LogLumaComparison(role, "pre_wrapper", stats); }\n',
+        'LogLumaComparison(role, "pre_wrapper", stats); '
+        'ops_.alloc_scratch(ctx_, 1); ops_.free_scratch(ctx_, 0); }\n',
     )
     _write(
         root,
@@ -683,6 +690,22 @@ def run_self_test(verbose: bool = True) -> bool:
             encoding="utf-8",
         )
 
+    def remove_input_ownership(root: Path) -> None:
+        path = root / (PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp")
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                'input_ownership', 'other_log'),
+            encoding="utf-8",
+        )
+
+    def remove_scratch_alloc(root: Path) -> None:
+        path = root / (PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp")
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                'alloc_scratch(', 'malloc('),
+            encoding="utf-8",
+        )
+
     def remove_cheeseburger_record(root: Path) -> None:
         path = root / (PROCESSOR_DIR + "/jni/opcamera_hdr_engine.cpp")
         path.write_text(
@@ -718,6 +741,8 @@ def run_self_test(verbose: bool = True) -> bool:
     case("rejects missing original comparison", remove_original_comparison)
     case("rejects missing original luma provenance",
          remove_luma_pre_wrapper_provenance)
+    case("rejects missing input ownership", remove_input_ownership)
+    case("rejects missing scratch allocator", remove_scratch_alloc)
     case("rejects missing Cheeseburger candidate record",
          remove_cheeseburger_record)
     case("rejects Open bypassing qualification predicate",

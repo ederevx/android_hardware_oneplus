@@ -76,6 +76,10 @@ constexpr uint8_t kFrontPackSha256[32] = {
 constexpr size_t kMaxHashBytes = 32u * 1024u * 1024u;
 constexpr uint32_t kOpaqueContextBytes = 256;
 constexpr uint8_t kOutputPoison = 0xa5;
+constexpr size_t kScratchAlignment = 64u;
+static_assert(static_cast<uint64_t>(kHdrFrameBytes) * kHdrFrameCount <=
+                      static_cast<uint64_t>(SIZE_MAX),
+              "scratch frames must fit size_t");
 constexpr uint32_t kMinEvidenceDivisor = 64;
 constexpr uint8_t kOutputNeutral = 0x80;
 constexpr size_t kReferenceFrameIndex = 1u;
@@ -452,6 +456,81 @@ void LogBufferIdentity(uint32_t frame_ptr_changed,
 #endif
 }
 
+void LogScratchAllocation(bool ok, uint32_t failed_index, uint32_t bytes) {
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "OpCameraHdr",
+            "input_scratch ok=%u failedIndex=%u bytesEach=%u count=%u",
+            ok ? 1u : 0u, failed_index, bytes, kHdrFrameCount);
+#else
+    (void)ok;
+    (void)failed_index;
+    (void)bytes;
+#endif
+}
+
+void LogInputOwnership(const uint8_t *const caller[kHdrFrameCount],
+                       uint8_t *const scratch[kHdrFrameCount],
+                       uint32_t y_bytes, uint32_t uv_bytes) {
+    const uint32_t frame_bytes = y_bytes + uv_bytes;
+    HdrBufferDiff diff[kHdrFrameCount] = {};
+    uint32_t compare_mask = 0;
+    uint32_t changed_mask = 0;
+    for (size_t i = 0; i < kHdrFrameCount; ++i) {
+        if (CompareHdrBuffers(scratch[i], caller[i], y_bytes, uv_bytes,
+                              &diff[i])) {
+            compare_mask |= 1u << i;
+            if (diff[i].y_changed != 0 || diff[i].uv_changed != 0) {
+                changed_mask |= 1u << i;
+            }
+        }
+    }
+    HdrBufferDiff dark_light = {};
+    HdrBufferDiff reference_light = {};
+    const bool dl_ok = CompareHdrBuffers(scratch[0], scratch[2], y_bytes,
+                                         uv_bytes, &dark_light);
+    const bool rl_ok = CompareHdrBuffers(scratch[1], scratch[2], y_bytes,
+                                         uv_bytes, &reference_light);
+    const bool dark_equals_light = dl_ok &&
+            dark_light.y_changed == 0 && dark_light.uv_changed == 0;
+    const bool reference_equals_light = rl_ok &&
+            reference_light.y_changed == 0 &&
+            reference_light.uv_changed == 0;
+    uint32_t caller_overlap = 0;
+    for (size_t a = 0; a < kHdrFrameCount; ++a) {
+        for (size_t b = 0; b < kHdrFrameCount; ++b) {
+            if (RangesOverlap(reinterpret_cast<uintptr_t>(scratch[a]),
+                              reinterpret_cast<uintptr_t>(caller[b]),
+                              frame_bytes)) {
+                caller_overlap |= 1u << (a * kHdrFrameCount + b);
+            }
+        }
+    }
+    const uint32_t index = compare_mask == 7u ?
+            InferArcResultIndex(changed_mask, dark_equals_light,
+                                reference_equals_light) :
+            kArcResultIndexAmbiguous;
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "OpCameraHdr",
+            "input_ownership mode=private scratchCallerOverlapMask=%u "
+            "compareMask=%u scratchChangedMask=%u darkY=%u darkUv=%u "
+            "refY=%u refUv=%u lightY=%u lightUv=%u darkFirst=%u refFirst=%u "
+            "lightFirst=%u",
+            caller_overlap, compare_mask, changed_mask,
+            diff[0].y_changed, diff[0].uv_changed,
+            diff[1].y_changed, diff[1].uv_changed,
+            diff[2].y_changed, diff[2].uv_changed,
+            diff[0].first_changed, diff[1].first_changed,
+            diff[2].first_changed);
+    __android_log_print(ANDROID_LOG_INFO, "OpCameraHdr",
+            "scratch_result vendorIndex=%u darkLightYDiff=%u "
+            "darkLightUvDiff=%u refLightYDiff=%u refLightUvDiff=%u",
+            index, dark_light.y_changed, dark_light.uv_changed,
+            reference_light.y_changed, reference_light.uv_changed);
+#else
+    (void)index;
+#endif
+}
+
 void LogOutputExactY(const PlaneSample &y, uint32_t y_bytes) {
 #ifdef __ANDROID__
     __android_log_print(
@@ -734,6 +813,18 @@ HdrDeviceVariant PlatformReadDeviceVariant(void *) {
 #endif
 }
 
+void *PlatformAllocScratch(void *, size_t bytes) {
+    void *ptr = nullptr;
+    if (bytes == 0 || posix_memalign(&ptr, kScratchAlignment, bytes) != 0) {
+        return nullptr;
+    }
+    return ptr;
+}
+
+void PlatformFreeScratch(void *, void *ptr) {
+    free(ptr);
+}
+
 const HdrEngineOps kPlatformOps = {
     PlatformOpen,
     PlatformClose,
@@ -746,6 +837,8 @@ const HdrEngineOps kPlatformOps = {
     PlatformIs32Bit,
     PlatformDebugPropsClear,
     PlatformReadDeviceVariant,
+    PlatformAllocScratch,
+    PlatformFreeScratch,
 };
 
 // Dumpling rear ArcSoft is qualified by wrapper completion, ownership
@@ -1090,8 +1183,23 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
     const uint32_t uv_bytes = job.width * (job.height / 2);
     const uint32_t frame_bytes = y_bytes + uv_bytes;
     bool valid = job.outMaxBytes >= frame_bytes;
-    for (size_t i = 0; i < 4 && valid; ++i) {
-        const uint8_t *data = i < 3 ? frames[i] : out;
+    uint8_t *scratch[kHdrFrameCount] = {nullptr, nullptr, nullptr};
+    bool scratch_ok = valid && frame_bytes == kHdrFrameBytes &&
+            ops_.alloc_scratch != nullptr && ops_.free_scratch != nullptr;
+    uint32_t scratch_failed = kHdrFrameCount;
+    for (size_t i = 0; i < kHdrFrameCount && scratch_ok; ++i) {
+        scratch[i] = static_cast<uint8_t *>(
+                ops_.alloc_scratch(ctx_, frame_bytes));
+        if (scratch[i] == nullptr) {
+            scratch_ok = false;
+            scratch_failed = static_cast<uint32_t>(i);
+            break;
+        }
+        memcpy(scratch[i], frames[i], frame_bytes);
+    }
+    LogScratchAllocation(scratch_ok, scratch_failed, frame_bytes);
+    for (size_t i = 0; i < 4 && valid && scratch_ok; ++i) {
+        const uint8_t *data = i < 3 ? scratch[i] : out;
         abi::Address32 base = 0;
         abi::Address32 chroma = 0;
         if (data == nullptr ||
@@ -1131,6 +1239,8 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
     abi::Address32 original_order[kHdrFrameCount] = {};
     if (!valid) {
         result = kHdrInvalid;
+    } else if (!scratch_ok) {
+        result = kHdrFailure;
     } else {
         const uint32_t route = record->route;
         memcpy(prefix->name04, job.sensorName, 8);
@@ -1271,6 +1381,7 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
                     }
                     LogBufferIdentity(frame_ptr_changed, descriptor_changed,
                                       prefix_order_changed, overlap);
+                    LogInputOwnership(frames, scratch, y_bytes, uv_bytes);
                 }
                 if (after > deadline) {
                     result = kHdrDeadline;
@@ -1324,6 +1435,16 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
                             LogLumaComparison(role, "post_wrapper",
                                               live_stats);
                         }
+                        static const char *const kScratchRoles[kHdrFrameCount] = {
+                            "dark_scratch", "reference_scratch", "light_scratch"
+                        };
+                        for (size_t i = 0; i < kHdrFrameCount; ++i) {
+                            LogLuma(kScratchRoles[i], scratch[i],
+                                    job.width, job.height);
+                            LogLumaComparison(kScratchRoles[i], "scratch_vs_output",
+                                    CompareHdrLuma(scratch[i], out,
+                                                   job.width, job.height));
+                        }
                         if (snapshot_valid) {
                             HdrProbePairDelta pair = {};
                             if (CompareHdrFramesPair(
@@ -1348,6 +1469,11 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
                             kHdrOk : kHdrOutputInvalid;
                 }
             }
+        }
+    }
+    for (size_t i = 0; i < kHdrFrameCount; ++i) {
+        if (scratch[i] != nullptr) {
+            ops_.free_scratch(ctx_, scratch[i]);
         }
     }
     free(snapshot);

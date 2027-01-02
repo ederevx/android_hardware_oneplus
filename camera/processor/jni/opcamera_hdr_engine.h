@@ -102,6 +102,10 @@ struct HdrEngineOps {
     bool (*is_32bit)(void *ctx);
     bool (*debug_props_clear)(void *ctx);
     HdrDeviceVariant (*read_device_variant)(void *ctx);
+    // Engine-owned vendor scratch. Vendor HDR APIs treat input images as
+    // writable scratch/result storage; callers' buffers are never passed.
+    void *(*alloc_scratch)(void *ctx, size_t bytes);
+    void (*free_scratch)(void *ctx, void *ptr);
 };
 
 const HdrEngineOps &PlatformHdrEngineOps();
