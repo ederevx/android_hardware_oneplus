@@ -18,6 +18,7 @@
 
 package org.lineageos.opcamera.processor
 
+import android.content.Context
 import android.os.Process
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -39,10 +40,13 @@ internal object HdrJobGate {
         inFlight.set(false)
     }
 
-    fun startWatchdog(): ScheduledFuture<*>? =
+    fun startWatchdog(context: Context? = null): ScheduledFuture<*>? =
         try {
             scheduler.schedule(
-                Runnable { Process.killProcess(Process.myPid()) },
+                Runnable {
+                    HdrQuarantine.recordWatchdogKill(context)
+                    Process.killProcess(Process.myPid())
+                },
                 DEADLINE_MS,
                 TimeUnit.MILLISECONDS
             )

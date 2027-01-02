@@ -146,7 +146,7 @@ internal object HdrJobMetadata {
         if ((flags and 0xffff00f8.toInt()) != 0) {
             return null
         }
-        if (((flags ushr 8) and 0xff) > 359) {
+        if (((flags ushr 8) and 0xff) != 0) {
             return null
         }
         val sensor = ByteArray(8)

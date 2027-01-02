@@ -25,6 +25,10 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
 #include "include/op_hdr_abi.h"
 
 namespace opcamera {
@@ -284,6 +288,27 @@ bool PlatformIs32Bit(void *) {
     return sizeof(void *) == 4;
 }
 
+bool PlatformDebugPropsClear(void *) {
+#ifdef __ANDROID__
+    static const char *const kDebugProps[] = {
+        "persist.camera.ashdrdump",
+        "persist.camera.vdhdrdump",
+        "persist.camera.hdrdump",
+    };
+    char value[PROP_VALUE_MAX] = {};
+    for (size_t i = 0; i < sizeof(kDebugProps) / sizeof(kDebugProps[0]); ++i) {
+        value[0] = '\0';
+        if (__system_property_get(kDebugProps[i], value) > 0 &&
+            strcmp(value, "0") != 0) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
 const HdrEngineOps kPlatformOps = {
     PlatformOpen,
     PlatformClose,
@@ -294,6 +319,7 @@ const HdrEngineOps kPlatformOps = {
     PlatformVerifyFile,
     PlatformNarrowAddress,
     PlatformIs32Bit,
+    PlatformDebugPropsClear,
 };
 
 const HdrQualificationRecord kEmptyRecord = {};
@@ -362,9 +388,17 @@ int HdrEngine::Open() {
     if (record_count_ == 0 || records_ == nullptr) {
         return kHdrUnqualified;
     }
-    if (ops_.verify_file == nullptr ||
-        !ops_.verify_file(ctx_, kNativeModulePath,
-                          records_[0].nativeModuleSha256)) {
+    bool native_hash_ok = false;
+    if (ops_.verify_file != nullptr) {
+        for (size_t i = 0; i < record_count_; ++i) {
+            if (ops_.verify_file(ctx_, kNativeModulePath,
+                                 records_[i].nativeModuleSha256)) {
+                native_hash_ok = true;
+                break;
+            }
+        }
+    }
+    if (!native_hash_ok) {
         return kHdrDigestMismatch;
     }
     native_handle_ = ops_.open(ctx_, kNativeModulePath, RTLD_NOW | RTLD_LOCAL);
@@ -442,7 +476,8 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
     if (job.cameraId > 1 || job.facing != job.cameraId ||
         job.width != kMaxHdrWidth || job.height != kMaxHdrHeight ||
         job.frameCount != kHdrFrameCount ||
-        job.outMaxBytes < kHdrFrameBytes) {
+        job.outMaxBytes < kHdrFrameBytes ||
+        (job.flags & 0xffff00f8u) != 0) {
         return kHdrInvalid;
     }
     const HdrQualificationRecord *record = FindRecord(job);
@@ -455,6 +490,10 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
     }
     if (!VerifyCalibration(*record)) {
         return kHdrCalibrationMissing;
+    }
+    if (ops_.debug_props_clear == nullptr ||
+        !ops_.debug_props_clear(ctx_)) {
+        return kHdrUnqualified;
     }
     if (!__sync_bool_compare_and_swap(&g_in_flight, 0, 1)) {
         return kHdrBusy;
@@ -532,7 +571,7 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
         if (!valid) {
             result = kHdrInvalid;
         } else {
-            prefix->rotationCandidate = (job.flags >> 8) & 0xff;
+            prefix->rotationCandidate = 0u;
             prefix->word1c4 = route == kRouteRearArcSoft ? 2u : 0u;
             prefix->isoCandidate = 0u;
             memset(out, kOutputPoison, frame_bytes);
@@ -575,7 +614,8 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
 }
 
 void HdrEngine::Close() {
-    if (!opened_ || in_flight_) {
+    if (!opened_ || in_flight_ ||
+        __sync_add_and_fetch(&g_in_flight, 0) != 0) {
         return;
     }
     if (native_handle_ != nullptr && ops_.close != nullptr) {

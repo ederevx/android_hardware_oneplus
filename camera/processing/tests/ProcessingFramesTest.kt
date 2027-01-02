@@ -961,7 +961,7 @@ private fun hdrJobValues(cameraId: Int = 0): IntArray {
     values[2] = ProcessingLimits.HDR_WIDTH
     values[3] = ProcessingLimits.HDR_HEIGHT
     values[4] = HDR_FRAME_BYTES
-    values[5] = 0x0103
+    values[5] = 0x0003
     values[6] = 0x696d7833
     values[7] = if (cameraId == 0) 0x39380000 else 0x37310000
     values[8] = -2
@@ -1034,6 +1034,13 @@ private fun testHdrRequestValidation() {
     check(
         ProcessingLimits.checkRequest(
             hdrRequest(job = hdrJobValues().also { it[7] = 0x37310000 }),
+            inputBytes,
+            HDR_FRAME_BYTES
+        ) == ProcessingStatus.INVALID_FRAME
+    )
+    check(
+        ProcessingLimits.checkRequest(
+            hdrRequest(job = hdrJobValues().also { it[5] = 0x0103 }),
             inputBytes,
             HDR_FRAME_BYTES
         ) == ProcessingStatus.INVALID_FRAME

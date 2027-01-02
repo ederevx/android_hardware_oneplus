@@ -92,6 +92,7 @@ struct HdrEngineOps {
                         const uint8_t expected[32]);
     bool (*narrow_address)(void *ctx, const void *ptr, uint32_t *out);
     bool (*is_32bit)(void *ctx);
+    bool (*debug_props_clear)(void *ctx);
 };
 
 const HdrEngineOps &PlatformHdrEngineOps();

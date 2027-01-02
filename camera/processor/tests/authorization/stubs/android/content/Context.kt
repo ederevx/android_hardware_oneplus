@@ -22,6 +22,17 @@ import android.content.pm.PackageManager
 class Intent(val action: String)
 
 open class Context {
+    private val preferences = mutableMapOf<String, SharedPreferences>()
+
     open var packageManager: PackageManager = PackageManager()
     open val applicationContext: Context? get() = this
+
+    open fun getSharedPreferences(
+        name: String,
+        mode: Int
+    ): SharedPreferences = preferences.getOrPut(name) { SharedPreferences() }
+
+    companion object {
+        const val MODE_PRIVATE = 0
+    }
 }

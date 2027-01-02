@@ -299,7 +299,7 @@ object ProcessingLimits {
             return false
         }
         val rotation = (flags ushr 8) and 0xff
-        if (rotation > 359) {
+        if (rotation != 0) {
             return false
         }
         if (values[6] != HDR_SENSOR_REAR_FIRST) {

@@ -133,27 +133,19 @@ internal class ProcessingSession(
                 return@withLock
             }
 
-            val inputs = ArrayList<FrameBuffers>(request.inputs.frames.size)
-            for (frame in request.inputs.frames) {
-                val buffers = try {
-                    FrameBuffers.map(frame, inputMemory)
-                } catch (error: RuntimeException) {
-                    Log.w(TAG, "input mapping failed", error)
-                    status = ProcessingStatus.INVALID_FRAME
-                    cleanup = {
-                        try {
-                            closeInputs(inputs)
-                        } finally {
-                            try {
-                                outputMemory.close()
-                            } finally {
-                                backend.close()
-                            }
-                        }
+            val inputs = try {
+                FrameBuffers.mapAll(request.inputs.frames, inputMemory)
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "input mapping failed", error)
+                status = ProcessingStatus.INVALID_FRAME
+                cleanup = {
+                    try {
+                        outputMemory.close()
+                    } finally {
+                        backend.close()
                     }
-                    return@withLock
                 }
-                inputs.add(buffers)
+                return@withLock
             }
 
             val output = try {

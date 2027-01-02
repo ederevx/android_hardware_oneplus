@@ -18,17 +18,58 @@
 
 package org.lineageos.opcamera.processor
 
+import android.content.Context
 import org.lineageos.opcamera.processing.FrameProcessor
 import org.lineageos.opcamera.processing.ProcessingRequest
 
+internal object HdrQuarantine {
+    const val MAX_CONSECUTIVE_WATCHDOG_KILLS = 2
+    private const val PREFS = "opcamera_hdr_quarantine"
+    private const val KEY = "consecutive_watchdog_kills"
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun isQuarantined(context: Context?): Boolean =
+        context != null &&
+            prefs(context).getInt(KEY, 0) >= MAX_CONSECUTIVE_WATCHDOG_KILLS
+
+    fun recordWatchdogKill(context: Context?) {
+        if (context == null) {
+            return
+        }
+        val preferences = prefs(context)
+        val count = preferences.getInt(KEY, 0)
+        val next = if (count >= MAX_CONSECUTIVE_WATCHDOG_KILLS) {
+            count
+        } else {
+            count + 1
+        }
+        preferences.edit().putInt(KEY, next).commit()
+    }
+
+    fun recordSuccess(context: Context?) {
+        if (context == null) {
+            return
+        }
+        val preferences = prefs(context)
+        if (preferences.getInt(KEY, 0) != 0) {
+            preferences.edit().putInt(KEY, 0).commit()
+        }
+    }
+}
+
 internal object HdrBackendFactory {
-    fun create(request: ProcessingRequest): FrameProcessor? {
+    fun create(context: Context?, request: ProcessingRequest): FrameProcessor? {
         if (!HdrJobMetadata.isHdr(request.metadata)) {
+            return null
+        }
+        if (HdrQuarantine.isQuarantined(context)) {
             return null
         }
         if (!HdrNativeLoader.ensureLoaded()) {
             return null
         }
-        return HdrFrameProcessor.open(HdrFrameBridge(), request)
+        return HdrFrameProcessor.open(HdrFrameBridge(), request, context)
     }
 }

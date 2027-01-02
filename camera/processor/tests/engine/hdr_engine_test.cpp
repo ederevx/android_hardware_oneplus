@@ -37,6 +37,7 @@ struct FakeState {
     int wrapper_calls = 0;
     int init_calls = 0;
     bool verify_result = true;
+    bool debug_props_clear = true;
     bool nested_busy = false;
     bool write_output = true;
     int nested_result = -1;
@@ -91,7 +92,7 @@ void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
         }
     }
     if (job->frameCount == 3 && job->word1c4 == 2 &&
-        job->isoCandidate == 0 && job->rotationCandidate == 90 &&
+        job->isoCandidate == 0 && job->rotationCandidate == 0 &&
         memcmp(job->name04, "imx398\0\0", 8) == 0 &&
         memcmp(job->name24, "imx398\0\0", 8) == 0 &&
         order[0] == 0 && order[1] == 2 && order[2] == 1) {
@@ -149,6 +150,10 @@ bool FakeIs32Bit(void *) {
     return true;
 }
 
+bool FakeDebugPropsClear(void *) {
+    return g_state->debug_props_clear;
+}
+
 HdrEngineOps MakeOps() {
     HdrEngineOps ops = {};
     ops.open = FakeOpen;
@@ -160,6 +165,7 @@ HdrEngineOps MakeOps() {
     ops.verify_file = FakeVerify;
     ops.narrow_address = FakeNarrow;
     ops.is_32bit = FakeIs32Bit;
+    ops.debug_props_clear = FakeDebugPropsClear;
     return ops;
 }
 
@@ -191,7 +197,7 @@ HdrJob MakeJob() {
     job.width = kMaxHdrWidth;
     job.height = kMaxHdrHeight;
     job.outMaxBytes = kHdrFrameBytes;
-    job.flags = (90u << 8) | 0x3;
+    job.flags = 0x3;
     job.frameCount = 3;
     memcpy(job.sensorName, "imx398\0\0", 8);
     memcpy(job.digest, kNativeHash, 32);
@@ -329,6 +335,22 @@ int Run() {
         if (engine.Open() != kHdrDigestMismatch) {
             failures += Fail("nativeHashMismatch");
         }
+    }
+    {
+        FakeState props_state;
+        props_state.out_ptr = output;
+        props_state.debug_props_clear = false;
+        g_state = &props_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(job, frames, output) != kHdrUnqualified) {
+            failures += Fail("debugPropsBlocked");
+        }
+        if (props_state.wrapper_calls != 0) {
+            failures += Fail("debugPropsNoWrapper");
+        }
+        engine.Close();
     }
     {
         FakeState deadline_state;

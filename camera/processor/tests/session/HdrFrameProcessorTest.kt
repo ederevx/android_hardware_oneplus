@@ -6,6 +6,7 @@
 
 package org.lineageos.opcamera.processor
 
+import android.content.Context
 import java.nio.ByteBuffer
 import org.lineageos.opcamera.processing.FrameBuffers
 import org.lineageos.opcamera.processing.FrameFormat
@@ -60,7 +61,7 @@ private fun hdrJobValues(): IntArray {
     values[2] = ProcessingLimits.HDR_WIDTH
     values[3] = ProcessingLimits.HDR_HEIGHT
     values[4] = ProcessingLimits.HDR_FRAME_BYTES
-    values[5] = 0x0103
+    values[5] = 0x0003
     values[6] = ProcessingLimits.HDR_SENSOR_REAR_FIRST
     values[7] = ProcessingLimits.HDR_SENSOR_REAR_SECOND
     values[8] = -2
@@ -80,7 +81,7 @@ private fun hdrJobValues(): IntArray {
     return values
 }
 
-private fun hdrRequest(): ProcessingRequest {
+private fun hdrRequest(job: IntArray = hdrJobValues()): ProcessingRequest {
     val frame = hdrSpec()
     return ProcessingRequest(
         FrameSetSpec(listOf(frame, frame, frame)),
@@ -102,7 +103,7 @@ private fun hdrRequest(): ProcessingRequest {
                 ProcessingMetadata.TYPE_INT_ARRAY,
                 0,
                 0f,
-                hdrJobValues()
+                job
             ),
             MetadataEntry(
                 ProcessingMetadata.KEY_HDR_DIGEST,
@@ -221,6 +222,32 @@ private fun testProcessorOpenAndClose() {
     )
 }
 
+private fun testRotationRejected() {
+    val request = hdrRequest(
+        hdrJobValues().also { it[5] = 0x0103 }
+    )
+    check(
+        HdrJobMetadata.parse(
+            request.metadata,
+            request.inputs.frames,
+            request.output
+        ) == null
+    )
+}
+
+private fun testQuarantineAfterTwoKills() {
+    val context = Context()
+    check(!HdrQuarantine.isQuarantined(context))
+    HdrQuarantine.recordWatchdogKill(context)
+    check(!HdrQuarantine.isQuarantined(context))
+    HdrQuarantine.recordWatchdogKill(context)
+    check(HdrQuarantine.isQuarantined(context))
+    HdrQuarantine.recordWatchdogKill(context)
+    check(HdrQuarantine.isQuarantined(context))
+    HdrQuarantine.recordSuccess(context)
+    check(!HdrQuarantine.isQuarantined(context))
+}
+
 private fun testCapabilitiesParse() {
     val valid = "hdr|0|4608|3456|YUV_420_888|" +
         "af31ff17eface3edfa9768ae841a3367a354472e944935c7c5db5ce294dd9a90"
@@ -252,6 +279,8 @@ fun main() {
     val cases = listOf(
         "codecRoundTrip" to ::testCodecRoundTrip,
         "metadataCanonicalOrder" to ::testMetadataCanonicalOrder,
+        "rotationRejected" to ::testRotationRejected,
+        "quarantineAfterTwoKills" to ::testQuarantineAfterTwoKills,
         "processorOpenAndClose" to ::testProcessorOpenAndClose,
         "capabilitiesParse" to ::testCapabilitiesParse
     )

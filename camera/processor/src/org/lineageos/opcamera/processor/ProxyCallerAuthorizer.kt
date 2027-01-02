@@ -23,7 +23,10 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Binder
 
-internal class ProxyCallerAuthorizer(context: Context) {
+internal class ProxyCallerAuthorizer(
+    context: Context,
+    private val allowedPackages: Set<String> = ProxyCallerPolicy.ALLOWED_PACKAGES
+) {
     private val pm = context.packageManager
 
     fun enforce(operation: String) {
@@ -51,7 +54,8 @@ internal class ProxyCallerAuthorizer(context: Context) {
                             pm.checkSignatures(
                                 packageName,
                                 "android"
-                            ) == PackageManager.SIGNATURE_MATCH
+                            ) == PackageManager.SIGNATURE_MATCH,
+                        allowedPackages = allowedPackages
                     )
                 }
             } finally {

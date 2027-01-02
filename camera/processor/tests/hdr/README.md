@@ -100,9 +100,8 @@ Current capability gates (fail-closed):
 - Vendor execution (processing and initialization) requires the device-measured
   adb shell identity `u:r:shell:s0`, pinned in `hdr_fixture.h` as
   `kApprovedVendorContext`; there is no command-line or environment override.
-  The production OpCameraProcessor runs as its app-specific
-  `untrusted_app` domain, which this standalone adb-executed fixture does not
-  reproduce. Processing and `init` report `wrong_domain` before loading vendor
+  The production OpCameraProcessor runs in its app-specific `opcamera_processor`
+  domain, which this standalone adb-executed fixture does not reproduce. Processing and `init` report `wrong_domain` before loading vendor
   code in any other context.
 - `arc-process` returns `unknown_abi` before loading. Decompilation now shows
   `hdrApiInit(&engine, 1, unknown_arg)` and
