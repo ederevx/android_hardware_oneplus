@@ -37,8 +37,6 @@ internal data class HdrJobSpec(
     val digest: IntArray,
     val canonicalIndex: IntArray
 ) {
-    val rotation: Int get() = (flags ushr 8) and 0xff
-
     fun toNativeJob(): IntArray {
         val values = IntArray(NATIVE_JOB_INTS)
         values[0] = cameraId

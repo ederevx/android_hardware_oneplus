@@ -65,6 +65,9 @@ void CloseOrDefer(opcamera::hdr::HdrEngine *engine) {
         free(engine);
     } else if (g_deferred_count < kMaxDeferredEngines) {
         g_deferred[g_deferred_count++] = engine;
+    } else {
+        // Retain an engine that cannot close safely while native code may
+        // still be in flight rather than freeing it into a use-after-free.
     }
     UnlockDeferred();
 }

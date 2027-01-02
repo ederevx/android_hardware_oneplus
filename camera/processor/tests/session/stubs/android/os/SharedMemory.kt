@@ -32,8 +32,8 @@ open class SharedMemory(
     var mapFailure: RuntimeException? = null
 
     open fun mapReadWrite(): ByteBuffer {
-        mapFailure?.let { throw it }
         mapCount += 1
+        mapFailure?.let { throw it }
         return buffer.duplicate()
     }
 

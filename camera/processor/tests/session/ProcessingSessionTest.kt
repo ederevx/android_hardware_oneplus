@@ -160,21 +160,6 @@ private fun sampleMetadata(): ProcessingMetadata = ProcessingMetadata(listOf(
     )
 ))
 
-private class FailingMapMemory(
-    size: Int,
-    private val failCall: Int
-) : SharedMemory(size) {
-    private var calls = 0
-
-    override fun mapReadWrite(): ByteBuffer {
-        calls += 1
-        if (calls == failCall) {
-            throw IllegalStateException("map failure at $calls")
-        }
-        return super.mapReadWrite()
-    }
-}
-
 private class OomMapMemory(size: Int) : SharedMemory(size) {
     override fun mapReadWrite(): ByteBuffer {
         throw OutOfMemoryError("map oom")
@@ -1010,12 +995,14 @@ private fun testBeginRequestInvalidLeavesClosedAndNeverCreatesBackend() {
     check(session.process() == ProcessingStatus.NOT_OPEN)
 }
 
-private fun testBeginRequestMappingFailureAfterSomeFramesReleasesOnce() {
+private fun testBeginRequestMappingFailureReleasesOnce() {
     resetBinder(PROXY_UID)
     SharedMemory.resetUnmapCount()
     val backend = SyntheticFrameProcessor()
     val session = newSession(FrameProcessorProvider { backend })
-    val input = FailingMapMemory(3 * REGION_BYTES, 1)
+    val input = SharedMemory(3 * REGION_BYTES).apply {
+        mapFailure = IllegalStateException("input map")
+    }
     val output = SharedMemory(REGION_BYTES)
     val token = FakeToken()
     check(
@@ -1383,8 +1370,8 @@ fun main() {
             ::testOldBeginDeliversSingleFrameAndEmptyMetadata,
         "beginRequestInvalidLeavesClosedAndNeverCreatesBackend" to
             ::testBeginRequestInvalidLeavesClosedAndNeverCreatesBackend,
-        "beginRequestMappingFailureAfterSomeFramesReleasesOnce" to
-            ::testBeginRequestMappingFailureAfterSomeFramesReleasesOnce,
+        "beginRequestMappingFailureReleasesOnce" to
+            ::testBeginRequestMappingFailureReleasesOnce,
         "beginRequestMappingOomReleasesOnce" to
             ::testBeginRequestMappingOomReleasesOnce,
         "beginRequestReleaseOnCloseAndDeathOnce" to

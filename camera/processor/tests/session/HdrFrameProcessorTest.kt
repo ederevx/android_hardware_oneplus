@@ -203,11 +203,11 @@ private fun testMetadataCanonicalOrder() {
 private fun testProcessorOpenAndClose() {
     val request = hdrRequest()
     val closed = TestHdrTransport(openResult = 0L)
-    check(HdrFrameProcessor.open(closed, request) == null)
+    check(HdrFrameProcessor.open(closed, request, Context()) == null)
     check(closed.openCalls == 1)
 
     val transport = TestHdrTransport(openResult = 9L)
-    val processor = HdrFrameProcessor.open(transport, request)
+    val processor = HdrFrameProcessor.open(transport, request, Context())
     check(processor != null)
     processor!!.close()
     processor.close()

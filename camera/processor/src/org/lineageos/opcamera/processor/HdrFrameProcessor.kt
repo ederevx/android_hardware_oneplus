@@ -100,8 +100,8 @@ internal class HdrFrameProcessor private constructor(
         } catch (_: OutOfMemoryError) {
             ProcessingStatus.BACKEND_FAILURE
         } finally {
-            HdrQuarantine.finishJob(context)
             HdrJobGate.stopWatchdog(watchdog)
+            HdrQuarantine.finishJob(context)
             HdrJobGate.release()
         }
     }
@@ -143,7 +143,7 @@ internal class HdrFrameProcessor private constructor(
         fun open(
             transport: HdrFrameTransport,
             request: ProcessingRequest,
-            context: Context? = null
+            context: Context?
         ): HdrFrameProcessor? {
             val job = HdrJobMetadata.parse(
                 request.metadata,

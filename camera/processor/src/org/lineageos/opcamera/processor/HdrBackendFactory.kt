@@ -35,6 +35,9 @@ internal object HdrQuarantine {
         if (context == null) {
             return false
         }
+        if (HdrJobGate.inFlight()) {
+            return true
+        }
         return try {
             val preferences = prefs(context)
             // An outstanding marker is one abnormal termination, including

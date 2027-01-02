@@ -37,21 +37,24 @@ internal object HdrJobGate {
 
     fun tryAcquire(): Boolean = inFlight.compareAndSet(false, true)
 
+    fun inFlight(): Boolean = inFlight.get()
+
     fun release() {
         inFlight.set(false)
     }
 
-    fun startWatchdog(): ScheduledFuture<*>? =
-        try {
+    fun startWatchdog(): ScheduledFuture<*>? {
+        return try {
             val task = Runnable { Process.killProcess(Process.myPid()) }
-            schedulerOverride?.invoke(task) ?: scheduler.schedule(
-                task,
-                DEADLINE_MS,
-                TimeUnit.MILLISECONDS
-            )
+            val override = schedulerOverride
+            if (override != null) {
+                return override(task)
+            }
+            scheduler.schedule(task, DEADLINE_MS, TimeUnit.MILLISECONDS)
         } catch (_: RuntimeException) {
             null
         }
+    }
 
     fun stopWatchdog(future: ScheduledFuture<*>?) {
         future?.cancel(false)
