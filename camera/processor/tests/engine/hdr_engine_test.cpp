@@ -100,7 +100,9 @@ void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
         static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&base[2])),
         static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&base[3])),
     };
-    uint32_t order[3] = {0, 0, 0};
+    uint32_t order[3] = {
+        UINT32_MAX, UINT32_MAX, UINT32_MAX,
+    };
     for (int i = 0; i < 3; ++i) {
         for (int index = 0; index < 4; ++index) {
             if (job->frames[i] == addresses[index]) {
@@ -108,8 +110,14 @@ void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
             }
         }
     }
+    bool selectors_ok = true;
+    for (size_t i = 0; i < 4; ++i) {
+        selectors_ok = selectors_ok &&
+                base[i].formatSelector ==
+                        ::oneplus::hdr::abi::kDescriptorSelectorZero;
+    }
     if (job->frameCount == 3 && job->word1c4 == 2 &&
-        job->rotationCandidate == 0 &&
+        job->rotationCandidate == 0 && selectors_ok &&
         memcmp(job->name04, "imx398\0\0", 8) == 0 &&
         memcmp(job->name24, "imx398\0\0", 8) == 0 &&
         order[0] == 0 && order[1] == 2 && order[2] == 1) {
@@ -362,6 +370,25 @@ int Run() {
         if (success_state.close_calls != 1) {
             failures += Fail("successClose");
         }
+    }
+    {
+        FakeState production_state;
+        production_state.out_ptr = output;
+        g_state = &production_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        HdrJob production_job = MakeJob();
+        for (size_t i = 0; i < kHdrFrameCount; ++i) {
+            production_job.sensitivity[i] = 3200u;
+        }
+        if (engine.Open() != kHdrOk ||
+            engine.Process(production_job, frames, output) != kHdrOk ||
+            production_state.wrapper_calls != 1 ||
+            production_state.wrapper_calls_bit != 1 ||
+            production_state.observed_iso != 0u) {
+            failures += Fail("productionSensitivityAccepted");
+        }
+        engine.Close();
     }
     {
         FakeState state_no_write;

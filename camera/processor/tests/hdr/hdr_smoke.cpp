@@ -724,11 +724,11 @@ Result BuildJob(const Options& options,
     if (job == nullptr || output == nullptr || descriptors == nullptr) {
         return Result::InvalidRequest;
     }
-    if (options.route == Route::RearArcSoft &&
-        calibration != CalibrationMode::Iso617Control) {
-        // Nonzero rear worker ISO enters sensor-pack calibration handling;
-        // the installed raw ISO617 fallback is not a qualified sensor pack.
-        return Result::CalibrationMismatch;
+    const Result calibration_result =
+            CalibrationPolicy::ValidateWorkerCalibration(options.route,
+                                                         calibration);
+    if (calibration_result != Result::Pass) {
+        return calibration_result;
     }
     memset(job, 0, sizeof(*job));
     memcpy(job->name04, request.sensorName, abi::kSensorBytes);
@@ -754,7 +754,7 @@ Result BuildJob(const Options& options,
     }
     job->rotationCandidate = request.rotation;
     job->word1c4 = options.route == Route::RearArcSoft ? 2u : 0u;
-    job->isoCandidate = 0u;
+    job->isoCandidate = options.route == Route::RearArcSoft ? 0u : 100u;
     *output = const_cast<abi::Frame32*>(&descriptors[abi::kFrameCount]);
     return Result::Pass;
 }

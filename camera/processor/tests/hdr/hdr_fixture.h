@@ -156,6 +156,8 @@ class RequestValidator final {
 
 class CalibrationPolicy final {
   public:
+    static Result ValidateWorkerCalibration(Route route,
+                                            CalibrationMode mode);
     static Result Resolve(const abi::RequestV1& request,
                           Route route,
                           CalibrationMode mode,

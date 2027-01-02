@@ -550,6 +550,17 @@ Result RequestValidator::Validate(const abi::RequestV1& request,
     return Result::Pass;
 }
 
+Result CalibrationPolicy::ValidateWorkerCalibration(Route route,
+                                                    CalibrationMode mode) {
+    if (route == Route::RearArcSoft &&
+        mode != CalibrationMode::Iso617Control) {
+        // Nonzero rear worker ISO enters sensor-pack handling; the pinned raw
+        // ISO617 fallback is not a qualified sensor pack.
+        return Result::CalibrationMismatch;
+    }
+    return Result::Pass;
+}
+
 Result CalibrationPolicy::Resolve(const abi::RequestV1& request,
                                   Route route,
                                   CalibrationMode mode,

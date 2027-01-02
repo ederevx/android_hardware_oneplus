@@ -576,6 +576,22 @@ bool JsonStringFormattingEscapes() {
     return true;
 }
 
+bool WorkerCalibrationAuthorizationRejectsUnqualifiedRear() {
+    CHECK(CalibrationPolicy::ValidateWorkerCalibration(
+            Route::RearArcSoft, CalibrationMode::Iso617Control) ==
+          Result::Pass);
+    CHECK(CalibrationPolicy::ValidateWorkerCalibration(
+            Route::RearArcSoft, CalibrationMode::SensorPack) ==
+          Result::CalibrationMismatch);
+    CHECK(CalibrationPolicy::ValidateWorkerCalibration(
+            Route::RearArcSoft, CalibrationMode::NotApplicable) ==
+          Result::CalibrationMismatch);
+    CHECK(CalibrationPolicy::ValidateWorkerCalibration(
+            Route::FrontVisidon, CalibrationMode::NotApplicable) ==
+          Result::Pass);
+    return true;
+}
+
 bool Iso617ControlRejectsWrongSensor() {
     FakeCalibration fake;
     fake.exists = true;
@@ -1521,6 +1537,8 @@ int main() {
     Run("UnreadableCalibrationRejected", UnreadableCalibrationRejected);
     Run("Iso617ControlRequiresExplicitSelection",
         Iso617ControlRequiresExplicitSelection);
+    Run("WorkerCalibrationAuthorizationRejectsUnqualifiedRear",
+        WorkerCalibrationAuthorizationRejectsUnqualifiedRear);
     Run("Iso617ControlRejectsWrongSensor", Iso617ControlRejectsWrongSensor);
     Run("WaitForThreadBaselineAcceptsCurrent",
         WaitForThreadBaselineAcceptsCurrent);
