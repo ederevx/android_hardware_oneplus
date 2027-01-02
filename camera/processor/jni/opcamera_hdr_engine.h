@@ -83,6 +83,7 @@ struct HdrJob {
     int32_t aeComp[3];
     uint64_t exposureNs[3];
     uint32_t sensitivity[3];
+    // Canonical role order: dark, reference, light.
     char sensorName[8];
     uint8_t digest[32];
     uint64_t deadlineMs;

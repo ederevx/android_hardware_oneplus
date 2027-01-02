@@ -17,6 +17,7 @@
  */
 
 #include "opcamera_hdr_engine.h"
+#include "opcamera_hdr_luma.h"
 
 #include <dlfcn.h>
 #include <stdint.h>
@@ -77,6 +78,11 @@ constexpr uint32_t kOpaqueContextBytes = 256;
 constexpr uint8_t kOutputPoison = 0xa5;
 constexpr uint32_t kMinEvidenceDivisor = 64;
 constexpr uint8_t kOutputNeutral = 0x80;
+constexpr size_t kReferenceFrameIndex = 1u;
+constexpr uint32_t kMaxMetadataSensitivity = 100000000u;
+// The qualified IMX398 installation provides the raw ISO617 NCF.
+// Nonzero worker ISO requires a separately qualified sensor-pack path.
+constexpr uint32_t kRearRawCalibrationIso = 0u;
 
 struct PlaneSample {
     uint32_t changed;
@@ -150,6 +156,81 @@ void LogOutputPlanes(const PlaneSample &y, const PlaneSample &uv) {
             static_cast<uint32_t>(uv.last), uv.checksum);
 #else
     (void)y; (void)uv;
+#endif
+}
+
+bool HasValidRearSensitivity(const HdrJob &job) {
+    for (size_t i = 0; i < kHdrFrameCount; ++i) {
+        if (job.sensitivity[i] == 0u ||
+            job.sensitivity[i] > kMaxMetadataSensitivity) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void LogRearInvocation(const HdrJob &job,
+                       const abi::JobPrefix32 &prefix,
+                       uint32_t reference_iso) {
+#ifdef __ANDROID__
+    __android_log_print(
+            ANDROID_LOG_INFO, "OpCameraHdr",
+            "rear invocation iso=[%u,%u,%u] "
+            "referenceIso=%u workerIso=%u "
+            "calibration=raw_iso617 "
+            "expNs=[%llu,%llu,%llu] "
+            "aeComp=[%d,%d,%d] "
+            "order=dark,light,reference "
+            "hdrType=%u rotation=%u selector=%u",
+            job.sensitivity[0],
+            job.sensitivity[1],
+            job.sensitivity[2],
+            reference_iso,
+            prefix.isoCandidate,
+            static_cast<unsigned long long>(job.exposureNs[0]),
+            static_cast<unsigned long long>(job.exposureNs[1]),
+            static_cast<unsigned long long>(job.exposureNs[2]),
+            job.aeComp[0],
+            job.aeComp[1],
+            job.aeComp[2],
+            prefix.word1c4,
+            prefix.rotationCandidate,
+            abi::kDescriptorSelectorZero);
+#else
+    (void)job;
+    (void)prefix;
+    (void)reference_iso;
+#endif
+}
+
+void LogLuma(const char *role,
+             const uint8_t *data,
+             uint32_t width,
+             uint32_t height) {
+    const LumaStats stats = MeasureLuma(data, width, height);
+#ifdef __ANDROID__
+    const uint32_t mean_x100 = stats.count == 0 ? 0u :
+            static_cast<uint32_t>(
+                    (stats.sum * 100u + stats.count / 2u) / stats.count);
+    __android_log_print(
+            ANDROID_LOG_INFO, "OpCameraHdr",
+            "luma role=%s samples=%u meanY_x100=%u min=%u "
+            "p05=%u p50=%u p90=%u p95=%u p99=%u max=%u "
+            "below8_permille=%u below16_permille=%u clip250_permille=%u",
+            role, stats.count, mean_x100,
+            static_cast<uint32_t>(stats.minimum),
+            LumaPercentile(stats, 5u),
+            LumaPercentile(stats, 50u),
+            LumaPercentile(stats, 90u),
+            LumaPercentile(stats, 95u),
+            LumaPercentile(stats, 99u),
+            static_cast<uint32_t>(stats.maximum),
+            Permille(stats.below8, stats.count),
+            Permille(stats.below16, stats.count),
+            Permille(stats.clipped, stats.count));
+#else
+    (void)role;
+    (void)stats;
 #endif
 }
 
@@ -727,6 +808,10 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
         !record->outputValidated) {
         return kHdrUnqualified;
     }
+    if (record->route == kRouteRearArcSoft &&
+        !HasValidRearSensitivity(job)) {
+        return kHdrInvalid;
+    }
     if (memcmp(job.digest, record->nativeModuleSha256, 32) != 0 ||
         memcmp(opened_module_sha256_, record->nativeModuleSha256, 32) != 0) {
         return kHdrDigestMismatch;
@@ -816,7 +901,10 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
         } else {
             prefix->rotationCandidate = 0u;
             prefix->word1c4 = route == kRouteRearArcSoft ? 2u : 0u;
-            prefix->isoCandidate = 0u;
+            prefix->isoCandidate =
+                    route == kRouteRearArcSoft ? kRearRawCalibrationIso : 0u;
+            const uint32_t reference_iso =
+                    job.sensitivity[kReferenceFrameIndex];
             memset(out, kOutputPoison, frame_bytes);
             const uint64_t now = ops_.monotonic_ms == nullptr ?
                     0 : ops_.monotonic_ms(ctx_);
@@ -831,6 +919,12 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
                 result = kHdrFailure;
             } else {
                 WrapperFn wrapper = reinterpret_cast<WrapperFn>(entry);
+                if (route == kRouteRearArcSoft) {
+                    LogLuma("dark", frames[0], job.width, job.height);
+                    LogLuma("reference", frames[1], job.width, job.height);
+                    LogLuma("light", frames[2], job.width, job.height);
+                    LogRearInvocation(job, *prefix, reference_iso);
+                }
                 LogOutputDescriptor(descriptors[3], y_bytes, uv_bytes);
                 wrapper(prefix, &descriptors[3], opaque);
                 const uint64_t after = ops_.monotonic_ms == nullptr ?
@@ -838,6 +932,9 @@ int HdrEngine::Process(const HdrJob &job, const uint8_t *const frames[3],
                 if (after > deadline) {
                     result = kHdrDeadline;
                 } else {
+                    if (route == kRouteRearArcSoft) {
+                        LogLuma("output", out, job.width, job.height);
+                    }
                     const PlaneSample y = SamplePlane(out, y_bytes);
                     const PlaneSample uv = SamplePlane(out + y_bytes, uv_bytes);
                     LogOutputPlanes(y, uv);

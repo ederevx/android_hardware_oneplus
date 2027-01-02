@@ -5,6 +5,7 @@
  */
 
 #include "opcamera_hdr_engine.h"
+#include "opcamera_hdr_luma.h"
 #include "include/op_hdr_abi.h"
 
 #include <stdint.h>
@@ -64,6 +65,7 @@ struct FakeState {
     const uint8_t **nested_frames = nullptr;
     uint8_t *nested_out = nullptr;
     uint32_t wrapper_calls_bit = 0;
+    uint32_t observed_iso = 0;
 };
 
 FakeState *g_state = nullptr;
@@ -88,6 +90,7 @@ void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
     if (job == nullptr || output == nullptr || context == nullptr) {
         return;
     }
+    g_state->observed_iso = job->isoCandidate;
     // Record the observed descriptor order by comparing the low 32-bit
     // addresses of the four stack descriptors surrounding output.
     const ::oneplus::hdr::abi::Frame32 *base = output - 3;
@@ -106,7 +109,7 @@ void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
         }
     }
     if (job->frameCount == 3 && job->word1c4 == 2 &&
-        job->isoCandidate == 0 && job->rotationCandidate == 0 &&
+        job->rotationCandidate == 0 &&
         memcmp(job->name04, "imx398\0\0", 8) == 0 &&
         memcmp(job->name24, "imx398\0\0", 8) == 0 &&
         order[0] == 0 && order[1] == 2 && order[2] == 1) {
@@ -149,7 +152,9 @@ void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
 
 void *FakeSym(void *, void *, const char *name) {
     ++g_state->sym_calls;
-    if (name != nullptr && strcmp(name, "do_hdr") == 0) {
+    if (name != nullptr &&
+        (strcmp(name, "do_hdr") == 0 ||
+         strcmp(name, "do_vdhdr") == 0)) {
         return reinterpret_cast<void *>(&FakeWrapper);
     }
     return reinterpret_cast<void *>(&FakeInit);
@@ -248,6 +253,15 @@ HdrJob MakeJob() {
     job.outMaxBytes = kHdrFrameBytes;
     job.flags = 0x3;
     job.frameCount = 3;
+    job.exposureNs[0] = 14995398u;
+    job.exposureNs[1] = 59990824u;
+    job.exposureNs[2] = 239990992u;
+    job.sensitivity[0] = 400u;
+    job.sensitivity[1] = 3200u;
+    job.sensitivity[2] = 6400u;
+    job.aeComp[0] = -2;
+    job.aeComp[1] = 0;
+    job.aeComp[2] = 2;
     memcpy(job.sensorName, "imx398\0\0", 8);
     memcpy(job.digest, kNativeHash, 32);
     job.deadlineMs = 5000;
@@ -266,13 +280,25 @@ int Run() {
     HdrEngineOps ops = MakeOps();
     HdrQualificationRecord record = MakeRecord();
     HdrJob job = MakeJob();
-    uint8_t frames_storage[3][64] = {};
+    uint8_t *frames_storage[3] = {
+        static_cast<uint8_t *>(malloc(kHdrFrameBytes)),
+        static_cast<uint8_t *>(malloc(kHdrFrameBytes)),
+        static_cast<uint8_t *>(malloc(kHdrFrameBytes)),
+    };
     const uint8_t *frames[3] = {
         frames_storage[0], frames_storage[1], frames_storage[2]
     };
     uint8_t *output = static_cast<uint8_t *>(malloc(kHdrFrameBytes));
-    if (output == nullptr) {
+    if (output == nullptr || frames_storage[0] == nullptr ||
+        frames_storage[1] == nullptr || frames_storage[2] == nullptr) {
+        free(frames_storage[0]);
+        free(frames_storage[1]);
+        free(frames_storage[2]);
+        free(output);
         return 1;
+    }
+    for (uint8_t *frame : frames_storage) {
+        memset(frame, 0x3c, kHdrFrameBytes);
     }
     state.out_ptr = output;
 
@@ -313,13 +339,24 @@ int Run() {
         if (engine.Open() != kHdrOk) {
             failures += Fail("openSuccess");
         }
+        const LumaStats input_before =
+                MeasureLuma(frames[0], kMaxHdrWidth, kMaxHdrHeight);
         success_state.engine = &engine;
         if (engine.Process(job, frames, output) != kHdrOk) {
             failures += Fail("processSuccess");
         }
         if (success_state.wrapper_calls != 1 ||
-            success_state.wrapper_calls_bit != 1) {
+            success_state.wrapper_calls_bit != 1 ||
+            success_state.observed_iso != 0) {
             failures += Fail("wrapperLayout");
+        }
+        const LumaStats input_after =
+                MeasureLuma(frames[0], kMaxHdrWidth, kMaxHdrHeight);
+        if (input_before.count != input_after.count ||
+            input_before.sum != input_after.sum ||
+            input_before.maximum != input_after.maximum ||
+            input_before.minimum != input_after.minimum) {
+            failures += Fail("lumaInputBuffersUnmodified");
         }
         engine.Close();
         if (success_state.close_calls != 1) {
@@ -698,6 +735,123 @@ int Run() {
         }
         engine.Close();
     }
+    {
+        const uint32_t bad_values[] = {
+            0u, 0u, 0u, UINT32_MAX, 100000001u
+        };
+        const size_t indices[] = {1u, 0u, 2u, 1u, 1u};
+        const char *names[] = {
+            "rearZeroReferenceIsoRejected",
+            "rearZeroDarkIsoRejected",
+            "rearZeroLightIsoRejected",
+            "rearWrappedNegativeIsoRejected",
+            "rearSensitivityAboveMetadataLimitRejected",
+        };
+        for (size_t i = 0; i < 5; ++i) {
+            FakeState invalid_iso_state;
+            invalid_iso_state.out_ptr = output;
+            g_state = &invalid_iso_state;
+            HdrEngine engine;
+            InitEngine(&engine, ops, &record, 1);
+            HdrJob invalid = job;
+            invalid.sensitivity[indices[i]] = bad_values[i];
+            if (engine.Open() != kHdrOk ||
+                engine.Process(invalid, frames, output) != kHdrInvalid ||
+                invalid_iso_state.wrapper_calls != 0) {
+                failures += Fail(names[i]);
+            }
+            engine.Close();
+        }
+    }
+    {
+        FakeState front_state;
+        front_state.out_ptr = output;
+        g_state = &front_state;
+        HdrQualificationRecord front_record = record;
+        front_record.route = kRouteFrontVisidon;
+        front_record.cameraId = 1;
+        front_record.facing = 1;
+        memcpy(front_record.sensorName, "imx371\0\0", 8);
+        memcpy(front_record.calibrationSha256, kFrontPack, 32);
+        HdrJob front_job = job;
+        front_job.cameraId = 1;
+        front_job.facing = 1;
+        memcpy(front_job.sensorName, "imx371\0\0", 8);
+        HdrEngine engine;
+        InitEngine(&engine, ops, &front_record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(front_job, frames, output) != kHdrOk ||
+            front_state.wrapper_calls != 1 ||
+            front_state.observed_iso != 0) {
+            failures += Fail("frontQualificationUnchanged");
+        }
+        engine.Close();
+    }
+    {
+        const uint32_t width = 64;
+        const uint32_t height = 64;
+        uint8_t bytes[64 * 64];
+        memset(bytes, 0, sizeof(bytes));
+        LumaStats zero = MeasureLuma(bytes, width, height);
+        if (zero.count != 16 || zero.sum != 0 || zero.below8 != 16 ||
+            zero.below16 != 16 || zero.clipped != 0 ||
+            zero.minimum != 0 || zero.maximum != 0 ||
+            LumaPercentile(zero, 50) != 0) {
+            failures += Fail("lumaAllZero");
+        }
+        memset(bytes, 128, sizeof(bytes));
+        LumaStats mid = MeasureLuma(bytes, width, height);
+        if (mid.count != 16 || mid.sum != 16u * 128u ||
+            mid.minimum != 128 || mid.maximum != 128 ||
+            mid.below8 != 0 || mid.below16 != 0 || mid.clipped != 0 ||
+            LumaPercentile(mid, 5) != 128 ||
+            LumaPercentile(mid, 50) != 128 ||
+            LumaPercentile(mid, 99) != 128) {
+            failures += Fail("lumaConstant128");
+        }
+        memset(bytes, 0xa5, sizeof(bytes));
+        LumaStats poison_value = MeasureLuma(bytes, width, height);
+        if (poison_value.count != 16 ||
+            poison_value.sum != 16u * 0xa5u ||
+            poison_value.minimum != 0xa5 ||
+            poison_value.maximum != 0xa5 ||
+            poison_value.clipped != 0) {
+            failures += Fail("lumaConstant165");
+        }
+        memset(bytes, 255, sizeof(bytes));
+        LumaStats clipped = MeasureLuma(bytes, width, height);
+        if (clipped.count != 16 || clipped.clipped != 16 ||
+            clipped.below8 != 0 || clipped.below16 != 0 ||
+            clipped.minimum != 255 || clipped.maximum != 255 ||
+            LumaPercentile(clipped, 99) != 255) {
+            failures += Fail("lumaConstant255");
+        }
+        for (uint32_t row = 0; row < height; ++row) {
+            const uint8_t value = row < 16 ? 0 :
+                    (row < 32 ? 64 : (row < 48 ? 128 : 255));
+            memset(bytes + row * width, value, width);
+        }
+        LumaStats mixed = MeasureLuma(bytes, width, height);
+        if (mixed.count != 16 || mixed.sum != 1788u ||
+            mixed.below8 != 4 || mixed.below16 != 4 ||
+            mixed.clipped != 4 || mixed.minimum != 0 ||
+            mixed.maximum != 255 ||
+            LumaPercentile(mixed, 5) != 0 ||
+            LumaPercentile(mixed, 50) != 64 ||
+            LumaPercentile(mixed, 90) != 255 ||
+            LumaPercentile(mixed, 95) != 255 ||
+            LumaPercentile(mixed, 99) != 255 ||
+            Permille(mixed.below8, mixed.count) != 250 ||
+            Permille(mixed.clipped, mixed.count) != 250) {
+            failures += Fail("lumaMixedDistribution");
+        }
+        if (MeasureLuma(nullptr, width, height).count != 0) {
+            failures += Fail("lumaNull");
+        }
+    }
+    free(frames_storage[0]);
+    free(frames_storage[1]);
+    free(frames_storage[2]);
     free(output);
     if (failures == 0) {
         printf("PASS hdr_engine_test\n");

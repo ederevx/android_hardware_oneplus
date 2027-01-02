@@ -146,6 +146,12 @@ OOS and current vendor corpus contains no `ncf_pack_imx398.ncf`; rear
 approved `ncf_pack_imx398.ncf` appears with a pinned hash. Generic
 `ncf_pack.ncf` cannot substitute for it and is not invented as calibration.
 
+The pinned ISO617 fallback is qualified as a raw NCF for the zero-ISO worker
+branch. Nonzero ISO additionally selects sensor-pack handling. Successful
+fallback file opening does not establish a compatible sensor-pack structure.
+A nonzero IMX398 invocation requires independently authenticated and
+format-qualified calibration data or a corrected vendor worker.
+
 ## Device run 932316d and remaining ABI evidence
 
 Device run outputs in `device-run-932316d` established:
