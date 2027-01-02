@@ -127,3 +127,30 @@ cc_test {
         "-Werror",
     ],
 }
+
+cc_test {
+    name: "opcamera_hdr_abi_smoke",
+    owner: "oneplus",
+    vendor: true,
+    compile_multilib: "32",
+
+    srcs: [
+        "tests/hdr/hdr_fixture.cpp",
+        "tests/hdr/hdr_vendor.cpp",
+        "tests/hdr/hdr_smoke.cpp",
+    ],
+
+    local_include_dirs: ["jni/include"],
+    shared_libs: [
+        "libdl",
+    ],
+
+    gtest: false,
+    stl: "none",
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
