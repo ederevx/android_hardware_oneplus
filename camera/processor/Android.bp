@@ -86,7 +86,6 @@ android_app {
     name: "OpCameraProcessor",
     vendor: true,
     compile_multilib: "32",
-    certificate: "platform",
 
     manifest: "AndroidManifest.xml",
     srcs: ["src/**/*.kt"],
