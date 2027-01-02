@@ -115,6 +115,8 @@ Current capability gates (fail-closed):
   unlocks output validation and the next iteration. Fixture loader accounting
   is separate from unobserved vendor-internal `dlopen` references.
 
+Detailed static ELF/disassembly and compiled-fixture ARM verification notes are in `ABI_EVIDENCE.md`.
+
 ## Build and verification
 
 Publish the audited, dependency-complete commits before compiling either the

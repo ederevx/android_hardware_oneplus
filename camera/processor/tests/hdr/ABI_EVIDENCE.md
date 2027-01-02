@@ -1,0 +1,102 @@
+# HDR ABI static and compiled-code evidence
+
+This note records the static ARM/ELF inspection performed for the Phase 1.1
+fixture and the compiled ARM call sequences of the fixture itself. It does not
+promote a candidate to `DEVICE_CONFIRMED`; device execution under an approved
+context is still required.
+
+## Pinned vendor ELF exports
+
+Verified with `readelf --dyn-syms -W` against the hash-pinned vendor corpus:
+
+| Library | Export | Observed kind |
+|---|---|---|
+| `libopcamera_native_modules.so` | `init_op_hdr_module` | FUNC |
+| `libopcamera_native_modules.so` | `init_op_vdhdr_module` | FUNC |
+| `libopcamera_native_modules.so` | `do_hdr` | FUNC |
+| `libopcamera_native_modules.so` | `do_vdhdr` | FUNC |
+| `libarcsoft_hdr_denoise_api.so` | `hdrApiInit` | FUNC |
+| `libarcsoft_hdr_denoise_api.so` | `hdrApiParameterDetect` | FUNC |
+| `libarcsoft_hdr_denoise_api.so` | `hdrApiProcess` | FUNC |
+| `libarcsoft_hdr_denoise_api.so` | `hdrApiUninit` | FUNC |
+| `libVDHDRAPI.so` | `VDHDRGetDefaultParams` | FUNC |
+| `libVDHDRAPI.so` | `VDInitializeHDRWithCores` | FUNC |
+| `libVDHDRAPI.so` | `VDHDR_AddFrame` | FUNC |
+| `libVDHDRAPI.so` | `VDHDR_SetFaceProcessingReferenceFrameMode` | FUNC |
+| `libVDHDRAPI.so` | `VDHDR_Process` | FUNC |
+| `libVDHDRAPI.so` | `VDReleaseHDR` | FUNC |
+
+The native module also exposes `hdrApiInit`, `hdrApiParameterDetect`,
+`hdrApiProcess` and `hdrApiUninit` as ELF `OBJECT` entries; those are data
+records, not callable functions. Callable ArcSoft functions are resolved from
+`libarcsoft_hdr_denoise_api.so`. `NativeSymbolNamesMatchPinnedElf` in the host
+test suite re-checks every literal name above against the pinned libraries.
+
+## Observed vendor call shapes
+
+From the pinned disassembly/decompilation logs (`ghidra-native-hdr.log`,
+`ghidra-native-workers.log`):
+
+- `do_vdhdr(job, output, context)` and `do_hdr(job, output, context)` return
+  void and reject a null first or third argument before dispatching
+  (`if (param_1 != 0 && param_3 != 0)`). The third argument is only checked as
+  a non-null opaque pointer by these wrappers; the fixture passes a guarded
+  live 256-byte context allocation, never null.
+- `do_hdr` copies `job->frameCount` frame descriptors from `job + 0xac` and
+  the output descriptor from the second argument, builds `ArcMessage32`
+  (`0xabe4` bytes) and calls the module dispatch slot with `(module, 1, msg)`.
+  `do_vdhdr` builds `VdMessage32` (`0xb4` bytes) and calls the dispatch slot
+  with `(module, 0, msg)`.
+- The native worker calls `hdrApiParameterDetect` with the observed sequence
+  `(&image, -3, 3, 1, &shot_count, shots)`.
+- `hdrApiProcess` takes four pointer-shaped arguments; the fourth argument's
+  object graph is still unresolved, so direct `arc-process` stays `unknown_abi`.
+- `VDHDRGetDefaultParams` is an ARM-mode function that writes the `0x3c`-byte
+  configuration block through `r0` and returns after advancing `r0`; its exact
+  parameter/return contract does not match the earlier placeholder declaration
+  and remains unresolved. `VDHDR_SetFaceProcessingReferenceFrameMode(r0 mode,
+  r1 context)` clears/sets the reference mode field at `context+0xdbc+0x2c`
+  and returns 0 or 1. `VDInitializeHDRWithCores` consumes a config structure
+  plus several register/stack arguments and returns a pointer/status; exact
+  types and ownership remain unresolved. Direct Visidon calls therefore stay
+  disabled at `unknown_abi`.
+- The module release slot is `module[1]` in the returned `Module32` record; its
+  calling convention and ownership remain unresolved, so the fixture checks
+  that both `module[0]` and `module[1]` point into executable mappings of the
+  pinned native module and never invokes the release slot.
+
+## Compiled fixture ARM verification
+
+Built with the maintained ARM32 vendor target (`opcamera_hdr_abi_smoke`) at
+commit `1353c60`: artifact SHA-256
+`88b57f65687e884af95b128cb31aa9649f2906c437c513ac051e8c57d30b2af7`, ELF32 LSB
+PIE ARM EABI5, `DT_NEEDED` only `libc.so`, `libm.so`, `libdl.so`.
+
+Disassembly of `hdr_vendor.o` (`llvm-objdump -d`) confirms:
+
+- `WrapperProbe::RunJob`: range-checks the route, rejects null job/output/
+  service-context/evidence, initializes `CompletionEvidence`, checks the
+  wrapper function pointer, then loads `r0 = job`, `r1 = output`,
+  `r2 = service_context` and calls `blx` through the resolved symbol. It does
+  not pass a null third argument and returns `EvidenceMissing` with
+  `call_returned = true` and the other completion flags false.
+- `ArcSoftProbe::RunDetect`: copies the prepared image into a guarded record,
+  loads `r0 = guarded image`, `r1 = -3` (`mvn r1, #2`), `r2 = 3`, `r3 = 1`,
+  passes guarded count/shots pointers on the stack, calls `blx`, then checks
+  guard canaries before preserving raw status/count/shots. Counts outside
+  `0..3` return `unknown_abi`; counts 0..2 return `evidence_missing`; only 3
+  can return pass.
+- The compiled object contains the fourteen required symbol-name literals
+  (`do_hdr`, `do_vdhdr`, `init_op_hdr_module`, `init_op_vdhdr_module`,
+  `hdrApiInit`, `hdrApiParameterDetect`, `hdrApiProcess`, `hdrApiUninit`,
+  `VDHDRGetDefaultParams`, `VDInitializeHDRWithCores`, `VDHDR_AddFrame`,
+  `VDHDR_SetFaceProcessingReferenceFrameMode`, `VDHDR_Process`, `VDReleaseHDR`)
+  and the three pinned vendor library paths.
+
+## Remaining device qualifications
+
+The approved execution context, property accessibility, debug-property state,
+NCF file presence, wrapper completion/quiescence/ownership, vendor-internal
+loader reference balance, ArcSoft detection shot result, fourth `hdrApiProcess`
+argument graph, Visidon call/return contracts, release ABI and resource/leak
+acceptance remain device evidence gates. The fixture fails closed on each.
