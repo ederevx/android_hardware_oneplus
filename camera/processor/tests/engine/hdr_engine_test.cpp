@@ -1,0 +1,673 @@
+/*
+ * Copyright (C) 2026 The LineageOS Project
+ * Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "opcamera_hdr_engine.h"
+#include "include/op_hdr_abi.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+namespace {
+
+using namespace opcamera::hdr;
+namespace abi = ::oneplus::hdr::abi;
+
+constexpr uint8_t kIso617[32] = {
+    0x23, 0x0f, 0x0b, 0xdf, 0x1a, 0x9f, 0xce, 0x04,
+    0xc1, 0x75, 0x60, 0xf6, 0x42, 0x27, 0x4d, 0x99,
+    0xaf, 0xc6, 0xb3, 0xd9, 0xfd, 0x21, 0x9e, 0x8b,
+    0x60, 0xd7, 0x5a, 0x8d, 0x29, 0xe9, 0x2d, 0xca
+};
+
+constexpr uint8_t kFrontPack[32] = {
+    0x3a, 0x8a, 0x69, 0x75, 0x55, 0xca, 0x20, 0x2c,
+    0x0e, 0xb9, 0x11, 0xc8, 0x56, 0xa0, 0x2b, 0x7c,
+    0xfe, 0x0c, 0x18, 0x85, 0xe5, 0x25, 0x2f, 0xe3,
+    0x14, 0xcd, 0xa4, 0x89, 0xbe, 0xf9, 0xf6, 0x76
+};
+
+constexpr uint8_t kNativeHash[32] = {
+    0xaf, 0x31, 0xff, 0x17, 0xef, 0xac, 0xe3, 0xed,
+    0xfa, 0x97, 0x68, 0xae, 0x84, 0x1a, 0x33, 0x67,
+    0xa3, 0x54, 0x47, 0x2e, 0x94, 0x49, 0x35, 0xc7,
+    0xc5, 0xdb, 0x5c, 0xe2, 0x94, 0xdd, 0x9a, 0x90
+};
+
+struct FakeState {
+    int open_calls = 0;
+    int close_calls = 0;
+    int sym_calls = 0;
+    int wrapper_calls = 0;
+    int init_calls = 0;
+    bool verify_result = true;
+    bool debug_props_clear = true;
+    bool use_hash_allowlist = false;
+    uint8_t allowed_hash[32] = {};
+    HdrEngine *close_engine = nullptr;
+    bool close_result = false;
+    bool nested_busy = false;
+    bool write_output = true;
+    int nested_result = -1;
+    uint64_t now = 1000;
+    uint64_t now_after = 1000;
+    bool advanced = false;
+    HdrDeviceVariant variant = HdrDeviceVariant::Dumpling;
+    HdrEngine *engine = nullptr;
+    HdrJob nested_job = {};
+    uint8_t *out_ptr = nullptr;
+    const uint8_t **nested_frames = nullptr;
+    uint8_t *nested_out = nullptr;
+    uint32_t wrapper_calls_bit = 0;
+};
+
+FakeState *g_state = nullptr;
+
+void *FakeOpen(void *, const char *, int) {
+    ++g_state->open_calls;
+    return reinterpret_cast<void *>(0x1000);
+}
+
+void FakeClose(void *, void *) {
+    ++g_state->close_calls;
+}
+
+void FakeInit() {
+    ++g_state->init_calls;
+}
+
+void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
+                 ::oneplus::hdr::abi::Frame32 *output,
+                 void *context) {
+    ++g_state->wrapper_calls;
+    if (job == nullptr || output == nullptr || context == nullptr) {
+        return;
+    }
+    // Record the observed descriptor order by comparing the low 32-bit
+    // addresses of the four stack descriptors surrounding output.
+    const ::oneplus::hdr::abi::Frame32 *base = output - 3;
+    const uint32_t addresses[4] = {
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&base[0])),
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&base[1])),
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&base[2])),
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&base[3])),
+    };
+    uint32_t order[3] = {0, 0, 0};
+    for (int i = 0; i < 3; ++i) {
+        for (int index = 0; index < 4; ++index) {
+            if (job->frames[i] == addresses[index]) {
+                order[i] = static_cast<uint32_t>(index);
+            }
+        }
+    }
+    if (job->frameCount == 3 && job->word1c4 == 2 &&
+        job->isoCandidate == 0 && job->rotationCandidate == 0 &&
+        memcmp(job->name04, "imx398\0\0", 8) == 0 &&
+        memcmp(job->name24, "imx398\0\0", 8) == 0 &&
+        order[0] == 0 && order[1] == 2 && order[2] == 1) {
+        g_state->wrapper_calls_bit = 1;
+    }
+    if (g_state->write_output && g_state->out_ptr != nullptr) {
+        memset(g_state->out_ptr, 0x3c, kHdrFrameBytes);
+    }
+    if (g_state->close_engine != nullptr) {
+        g_state->close_result = g_state->close_engine->Close();
+        g_state->close_engine = nullptr;
+    }
+    if (g_state->nested_busy && g_state->engine != nullptr &&
+        g_state->nested_frames != nullptr) {
+        g_state->nested_result = g_state->engine->Process(
+                g_state->nested_job, g_state->nested_frames,
+                g_state->nested_out);
+    }
+}
+
+void *FakeSym(void *, void *, const char *name) {
+    ++g_state->sym_calls;
+    if (name != nullptr && strcmp(name, "do_hdr") == 0) {
+        return reinterpret_cast<void *>(&FakeWrapper);
+    }
+    return reinterpret_cast<void *>(&FakeInit);
+}
+
+const char *FakeError(void *) {
+    return "fake";
+}
+
+const char *FakeSource(void *, void *) {
+    return "/vendor/lib/libopcamera_native_modules.so";
+}
+
+uint64_t FakeMonotonic(void *) {
+    if (!g_state->advanced) {
+        g_state->advanced = true;
+        return g_state->now;
+    }
+    return g_state->now_after;
+}
+
+bool FakeVerify(void *, const char *, const uint8_t expected[32]) {
+    if (!g_state->verify_result) {
+        return false;
+    }
+    if (!g_state->use_hash_allowlist) {
+        return true;
+    }
+    return memcmp(expected, g_state->allowed_hash, 32) == 0;
+}
+
+bool FakeNarrow(void *, const void *ptr, uint32_t *out) {
+    if (ptr == nullptr || out == nullptr) {
+        return false;
+    }
+    *out = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr));
+    return true;
+}
+
+bool FakeIs32Bit(void *) {
+    return true;
+}
+
+bool FakeDebugPropsClear(void *) {
+    return g_state->debug_props_clear;
+}
+
+HdrDeviceVariant FakeReadDeviceVariant(void *) {
+    return g_state->variant;
+}
+
+HdrEngineOps MakeOps() {
+    HdrEngineOps ops = {};
+    ops.open = FakeOpen;
+    ops.close = FakeClose;
+    ops.sym = FakeSym;
+    ops.error = FakeError;
+    ops.symbol_source = FakeSource;
+    ops.monotonic_ms = FakeMonotonic;
+    ops.verify_file = FakeVerify;
+    ops.narrow_address = FakeNarrow;
+    ops.is_32bit = FakeIs32Bit;
+    ops.debug_props_clear = FakeDebugPropsClear;
+    ops.read_device_variant = FakeReadDeviceVariant;
+    return ops;
+}
+
+HdrQualificationRecord MakeRecord() {
+    HdrQualificationRecord record = {};
+    record.variant = HdrDeviceVariant::Dumpling;
+    record.route = kRouteRearArcSoft;
+    record.cameraId = 0;
+    record.facing = 0;
+    record.width = kMaxHdrWidth;
+    record.height = kMaxHdrHeight;
+    memcpy(record.sensorName, "imx398\0\0", 8);
+    memcpy(record.nativeModuleSha256, kNativeHash, 32);
+    memcpy(record.calibrationSha256, kIso617, 32);
+    record.wrapperCompletionProven = true;
+    record.outputValidated = true;
+    return record;
+}
+
+void InitEngine(HdrEngine *engine, const HdrEngineOps &ops,
+                const HdrQualificationRecord *records, size_t count) {
+    memset(engine, 0, sizeof(*engine));
+    engine->Init(ops, nullptr, records, count);
+}
+
+HdrJob MakeJob() {
+    HdrJob job = {};
+    job.cameraId = 0;
+    job.facing = 0;
+    job.width = kMaxHdrWidth;
+    job.height = kMaxHdrHeight;
+    job.outMaxBytes = kHdrFrameBytes;
+    job.flags = 0x3;
+    job.frameCount = 3;
+    memcpy(job.sensorName, "imx398\0\0", 8);
+    memcpy(job.digest, kNativeHash, 32);
+    job.deadlineMs = 5000;
+    return job;
+}
+
+int Fail(const char *name) {
+    printf("FAIL %s\n", name);
+    return 1;
+}
+
+int Run() {
+    int failures = 0;
+    FakeState state;
+    g_state = &state;
+    HdrEngineOps ops = MakeOps();
+    HdrQualificationRecord record = MakeRecord();
+    HdrJob job = MakeJob();
+    uint8_t frames_storage[3][64] = {};
+    const uint8_t *frames[3] = {
+        frames_storage[0], frames_storage[1], frames_storage[2]
+    };
+    uint8_t *output = static_cast<uint8_t *>(malloc(kHdrFrameBytes));
+    if (output == nullptr) {
+        return 1;
+    }
+    state.out_ptr = output;
+
+    {
+        FakeState empty_state;
+        g_state = &empty_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, nullptr, 0);
+        if (engine.Open() != kHdrUnqualified) {
+            failures += Fail("unqualifiedOpen");
+        }
+        if (empty_state.open_calls != 0) {
+            failures += Fail("unqualifiedDoesNotLoad");
+        }
+    }
+    g_state = &state;
+    {
+        HdrQualificationRecord disabled = record;
+        disabled.wrapperCompletionProven = false;
+        FakeState disabled_state;
+        disabled_state.out_ptr = output;
+        g_state = &disabled_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &disabled, 1);
+        if (engine.Open() != kHdrUnqualified ||
+            disabled_state.open_calls != 0 ||
+            disabled_state.wrapper_calls != 0) {
+            failures += Fail("unprovenRecordRejected");
+        }
+    }
+    g_state = &state;
+    {
+        FakeState success_state;
+        success_state.out_ptr = output;
+        g_state = &success_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrOk) {
+            failures += Fail("openSuccess");
+        }
+        success_state.engine = &engine;
+        if (engine.Process(job, frames, output) != kHdrOk) {
+            failures += Fail("processSuccess");
+        }
+        if (success_state.wrapper_calls != 1 ||
+            success_state.wrapper_calls_bit != 1) {
+            failures += Fail("wrapperLayout");
+        }
+        engine.Close();
+        if (success_state.close_calls != 1) {
+            failures += Fail("successClose");
+        }
+    }
+    {
+        FakeState state_no_write;
+        state_no_write.out_ptr = output;
+        state_no_write.write_output = false;
+        g_state = &state_no_write;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(job, frames, output) != kHdrOutputInvalid) {
+            failures += Fail("outputInvalid");
+        }
+        engine.Close();
+    }
+    {
+        FakeState busy_state;
+        busy_state.out_ptr = output;
+        busy_state.nested_busy = true;
+        busy_state.nested_job = job;
+        busy_state.nested_frames = frames;
+        busy_state.nested_out = output;
+        g_state = &busy_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrOk) {
+            failures += Fail("busyOpen");
+        }
+        busy_state.engine = &engine;
+        if (engine.Process(job, frames, output) != kHdrOk ||
+            busy_state.nested_result != kHdrBusy) {
+            failures += Fail("busyRejected");
+        }
+        engine.Close();
+    }
+    {
+        FakeState digest_state;
+        digest_state.out_ptr = output;
+        g_state = &digest_state;
+        HdrJob wrong = job;
+        wrong.digest[0] ^= 0xff;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(wrong, frames, output) != kHdrDigestMismatch) {
+            failures += Fail("digestMismatch");
+        }
+        engine.Close();
+    }
+    {
+        FakeState verify_state;
+        verify_state.out_ptr = output;
+        verify_state.verify_result = false;
+        g_state = &verify_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrDigestMismatch) {
+            failures += Fail("nativeHashMismatch");
+        }
+    }
+    {
+        FakeState props_state;
+        props_state.out_ptr = output;
+        props_state.debug_props_clear = false;
+        g_state = &props_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(job, frames, output) != kHdrUnqualified) {
+            failures += Fail("debugPropsBlocked");
+        }
+        if (props_state.wrapper_calls != 0) {
+            failures += Fail("debugPropsNoWrapper");
+        }
+        engine.Close();
+    }
+    {
+        if (ClassifyHdrDeviceVariant("17801", "dumpling", "ok") !=
+            HdrDeviceVariant::Dumpling ||
+            ClassifyHdrDeviceVariant("17801", "", "") !=
+            HdrDeviceVariant::Dumpling ||
+            ClassifyHdrDeviceVariant("16859", "cheeseburger", "ok") !=
+            HdrDeviceVariant::Cheeseburger ||
+            ClassifyHdrDeviceVariant("17801", "cheeseburger", "ok") !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant("17801", "dumpling", "partial:dumpling") !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant("", "dumpling", "ok") !=
+            HdrDeviceVariant::Dumpling ||
+            ClassifyHdrDeviceVariant("", "cheeseburger", "ok") !=
+            HdrDeviceVariant::Cheeseburger ||
+            ClassifyHdrDeviceVariant("", "dumpling", "") !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant("", "", "ok") !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant("", "dumpling", "partial:dumpling") !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant("", "unknown", "ok") !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant("", nullptr, "ok") !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant("", "dumpling", nullptr) !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant(nullptr, "dumpling", "ok") !=
+            HdrDeviceVariant::Dumpling ||
+            ClassifyHdrDeviceVariant("99999", "dumpling", "ok") !=
+            HdrDeviceVariant::Unknown) {
+            failures += Fail("projectNameVariantClassification");
+        }
+    }
+    {
+        FakeState variant_state;
+        variant_state.out_ptr = output;
+        variant_state.variant = HdrDeviceVariant::Cheeseburger;
+        g_state = &variant_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrUnqualified ||
+            variant_state.open_calls != 0 ||
+            variant_state.wrapper_calls != 0) {
+            failures += Fail("cheeseburgerRejected");
+        }
+        engine.Close();
+    }
+    {
+        FakeState variant_state;
+        variant_state.out_ptr = output;
+        variant_state.variant = HdrDeviceVariant::Unknown;
+        g_state = &variant_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrUnqualified ||
+            variant_state.open_calls != 0 ||
+            variant_state.wrapper_calls != 0) {
+            failures += Fail("unknownVariantRejected");
+        }
+        engine.Close();
+    }
+    {
+        FakeState candidate_state;
+        candidate_state.out_ptr = output;
+        candidate_state.variant = HdrDeviceVariant::Dumpling;
+        g_state = &candidate_state;
+        const HdrQualificationRecord *candidates = HdrCandidateRecords();
+        const size_t count = HdrCandidateRecordCount();
+        if (candidates == nullptr || count != 4) {
+            failures += Fail("candidateTableSize");
+        } else {
+            const HdrQualificationRecord *records[2][2] = {};
+            bool unique = true;
+            for (size_t i = 0; i < count; ++i) {
+                const int v = static_cast<int>(candidates[i].variant);
+                const int c = static_cast<int>(candidates[i].cameraId);
+                if (v < 1 || v > 2 || c < 0 || c > 1 ||
+                    records[v - 1][c] != nullptr ||
+                    memcmp(candidates[i].nativeModuleSha256,
+                           abi::kNativeModuleSha256, 32) != 0) {
+                    unique = false;
+                    continue;
+                }
+                records[v - 1][c] = &candidates[i];
+            }
+            if (!unique || records[0][0] == nullptr ||
+                records[0][1] == nullptr || records[1][0] == nullptr ||
+                records[1][1] == nullptr) {
+                failures += Fail("candidateTableKeys");
+            } else {
+                const HdrQualificationRecord *dumpling_rear = records[0][0];
+                const HdrQualificationRecord *dumpling_front = records[0][1];
+                const HdrQualificationRecord *cheese_rear = records[1][0];
+                const HdrQualificationRecord *cheese_front = records[1][1];
+                if (!dumpling_rear->wrapperCompletionProven ||
+                    !dumpling_rear->outputValidated ||
+                    !IsQualifiedHdrRecord(*dumpling_rear,
+                                          HdrDeviceVariant::Dumpling) ||
+                    memcmp(dumpling_rear->calibrationSha256,
+                           kIso617, 32) != 0) {
+                    failures += Fail("rearCandidateMustBeQualified");
+                }
+                if (dumpling_front->wrapperCompletionProven ||
+                    dumpling_front->outputValidated ||
+                    IsQualifiedHdrRecord(*dumpling_front,
+                                         HdrDeviceVariant::Dumpling)) {
+                    failures += Fail("frontCandidateMustStayDisabled");
+                }
+                if (cheese_rear->wrapperCompletionProven ||
+                    cheese_rear->outputValidated ||
+                    IsQualifiedHdrRecord(*cheese_rear,
+                                         HdrDeviceVariant::Cheeseburger) ||
+                    memcmp(cheese_rear->calibrationSha256,
+                           kIso617, 32) != 0 ||
+                    memcmp(cheese_rear->sensorName,
+                           abi::kRearSensor, 8) != 0) {
+                    failures += Fail("cheeseburgerRearMustStayDisabled");
+                }
+                if (cheese_front->wrapperCompletionProven ||
+                    cheese_front->outputValidated ||
+                    IsQualifiedHdrRecord(*cheese_front,
+                                         HdrDeviceVariant::Cheeseburger) ||
+                    memcmp(cheese_front->calibrationSha256,
+                           kFrontPack, 32) != 0 ||
+                    memcmp(cheese_front->sensorName,
+                           abi::kFrontSensor, 8) != 0) {
+                    failures += Fail("cheeseburgerFrontMustStayDisabled");
+                }
+                FakeState cheese_state;
+                cheese_state.out_ptr = output;
+                cheese_state.variant = HdrDeviceVariant::Cheeseburger;
+                g_state = &cheese_state;
+                HdrEngine engine;
+                InitEngine(&engine, ops, candidates, count);
+                if (engine.Open() != kHdrUnqualified ||
+                    cheese_state.open_calls != 0 ||
+                    cheese_state.wrapper_calls != 0) {
+                    failures += Fail("cheeseburgerCandidateNoLoad");
+                }
+            }
+        }
+    }
+    {
+        FakeState cheese_state;
+        cheese_state.out_ptr = output;
+        cheese_state.variant = HdrDeviceVariant::Cheeseburger;
+        g_state = &cheese_state;
+        HdrQualificationRecord cheese_record = record;
+        cheese_record.variant = HdrDeviceVariant::Cheeseburger;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &cheese_record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(job, frames, output) != kHdrOk ||
+            cheese_state.wrapper_calls != 1) {
+            failures += Fail("qualifiedCheeseburgerReachable");
+        }
+        engine.Close();
+    }
+    {
+        HdrQualificationRecord only_completion = record;
+        only_completion.outputValidated = false;
+        HdrQualificationRecord only_output = record;
+        only_output.wrapperCompletionProven = false;
+        HdrQualificationRecord bad_padding = record;
+        bad_padding.sensorName[7] = 'X';
+        HdrQualificationRecord bad_facing = record;
+        bad_facing.facing = 1;
+        HdrQualificationRecord bad_route = record;
+        bad_route.route = kRouteFrontVisidon;
+        HdrQualificationRecord bad_size = record;
+        bad_size.width = kMaxHdrWidth - 1;
+        HdrQualificationRecord bad_sensor = record;
+        memcpy(bad_sensor.sensorName, "imx371\0\0", 8);
+        HdrQualificationRecord unsupported = record;
+        unsupported.variant = static_cast<HdrDeviceVariant>(3);
+        if (IsQualifiedHdrRecord(only_completion,
+                                 HdrDeviceVariant::Dumpling) ||
+            IsQualifiedHdrRecord(only_output,
+                                 HdrDeviceVariant::Dumpling) ||
+            IsQualifiedHdrRecord(bad_padding,
+                                 HdrDeviceVariant::Dumpling) ||
+            IsQualifiedHdrRecord(bad_facing,
+                                 HdrDeviceVariant::Dumpling) ||
+            IsQualifiedHdrRecord(bad_route,
+                                 HdrDeviceVariant::Dumpling) ||
+            IsQualifiedHdrRecord(bad_size,
+                                 HdrDeviceVariant::Dumpling) ||
+            IsQualifiedHdrRecord(bad_sensor,
+                                 HdrDeviceVariant::Dumpling) ||
+            IsQualifiedHdrRecord(unsupported,
+                                 HdrDeviceVariant::Dumpling) ||
+            IsQualifiedHdrRecord(record,
+                                 static_cast<HdrDeviceVariant>(3)) ||
+            IsQualifiedHdrRecord(record,
+                                 HdrDeviceVariant::Unknown)) {
+            failures += Fail("qualificationNegativeMatrix");
+        }
+    }
+    {
+        FakeState rotation_state;
+        rotation_state.out_ptr = output;
+        g_state = &rotation_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        HdrJob rotated = job;
+        rotated.flags |= 1u << 8;
+        if (engine.Open() != kHdrOk ||
+            engine.Process(rotated, frames, output) != kHdrInvalid ||
+            rotation_state.wrapper_calls != 0) {
+            failures += Fail("rotationRejected");
+        }
+        engine.Close();
+    }
+    {
+        FakeState cross_state;
+        cross_state.out_ptr = output;
+        cross_state.use_hash_allowlist = true;
+        memcpy(cross_state.allowed_hash, kNativeHash, 32);
+        g_state = &cross_state;
+        HdrQualificationRecord records[2] = {record, record};
+        records[1].route = kRouteFrontVisidon;
+        records[1].cameraId = 1;
+        records[1].facing = 1;
+        memcpy(records[1].sensorName, "imx371\0\0", 8);
+        uint8_t other_hash[32];
+        memcpy(other_hash, kNativeHash, 32);
+        other_hash[0] ^= 0xff;
+        memcpy(records[1].nativeModuleSha256, other_hash, 32);
+        HdrJob front_job = job;
+        front_job.cameraId = 1;
+        front_job.facing = 1;
+        memcpy(front_job.sensorName, "imx371\0\0", 8);
+        memcpy(front_job.digest, other_hash, 32);
+        HdrEngine engine;
+        InitEngine(&engine, ops, records, 2);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(front_job, frames, output) != kHdrDigestMismatch ||
+            cross_state.wrapper_calls != 0) {
+            failures += Fail("crossRecordDigestRejected");
+        }
+        engine.Close();
+    }
+    {
+        FakeState close_state;
+        close_state.out_ptr = output;
+        g_state = &close_state;
+        HdrEngine first;
+        HdrEngine second;
+        InitEngine(&first, ops, &record, 1);
+        InitEngine(&second, ops, &record, 1);
+        if (first.Open() != kHdrOk || second.Open() != kHdrOk) {
+            failures += Fail("twoEngineOpen");
+        }
+        close_state.close_engine = &second;
+        if (first.Process(job, frames, output) != kHdrOk ||
+            close_state.close_result != false) {
+            failures += Fail("closeInFlightRejected");
+        }
+        if (!second.Close() || close_state.close_calls != 1) {
+            failures += Fail("deferredCloseAfterFlush");
+        }
+        if (!first.Close() || close_state.close_calls != 2) {
+            failures += Fail("firstEngineClose");
+        }
+    }
+    {
+        FakeState deadline_state;
+        deadline_state.out_ptr = output;
+        deadline_state.now = 1000;
+        deadline_state.now_after = 100000;
+        g_state = &deadline_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(job, frames, output) != kHdrDeadline) {
+            failures += Fail("deadline");
+        }
+        engine.Close();
+    }
+    free(output);
+    if (failures == 0) {
+        printf("PASS hdr_engine_test\n");
+    }
+    return failures == 0 ? 0 : 1;
+}
+
+}  // namespace
+
+int main() {
+    return Run();
+}
