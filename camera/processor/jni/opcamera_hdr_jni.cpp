@@ -17,6 +17,7 @@
  */
 
 #include <jni.h>
+#include <android/log.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -216,6 +217,9 @@ Java_org_lineageos_opcamera_processor_HdrFrameBridge_nativeCapabilities(
     const opcamera::hdr::HdrDeviceVariant runtime_variant =
             opcamera::hdr::ReadHdrDeviceVariant();
     if (count == 0 || records == nullptr) {
+        __android_log_print(ANDROID_LOG_INFO, "OpCameraHdr",
+                            "nativeCapabilities records=%zu variant=%d",
+                            count, static_cast<int>(runtime_variant));
         return env->NewObjectArray(0, stringClass, nullptr);
     }
     const opcamera::hdr::HdrQualificationRecord **eligible =
@@ -230,6 +234,9 @@ Java_org_lineageos_opcamera_processor_HdrFrameBridge_nativeCapabilities(
             eligible[qualified++] = &records[i];
         }
     }
+    __android_log_print(ANDROID_LOG_INFO, "OpCameraHdr",
+                        "nativeCapabilities records=%zu variant=%d qualified=%zu",
+                        count, static_cast<int>(runtime_variant), qualified);
     jobjectArray result = env->NewObjectArray(
             static_cast<jsize>(qualified), stringClass, nullptr);
     if (result == nullptr) {

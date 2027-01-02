@@ -26,6 +26,7 @@
 #include <time.h>
 
 #ifdef __ANDROID__
+#include <android/log.h>
 #include <sys/system_properties.h>
 #endif
 
@@ -324,7 +325,14 @@ HdrDeviceVariant PlatformReadDeviceVariant(void *) {
     __system_property_get("ro.boot.project_name", project_name);
     __system_property_get("ro.vendor.oneplus.variant", variant);
     __system_property_get("ro.vendor.oneplus.variant_status", status);
-    return ClassifyHdrDeviceVariant(project_name, variant, status);
+    const HdrDeviceVariant result =
+            ClassifyHdrDeviceVariant(project_name, variant, status);
+    __android_log_print(ANDROID_LOG_INFO, "OpCameraHdr",
+                        "variant project='%s' variant='%s' status='%s' "
+                        "classified=%d",
+                        project_name, variant, status,
+                        static_cast<int>(result));
+    return result;
 #else
     return HdrDeviceVariant::Unknown;
 #endif
@@ -413,29 +421,45 @@ HdrDeviceVariant ReadHdrDeviceVariant() {
 HdrDeviceVariant ClassifyHdrDeviceVariant(const char *project_name,
                                           const char *variant,
                                           const char *status) {
-    if (project_name == nullptr) {
-        return HdrDeviceVariant::Unknown;
-    }
-    HdrDeviceVariant expected = HdrDeviceVariant::Unknown;
+    const bool has_project_name =
+            project_name != nullptr && project_name[0] != '\0';
     const char *expected_name = nullptr;
-    if (strcmp(project_name, "17801") == 0) {
-        expected = HdrDeviceVariant::Dumpling;
-        expected_name = "dumpling";
-    } else if (strcmp(project_name, "16859") == 0) {
-        expected = HdrDeviceVariant::Cheeseburger;
-        expected_name = "cheeseburger";
-    } else {
-        return HdrDeviceVariant::Unknown;
+    HdrDeviceVariant expected = HdrDeviceVariant::Unknown;
+    if (has_project_name) {
+        if (strcmp(project_name, "17801") == 0) {
+            expected = HdrDeviceVariant::Dumpling;
+            expected_name = "dumpling";
+        } else if (strcmp(project_name, "16859") == 0) {
+            expected = HdrDeviceVariant::Cheeseburger;
+            expected_name = "cheeseburger";
+        } else {
+            return HdrDeviceVariant::Unknown;
+        }
+        if (variant != nullptr && variant[0] != '\0' &&
+            strcmp(variant, expected_name) != 0) {
+            return HdrDeviceVariant::Unknown;
+        }
+        if (status != nullptr && status[0] != '\0' &&
+            strcmp(status, "ok") != 0) {
+            return HdrDeviceVariant::Unknown;
+        }
+        return expected;
     }
-    if (variant != nullptr && variant[0] != '\0' &&
-        strcmp(variant, expected_name) != 0) {
-        return HdrDeviceVariant::Unknown;
-    }
-    if (status != nullptr && status[0] != '\0' &&
+    // App domains may not be able to read ro.boot.project_name even when
+    // vendor_init has already derived the exact variant and status from it.
+    // Accept only an exact, complete, vendor-derived pair; never a partial or
+    // non-ok status.
+    if (variant == nullptr || status == nullptr ||
         strcmp(status, "ok") != 0) {
         return HdrDeviceVariant::Unknown;
     }
-    return expected;
+    if (strcmp(variant, "dumpling") == 0) {
+        return HdrDeviceVariant::Dumpling;
+    }
+    if (strcmp(variant, "cheeseburger") == 0) {
+        return HdrDeviceVariant::Cheeseburger;
+    }
+    return HdrDeviceVariant::Unknown;
 }
 
 bool IsQualifiedHdrRecord(const HdrQualificationRecord &record,

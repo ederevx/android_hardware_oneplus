@@ -384,6 +384,14 @@ int Run() {
             ClassifyHdrDeviceVariant("17801", "dumpling", "partial:dumpling") !=
             HdrDeviceVariant::Unknown ||
             ClassifyHdrDeviceVariant("", "dumpling", "ok") !=
+            HdrDeviceVariant::Dumpling ||
+            ClassifyHdrDeviceVariant("", "cheeseburger", "ok") !=
+            HdrDeviceVariant::Cheeseburger ||
+            ClassifyHdrDeviceVariant("", "dumpling", "") !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant("", "", "ok") !=
+            HdrDeviceVariant::Unknown ||
+            ClassifyHdrDeviceVariant("", "dumpling", "partial:dumpling") !=
             HdrDeviceVariant::Unknown ||
             ClassifyHdrDeviceVariant("99999", "dumpling", "ok") !=
             HdrDeviceVariant::Unknown) {

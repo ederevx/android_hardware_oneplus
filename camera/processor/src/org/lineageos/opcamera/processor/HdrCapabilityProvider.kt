@@ -18,24 +18,31 @@
 
 package org.lineageos.opcamera.processor
 
+import android.util.Log
 import org.lineageos.opcamera.processing.HdrCapability
 import org.lineageos.opcamera.processing.ProcessingLimits
 
 internal object HdrCapabilityProvider {
+    private const val TAG = "OpCameraHdr"
     private val SHA256_PATTERN = Regex("^[0-9a-f]{64}$")
 
     fun capabilities(): Array<HdrCapability> {
         if (!HdrNativeLoader.ensureLoaded()) {
+            Log.w(TAG, "capabilities: native library unavailable")
             return emptyArray()
         }
         val lines = try {
             HdrFrameBridge().capabilities()
-        } catch (_: LinkageError) {
+        } catch (e: LinkageError) {
+            Log.w(TAG, "capabilities: native method failure", e)
             return emptyArray()
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "capabilities: native method threw", e)
             return emptyArray()
         }
-        return parse(lines)
+        val parsed = parse(lines)
+        Log.i(TAG, "capabilities: lines=${lines.size} parsed=${parsed.size}")
+        return parsed
     }
 
     fun parse(lines: Array<String>): Array<HdrCapability> {
