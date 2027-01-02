@@ -19,7 +19,14 @@
 package org.lineageos.opcamera.processor
 
 import org.lineageos.opcamera.processing.FrameProcessor
+import org.lineageos.opcamera.processing.ProcessingRequest
 
-fun interface FrameProcessorProvider {
+interface FrameBackendFactory {
+    fun create(request: ProcessingRequest): FrameProcessor?
+}
+
+fun interface FrameProcessorProvider : FrameBackendFactory {
     fun create(): FrameProcessor?
+
+    override fun create(request: ProcessingRequest): FrameProcessor? = create()
 }

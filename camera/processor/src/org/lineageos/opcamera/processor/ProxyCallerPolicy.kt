@@ -1,6 +1,7 @@
 /*
  * Copyright (C) 2026 The LineageOS Project
  * Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+ * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,19 +20,26 @@ package org.lineageos.opcamera.processor
 
 internal object ProxyCallerPolicy {
     const val PROXY_PACKAGE = "com.android.cameraextensions"
+    const val APERTURE_PACKAGE = "org.lineageos.aperture"
+
+    val ALLOWED_PACKAGES: Set<String> = setOf(
+        PROXY_PACKAGE,
+        APERTURE_PACKAGE
+    )
 
     fun allows(
         callingUid: Int,
         expectedUid: Int,
         packages: Array<String>?,
         systemApplication: Boolean,
-        platformSigned: Boolean
+        platformSigned: Boolean,
+        allowedPackages: Set<String> = ALLOWED_PACKAGES
     ): Boolean {
         return callingUid >= 0 &&
             callingUid == expectedUid &&
             packages != null &&
             packages.size == 1 &&
-            packages[0] == PROXY_PACKAGE &&
+            packages[0] in allowedPackages &&
             systemApplication &&
             platformSigned
     }

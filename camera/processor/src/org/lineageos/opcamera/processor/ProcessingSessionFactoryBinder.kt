@@ -18,13 +18,20 @@
 
 package org.lineageos.opcamera.processor
 
+import org.lineageos.opcamera.processing.HdrCapability
+
 internal class ProcessingSessionFactoryBinder(
     private val authorizer: ProxyCallerAuthorizer,
     private val registry: ProcessingSessionRegistry,
-    private val backends: FrameProcessorProvider
+    private val backends: FrameBackendFactory
 ) : IProcessingSessionFactory.Stub() {
     override fun createSession(): IProcessingSession {
         authorizer.enforce("createSession")
         return ProcessingSessionBinder(authorizer, registry, backends)
+    }
+
+    override fun getHdrCapabilities(): Array<HdrCapability> {
+        authorizer.enforce("getHdrCapabilities")
+        return HdrCapabilityProvider.capabilities()
     }
 }

@@ -592,11 +592,6 @@ Result WrapperProbe::RunJob(Route route,
     }
     symbols_.run_wrapper(job, output, service_context);
     evidence->call_returned = true;
-    // Wrapper return type is void and no processing status, worker
-    // quiescence, or ownership release evidence is exposed.
-    evidence->processing_succeeded = false;
-    evidence->worker_quiescent = false;
-    evidence->ownership_released = false;
     return Result::EvidenceMissing;
 }
 
@@ -669,10 +664,21 @@ Result VisidonProbe::RunDefaults(abi::VdConfig32* config) {
         return Result::InvalidRequest;
     }
     memset(config, 0, sizeof(*config));
-    (void)symbols_;
-    // Direct call/return sequence for get_defaults is not yet inspected
-    // against compiled ARM code.
-    return Result::UnknownAbi;
+    if (symbols_.vd_defaults == nullptr) {
+        return Result::SymbolMismatch;
+    }
+    GuardedRecord record;
+    if (!record.Allocate(sizeof(*config))) {
+        return Result::ResourceFailure;
+    }
+    symbols_.vd_defaults(static_cast<abi::VdConfig32*>(record.data()),
+                         abi::kWidth, abi::kHeight);
+    const bool intact = record.Intact();
+    memcpy(config, record.data(), sizeof(*config));
+    if (!intact) {
+        return Result::Corruption;
+    }
+    return Result::Pass;
 }
 
 Result VisidonProbe::RunProcessing(SyntheticFrames* frames,

@@ -26,7 +26,7 @@ import org.lineageos.opcamera.processing.ProcessingRequest
 internal class ProcessingSessionBinder(
     private val authorizer: ProxyCallerAuthorizer,
     private val registry: ProcessingSessionRegistry,
-    backends: FrameProcessorProvider
+    backends: FrameBackendFactory
 ) : IProcessingSession.Stub() {
     private val session = ProcessingSession(backends) {
         registry.remove(this)

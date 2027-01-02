@@ -19,7 +19,7 @@
 package android.os
 
 class Parcel {
-    private val values = ArrayList<Int>()
+    private val values = ArrayList<Any?>()
     private var index = 0
 
     fun writeInt(value: Int) {
@@ -28,7 +28,7 @@ class Parcel {
 
     fun readInt(): Int {
         check(index < values.size) { "Parcel underflow" }
-        return values[index++]
+        return values[index++] as Int
     }
 
     fun writeFloat(value: Float) {
@@ -36,6 +36,15 @@ class Parcel {
     }
 
     fun readFloat(): Float = Float.fromBits(readInt())
+
+    fun writeString(value: String?) {
+        values.add(value)
+    }
+
+    fun readString(): String? {
+        check(index < values.size) { "Parcel underflow" }
+        return values[index++] as String?
+    }
 
     fun reset() {
         index = 0

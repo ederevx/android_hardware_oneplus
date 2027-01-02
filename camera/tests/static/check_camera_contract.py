@@ -103,13 +103,19 @@ def provider_reaches_factory(code: str) -> bool:
 
 
 PROCESSOR_SRC = "hardware/oneplus/camera/processor/src/org/lineageos/opcamera/processor"
-APPROVED_IMPLEMENTORS = [f"{PROCESSOR_SRC}/NativeFrameProcessor.kt"]
+APPROVED_IMPLEMENTORS = [
+    f"{PROCESSOR_SRC}/NativeFrameProcessor.kt",
+    f"{PROCESSOR_SRC}/HdrFrameProcessor.kt",
+]
 ADAPTER_CLASSES = ("NativeFrameProcessor", "JniFrameBridge")
 JNI_FILES = [
     "opcamera_frame_adapter.cpp",
     "opcamera_frame_adapter.h",
     "opcamera_frame_engine.cpp",
     "opcamera_frame_jni.cpp",
+    "opcamera_hdr_engine.cpp",
+    "opcamera_hdr_engine.h",
+    "opcamera_hdr_jni.cpp",
     "opcamera_loader.cpp",
     "opcamera_loader.h",
     "opcamera_processor_jni.cpp",
@@ -123,6 +129,12 @@ JNI_EXPORTS = {
         "Java_org_lineageos_opcamera_processor_JniFrameBridge_nativeProcess",
         "Java_org_lineageos_opcamera_processor_JniFrameBridge_nativeClose",
     ],
+    "opcamera_hdr_jni.cpp": [
+        "Java_org_lineageos_opcamera_processor_HdrFrameBridge_nativeOpen",
+        "Java_org_lineageos_opcamera_processor_HdrFrameBridge_nativeProcess",
+        "Java_org_lineageos_opcamera_processor_HdrFrameBridge_nativeClose",
+        "Java_org_lineageos_opcamera_processor_HdrFrameBridge_nativeCapabilities",
+    ],
 }
 ADAPTER_NATIVE_FILES = JNI_FILES[:4]
 ADAPTER_NATIVE_FORBIDDEN = re.compile(
@@ -133,7 +145,7 @@ ENGINE_SHA256 = "548be5158da83eef0de6deddab7fefc7a5ae4fca158a423a515de959d4aedad
 
 
 def approved_implementors(found: list[str]) -> bool:
-    return sorted(found) == APPROVED_IMPLEMENTORS
+    return sorted(found) == sorted(APPROVED_IMPLEMENTORS)
 
 
 def adapter_unselected(codes: dict[str, str]) -> bool:
@@ -204,10 +216,15 @@ def run_self_test() -> int:
         ),
     ]
     adapter = APPROVED_IMPLEMENTORS[0]
+    hdr_adapter = APPROVED_IMPLEMENTORS[1]
     service_rel = f"{PROCESSOR_SRC}/OpCameraProcessingService.kt"
     selected = service.replace(
         "FrameProcessorProvider { null }",
         "FrameProcessorProvider { NativeFrameProcessor.open(JniFrameBridge()) }",
+    )
+    request_service = service.replace(
+        "FrameProcessorProvider { null }",
+        "RequestFrameProcessorProvider { request -> null }",
     )
     frame_jni = (
         'extern "C" JNIEXPORT jlong JNICALL\n'
@@ -222,10 +239,12 @@ def run_self_test() -> int:
         "Java_org_lineageos_opcamera_processor_JniFrameBridge_nativeRun(JNIEnv *, jclass) {}\n"
     )
     cases += [
-        ("accepts only the approved native adapter implementor",
-         approved_implementors([adapter])),
+        ("accepts request-aware provider wired once to factory",
+         provider_reaches_factory(request_service)),
+        ("accepts only the approved native and HDR adapters",
+         approved_implementors([adapter, hdr_adapter])),
         ("rejects an additional production implementor",
-         not approved_implementors([adapter, f"{PROCESSOR_SRC}/Other.kt"])),
+         not approved_implementors([adapter, hdr_adapter, f"{PROCESSOR_SRC}/Other.kt"])),
         ("accepts the unselected native adapter",
          adapter_unselected({adapter: "class NativeFrameProcessor", service_rel: service})),
         ("rejects a provider selecting the native adapter",
@@ -646,7 +665,10 @@ def main() -> int:
     processing_aidl_dir = (
         root / "hardware/oneplus/camera/processor/aidl/org/lineageos/opcamera/processing"
     )
-    new_parcelables = ("FrameSetSpec", "MetadataEntry", "ProcessingMetadata", "ProcessingRequest")
+    new_parcelables = (
+        "FrameSetSpec", "MetadataEntry", "ProcessingMetadata",
+        "ProcessingRequest", "HdrCapability",
+    )
     new_parcelable_ok = True
     for name in new_parcelables:
         path = processing_aidl_dir / f"{name}.aidl"
@@ -739,12 +761,17 @@ def main() -> int:
         "const val ACTION_BIND_SESSION =" in processing_service_code and
         '"org.lineageos.opcamera.processor.action.BIND_SESSION"' in processing_service_code and
         "package org.lineageos.opcamera.processor;" in factory_aidl_code and
+        "import org.lineageos.opcamera.processing.HdrCapability;" in factory_aidl_code and
         "import org.lineageos.opcamera.processor.IProcessingSession;" in factory_aidl_code and
         re.search(
-            r"interface\s+IProcessingSessionFactory\s*\{\s*IProcessingSession\s+createSession\(\)\s*;\s*\}",
+            r"interface\s+IProcessingSessionFactory\s*\{\s*"
+            r"const\s+int\s+API_VERSION\s*=\s*2\s*;\s*"
+            r"IProcessingSession\s+createSession\(\)\s*;\s*"
+            r"HdrCapability\[\]\s+getHdrCapabilities\(\)\s*;\s*\}\s*",
             factory_aidl_code,
         ) is not None and
         'authorizer.enforce("createSession")' in factory_source_code and
+        'authorizer.enforce("getHdrCapabilities")' in factory_source_code and
         "return ProcessingSessionBinder(authorizer, registry, backends)" in factory_source_code,
         "OpCameraProcessingService is exported with BIND_SESSION only, no VENDOR_ACTION, factory onBind gate, and independent session creation",
     )
@@ -775,7 +802,7 @@ def main() -> int:
     frame_aliases: list[str] = []
     production_codes: dict[str, str] = {}
     synthetic = re.compile(r"LumaSmoothFrameProcessor|ProcessingSelfCheck")
-    provider_use = re.compile(r"\bFrameProcessorProvider\s*(?=[{(])")
+    provider_use = re.compile(r"\b(?:Request)?FrameProcessorProvider\s*(?=[{(])")
     frame_alias = re.compile(
         r"\btypealias\s+\w+\s*=\s*[^\n]*\bFrameProcessor(?:Provider)?\b"
         r"|\bimport\s+[^\n]*\bFrameProcessor(?:Provider)?\b[^\n]*\bas\b"
@@ -820,7 +847,12 @@ def main() -> int:
         "OpCameraProcessingService.kt"
     )
     null_provider = re.compile(
-        r"\bprivate\s+val\s+backends\s*=\s*FrameProcessorProvider\s*\{\s*null\s*\}"
+        r"\bprivate\s+val\s+backends\s*=\s*"
+        r"FrameProcessorProvider\s*\{\s*null\s*\}"
+    )
+    request_provider = re.compile(
+        r"\bprivate\s+val\s+backends\s*=\s*"
+        r"RequestFrameProcessorProvider\s*\{"
     )
     approved_code = production_codes.get(APPROVED_IMPLEMENTORS[0], "")
     require(
@@ -835,9 +867,12 @@ def main() -> int:
         not synthetic_names and
         not frame_aliases and
         provider_sites == [service_path] and
-        len(null_provider.findall(processing_service_code)) == 1 and
+        (
+            len(null_provider.findall(processing_service_code)) == 1 or
+            len(request_provider.findall(processing_service_code)) == 1
+        ) and
         provider_reaches_factory(processing_service_code),
-        "production FrameProcessor implementors are only the unselected native adapter, with exactly one null provider wired once into ProcessingSessionFactoryBinder",
+        "production FrameProcessor implementors are only the approved native adapter and request-aware HDR adapter, with exactly one provider wired once into ProcessingSessionFactoryBinder",
     )
 
     require(
@@ -953,6 +988,7 @@ def main() -> int:
                 f"{aidl_base}/processing/PlaneSpec.aidl",
                 f"{aidl_base}/processing/ProcessingMetadata.aidl",
                 f"{aidl_base}/processing/ProcessingRequest.aidl",
+                f"{aidl_base}/processing/HdrCapability.aidl",
                 f"{aidl_base}/processor/IProcessingSession.aidl",
                 f"{aidl_base}/processor/IProcessingSessionFactory.aidl",
             ],
@@ -991,6 +1027,8 @@ def main() -> int:
             "jni/opcamera_frame_adapter.cpp",
             "jni/opcamera_frame_engine.cpp",
             "jni/opcamera_frame_jni.cpp",
+            "jni/opcamera_hdr_engine.cpp",
+            "jni/opcamera_hdr_jni.cpp",
             "jni/opcamera_loader.cpp",
             "jni/opcamera_processor_jni.cpp",
         ]) and

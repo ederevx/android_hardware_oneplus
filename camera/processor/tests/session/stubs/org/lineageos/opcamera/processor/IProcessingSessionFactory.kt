@@ -19,9 +19,11 @@
 package org.lineageos.opcamera.processor
 
 import android.os.Binder
+import org.lineageos.opcamera.processing.HdrCapability
 
 interface IProcessingSessionFactory {
     fun createSession(): IProcessingSession
+    fun getHdrCapabilities(): Array<HdrCapability>
 
     abstract class Stub : Binder(), IProcessingSessionFactory
 }

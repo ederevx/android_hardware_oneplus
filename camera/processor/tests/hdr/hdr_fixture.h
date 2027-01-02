@@ -347,6 +347,9 @@ class LifecycleAcceptance final {
 };
 
 Result CollectResources(ResourceSnapshot* snapshot);
+Result WaitForThreadBaseline(uint32_t baseline_threads,
+                             uint32_t timeout_ms,
+                             uint32_t* final_threads);
 
 const char* ResultName(Result result);
 const char* RouteName(Route route);

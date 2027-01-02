@@ -25,7 +25,11 @@ enum class ProcessingStatus(val code: Int) {
     NOT_OPEN(3),
     ALREADY_OPEN(4),
     BACKEND_UNAVAILABLE(5),
-    BACKEND_FAILURE(6);
+    BACKEND_FAILURE(6),
+    BUSY(7),
+    UNQUALIFIED(8),
+    METADATA_INVALID(9),
+    DEADLINE_EXCEEDED(10);
 
     companion object {
         fun fromCode(code: Int): ProcessingStatus =

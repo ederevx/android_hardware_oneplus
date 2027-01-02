@@ -104,11 +104,23 @@ Current capability gates (fail-closed):
   `untrusted_app` domain, which this standalone adb-executed fixture does not
   reproduce. Processing and `init` report `wrong_domain` before loading vendor
   code in any other context.
-- `arc-process` returns `unknown_abi` before loading. Direct `hdrApiProcess`
-  remains blocked until the fourth-argument parameter graph is complete.
-- `vd-defaults` and `vd-process` return `unknown_abi` before loading. Direct
-  Visidon calls remain disabled until the compiled ARM call sequence and
-  pixel-buffer argument shapes are inspected.
+- `arc-process` returns `unknown_abi` before loading. Decompilation now shows
+  `hdrApiInit(&engine, 1, unknown_arg)` and
+  `hdrApiProcess(engine, &count, &image0, &result_ptr)` with a vendor-allocated
+  result freed by `MMemFree`; direct processing remains blocked until the
+  `hdrApiInit` third argument and result ownership are complete.
+- `vd-defaults` calls the now-observed
+  `VDHDRGetDefaultParams(&config0x3c, width, height)` shape through a guarded
+  record after opening the front route library. `vd-process` still returns
+  `unknown_abi` before loading until the direct Visidon stage success
+  semantics (including the observed `VDHDR_Process=2` return) are qualified.
+- `wrapper` and `lifecycle` now observe completion after the wrapper returns:
+  they wait for the process thread count to return to baseline, then validate
+  guarded output/input buffers before accepting `processing_succeeded`.
+  `do_hdr`/`do_vdhdr` invoke the module release slot before returning; a
+  restored thread baseline confirms no worker retains ownership. Rear wrapper
+  jobs set the `ArcMessage` type byte (`job+0x1c4`) to 2 so the ArcSoft path is
+  exercised instead of Fotonation's type 0 path.
 - `arc-detect` is a candidate direct probe using guarded image/count/shot
   records, the prepared reference frame (never the output poison), and the
   observed `-3, 3, 1` argument sequence; it is gated by the approved context,
@@ -234,8 +246,8 @@ overall deadlines and kills/reaps on either timeout. No teardown, `dlclose`,
 | 10 | `arc-detect --camera rear` | shell approved; guarded `-3,3,1` detection, raw return and valid three-shot count |
 | 11 | `arc-process --camera rear` | explicit `unknown_abi` before loading until parameter graph is complete |
 | 12 | `wrapper --camera rear --sensor imx398 --calibration iso617-control` | shell approved; controlled rear wrapper call and output observation, exit 9 `evidence_missing` until completion evidence exists |
-| 13 | `vd-defaults --camera front` | explicit `unknown_abi` before loading until compiled ARM call sequence is inspected |
-| 14 | `vd-process --camera front --sensor imx371` | explicit `unknown_abi` before loading; per-stage masks remain zero |
+| 13 | `vd-defaults --camera front` | guarded direct `VDHDRGetDefaultParams` call, 15 config words returned, zero vendor calls when route is not front |
+| 14 | `vd-process --camera front --sensor imx371` | explicit `unknown_abi` before loading; per-stage masks remain zero until direct stage semantics are qualified |
 | 15 | `wrapper --camera front --sensor imx371` | required front wrapper call; same wrong-domain/completion-evidence gate as order 12 |
 | 16 | `lifecycle --camera rear --iterations 100 --calibration iso617-control` | shell approved; stops immediately with exit 9 `evidence_missing`, `completed_jobs:0`, `resource_evaluated:false`, `resource_result:"not_evaluated"` when completion is unresolved; 100 settled iterations only when completion/ownership evidence is proven |
 | 17 | `lifecycle --camera front --iterations 100` | same wrong-domain/completion-evidence gate as order 16 |

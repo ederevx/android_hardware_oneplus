@@ -1,6 +1,7 @@
 /*
  * Copyright (C) 2026 The LineageOS Project
  * Copyright (C) 2026 Edrick Sinsuan <evcsinsuan@gmail.com>
+ * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -31,23 +32,28 @@ internal class ProxyCallerAuthorizer(context: Context) {
         val allowed = try {
             val token = Binder.clearCallingIdentity()
             try {
-                val proxy = pm.getApplicationInfo(
-                    ProxyCallerPolicy.PROXY_PACKAGE,
-                    0
-                )
-
-                ProxyCallerPolicy.allows(
-                    callingUid = uid,
-                    expectedUid = proxy.uid,
-                    packages = pm.getPackagesForUid(uid),
-                    systemApplication =
-                        (proxy.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
-                    platformSigned =
-                        pm.checkSignatures(
-                            ProxyCallerPolicy.PROXY_PACKAGE,
-                            "android"
-                        ) == PackageManager.SIGNATURE_MATCH
-                )
+                val packages = pm.getPackagesForUid(uid)
+                if (packages == null ||
+                    packages.size != 1 ||
+                    packages[0] !in ProxyCallerPolicy.ALLOWED_PACKAGES
+                ) {
+                    false
+                } else {
+                    val packageName = packages[0]
+                    val info = pm.getApplicationInfo(packageName, 0)
+                    ProxyCallerPolicy.allows(
+                        callingUid = uid,
+                        expectedUid = info.uid,
+                        packages = packages,
+                        systemApplication =
+                            (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0,
+                        platformSigned =
+                            pm.checkSignatures(
+                                packageName,
+                                "android"
+                            ) == PackageManager.SIGNATURE_MATCH
+                    )
+                }
             } finally {
                 Binder.restoreCallingIdentity(token)
             }

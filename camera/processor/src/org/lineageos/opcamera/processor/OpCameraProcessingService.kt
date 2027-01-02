@@ -28,7 +28,9 @@ class OpCameraProcessingService : Service() {
     }
 
     private val registry = ProcessingSessionRegistry()
-    private val backends = FrameProcessorProvider { null }
+    private val backends = RequestFrameProcessorProvider { request ->
+        HdrBackendFactory.create(request)
+    }
     private val factory by lazy {
         ProcessingSessionFactoryBinder(authorizer, registry, backends)
     }

@@ -18,8 +18,12 @@
 
 package org.lineageos.opcamera.processor;
 
+import org.lineageos.opcamera.processing.HdrCapability;
 import org.lineageos.opcamera.processor.IProcessingSession;
 
 interface IProcessingSessionFactory {
+    const int API_VERSION = 2;
+
     IProcessingSession createSession();
+    HdrCapability[] getHdrCapabilities();
 }
