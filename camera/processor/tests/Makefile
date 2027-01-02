@@ -31,7 +31,9 @@ run: clean-unlocked
 	    -I../jni/include \
 	    -o "$(TEST_OUT)/hdr_fixture_test" \
 	    hdr/hdr_fixture_test.cpp \
-	    hdr/hdr_fixture.cpp
+	    hdr/hdr_fixture.cpp \
+	    hdr/hdr_vendor.cpp \
+	    -ldl
 	timeout "$(RUN_TIMEOUT_SECONDS)" \
 	    "$(TEST_OUT)/opcamera_loader_test"
 	timeout "$(RUN_TIMEOUT_SECONDS)" \

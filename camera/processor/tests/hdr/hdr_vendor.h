@@ -26,10 +26,16 @@
 
 namespace opcamera {
 namespace hdr {
+constexpr char kVendorNativePath[] =
+        "/vendor/lib/libopcamera_native_modules.so";
+constexpr char kArcLibraryPath[] =
+        "/vendor/lib/libarcsoft_hdr_denoise_api.so";
+constexpr char kVdLibraryPath[] =
+        "/vendor/lib/libVDHDRAPI.so";
+
 namespace candidate {
 
 using InitModule = abi::Module32* (*)();
-using ReleaseModule = void (*)(abi::Module32*);
 using RunWrapper = void (*)(abi::JobPrefix32*,
                             abi::Frame32*,
                             void*);
@@ -73,13 +79,56 @@ constexpr uint32_t kVdStageReference = 1u << 2;
 constexpr uint32_t kVdStageProcess = 1u << 3;
 constexpr uint32_t kVdStageRelease = 1u << 4;
 
+struct SymbolRequirement {
+    const char* library;
+    const char* name;
+};
+
+constexpr const char* kArcRequiredSymbols[] = {
+    "hdrApiInit",
+    "hdrApiParameterDetect",
+    "hdrApiProcess",
+    "hdrApiUninit",
+};
+
+constexpr const char* kVdRequiredSymbols[] = {
+    "VDHDRGetDefaultParams",
+    "VDInitializeHDRWithCores",
+    "VDHDR_AddFrame",
+    "VDHDR_SetFaceProcessingReferenceFrameMode",
+    "VDHDR_Process",
+    "VDReleaseHDR",
+};
+
+constexpr SymbolRequirement kRequiredSymbols[] = {
+    {kVendorNativePath, "init_op_hdr_module"},
+    {kVendorNativePath, "init_op_vdhdr_module"},
+    {kVendorNativePath, "do_hdr"},
+    {kVendorNativePath, "do_vdhdr"},
+    {kArcLibraryPath, "hdrApiInit"},
+    {kArcLibraryPath, "hdrApiParameterDetect"},
+    {kArcLibraryPath, "hdrApiProcess"},
+    {kArcLibraryPath, "hdrApiUninit"},
+    {kVdLibraryPath, "VDHDRGetDefaultParams"},
+    {kVdLibraryPath, "VDInitializeHDRWithCores"},
+    {kVdLibraryPath, "VDHDR_AddFrame"},
+    {kVdLibraryPath, "VDHDR_SetFaceProcessingReferenceFrameMode"},
+    {kVdLibraryPath, "VDHDR_Process"},
+    {kVdLibraryPath, "VDReleaseHDR"},
+};
+
+constexpr size_t kRequiredSymbolCount =
+        sizeof(kRequiredSymbols) / sizeof(kRequiredSymbols[0]);
+
+const char* InitModuleSymbol(Route route);
+const char* WrapperSymbol(Route route);
+
 struct VendorSymbols {
     void* native_handle = nullptr;
     void* route_handle = nullptr;
     bool native_opened = false;
     bool route_opened = false;
     candidate::InitModule init_module = nullptr;
-    candidate::ReleaseModule release_module = nullptr;
     candidate::RunWrapper run_wrapper = nullptr;
     candidate::ArcInit arc_init = nullptr;
     candidate::ArcDetect arc_detect = nullptr;
@@ -101,13 +150,6 @@ struct VdStageResults {
     int32_t release = 0;
     uint32_t attempted_mask = 0;
     uint32_t successful_mask = 0;
-};
-
-struct CompletionEvidence {
-    bool call_returned = false;
-    bool processing_succeeded = false;
-    bool worker_quiescent = false;
-    bool ownership_released = false;
 };
 
 class VendorLibraries final {
@@ -144,6 +186,7 @@ class WrapperProbe final {
     Result RunJob(Route route,
                   abi::JobPrefix32* job,
                   abi::Frame32* output,
+                  void* service_context,
                   CompletionEvidence* evidence);
 
   private:

@@ -33,15 +33,12 @@ namespace hdr {
 
 namespace {
 
-constexpr char kNativePath[] =
-        "/vendor/lib/libopcamera_native_modules.so";
-constexpr char kArcPath[] =
-        "/vendor/lib/libarcsoft_hdr_denoise_api.so";
-constexpr char kVdPath[] =
-        "/vendor/lib/libVDHDRAPI.so";
 constexpr size_t kMaxHashBytes = 128 * 1024 * 1024;
 constexpr size_t kGuardCanaryBytes = 16;
 constexpr uint8_t kGuardCanary = 0x6b;
+constexpr int32_t kArcDetectMinimumEv = -3;
+constexpr int32_t kArcDetectMaximumEv = 3;
+constexpr int32_t kArcDetectEvStep = 1;
 
 bool ShaFile(const char* path,
              uint64_t* size_out,
@@ -281,6 +278,22 @@ class GuardedRecord final {
 
 }  // namespace
 
+const char* InitModuleSymbol(Route route) {
+    switch (route) {
+        case Route::RearArcSoft: return "init_op_hdr_module";
+        case Route::FrontVisidon: return "init_op_vdhdr_module";
+    }
+    return nullptr;
+}
+
+const char* WrapperSymbol(Route route) {
+    switch (route) {
+        case Route::RearArcSoft: return "do_hdr";
+        case Route::FrontVisidon: return "do_vdhdr";
+    }
+    return nullptr;
+}
+
 Result VerifyFileHash(const char* path,
                       const uint8_t expected[32],
                       uint64_t* size_out,
@@ -368,7 +381,8 @@ bool ProbeCalibrationFile(void* ctx,
 }
 
 Result VendorLibraries::VerifyFiles() const {
-    const char* paths[] = {kNativePath, kArcPath, kVdPath};
+    const char* paths[] = {kVendorNativePath, kArcLibraryPath,
+                           kVdLibraryPath};
     const uint8_t* hashes[] = {
         abi::kNativeModuleSha256,
         kArcSoftLibrarySha256,
@@ -397,7 +411,7 @@ Result VendorLibraries::OpenForRoute(Route route,
     resolved_ = false;
     quiescent_ = false;
     ledger_ = LoaderLedger{};
-    void* native = dlopen(kNativePath, RTLD_NOW | RTLD_LOCAL);
+    void* native = dlopen(kVendorNativePath, RTLD_NOW | RTLD_LOCAL);
     ledger_.RecordOpen(native != nullptr);
     if (native == nullptr) {
         return Result::SymbolMismatch;
@@ -408,7 +422,8 @@ Result VendorLibraries::OpenForRoute(Route route,
         opened_ = true;
         return Result::Pass;
     }
-    const char* route_path = route == Route::RearArcSoft ? kArcPath : kVdPath;
+    const char* route_path = route == Route::RearArcSoft ?
+            kArcLibraryPath : kVdLibraryPath;
     void* route_handle = dlopen(route_path, RTLD_NOW | RTLD_LOCAL);
     ledger_.RecordOpen(route_handle != nullptr);
     if (route_handle == nullptr) {
@@ -427,23 +442,20 @@ Result VendorLibraries::ResolveForRoute(Route route) {
     if (!opened_ || route != route_) {
         return Result::InvalidRequest;
     }
-    Result result = Result::Pass;
-    result = ResolveSymbol(symbols_.native_handle, kNativePath,
-                           "oneplus_hdr_init_module",
-                           reinterpret_cast<void**>(
-                                   &symbols_.init_module));
+    const char* init_symbol = InitModuleSymbol(route);
+    const char* wrapper_symbol = WrapperSymbol(route);
+    if (init_symbol == nullptr || wrapper_symbol == nullptr) {
+        return Result::UnknownAbi;
+    }
+    Result result = ResolveSymbol(symbols_.native_handle, kVendorNativePath,
+                                  init_symbol,
+                                  reinterpret_cast<void**>(
+                                          &symbols_.init_module));
     if (result != Result::Pass) {
         return result;
     }
-    result = ResolveSymbol(symbols_.native_handle, kNativePath,
-                           "oneplus_hdr_release_module",
-                           reinterpret_cast<void**>(
-                                   &symbols_.release_module));
-    if (result != Result::Pass) {
-        return result;
-    }
-    result = ResolveSymbol(symbols_.native_handle, kNativePath,
-                           "oneplus_hdr_do_hdr",
+    result = ResolveSymbol(symbols_.native_handle, kVendorNativePath,
+                           wrapper_symbol,
                            reinterpret_cast<void**>(
                                    &symbols_.run_wrapper));
     if (result != Result::Pass) {
@@ -451,66 +463,41 @@ Result VendorLibraries::ResolveForRoute(Route route) {
     }
     if (symbols_.route_opened) {
         if (route == Route::RearArcSoft) {
-            result = ResolveSymbol(symbols_.route_handle, kArcPath,
-                                   "arcsoft_hdr_init",
-                                   reinterpret_cast<void**>(
-                                           &symbols_.arc_init));
-            if (result == Result::Pass) {
-                result = ResolveSymbol(symbols_.route_handle, kArcPath,
-                                       "arcsoft_hdr_detect",
-                                       reinterpret_cast<void**>(
-                                               &symbols_.arc_detect));
-            }
-            if (result == Result::Pass) {
-                result = ResolveSymbol(symbols_.route_handle, kArcPath,
-                                       "arcsoft_hdr_process",
-                                       reinterpret_cast<void**>(
-                                               &symbols_.arc_process));
-            }
-            if (result == Result::Pass) {
-                result = ResolveSymbol(symbols_.route_handle, kArcPath,
-                                       "arcsoft_hdr_uninit",
-                                       reinterpret_cast<void**>(
-                                               &symbols_.arc_uninit));
+            void** destinations[] = {
+                reinterpret_cast<void**>(&symbols_.arc_init),
+                reinterpret_cast<void**>(&symbols_.arc_detect),
+                reinterpret_cast<void**>(&symbols_.arc_process),
+                reinterpret_cast<void**>(&symbols_.arc_uninit),
+            };
+            for (size_t i = 0; i < sizeof(destinations) /
+                                        sizeof(destinations[0]); ++i) {
+                result = ResolveSymbol(symbols_.route_handle,
+                                       kArcLibraryPath,
+                                       kArcRequiredSymbols[i],
+                                       destinations[i]);
+                if (result != Result::Pass) {
+                    return result;
+                }
             }
         } else {
-            result = ResolveSymbol(symbols_.route_handle, kVdPath,
-                                   "vdhdr_get_defaults",
-                                   reinterpret_cast<void**>(
-                                           &symbols_.vd_defaults));
-            if (result == Result::Pass) {
-                result = ResolveSymbol(symbols_.route_handle, kVdPath,
-                                       "vdhdr_init",
-                                       reinterpret_cast<void**>(
-                                               &symbols_.vd_init));
+            void** destinations[] = {
+                reinterpret_cast<void**>(&symbols_.vd_defaults),
+                reinterpret_cast<void**>(&symbols_.vd_init),
+                reinterpret_cast<void**>(&symbols_.vd_add_frame),
+                reinterpret_cast<void**>(&symbols_.vd_set_reference),
+                reinterpret_cast<void**>(&symbols_.vd_process),
+                reinterpret_cast<void**>(&symbols_.vd_release),
+            };
+            for (size_t i = 0; i < sizeof(destinations) /
+                                        sizeof(destinations[0]); ++i) {
+                result = ResolveSymbol(symbols_.route_handle,
+                                       kVdLibraryPath,
+                                       kVdRequiredSymbols[i],
+                                       destinations[i]);
+                if (result != Result::Pass) {
+                    return result;
+                }
             }
-            if (result == Result::Pass) {
-                result = ResolveSymbol(symbols_.route_handle, kVdPath,
-                                       "vdhdr_add_frame",
-                                       reinterpret_cast<void**>(
-                                               &symbols_.vd_add_frame));
-            }
-            if (result == Result::Pass) {
-                result = ResolveSymbol(symbols_.route_handle, kVdPath,
-                                       "vdhdr_set_reference",
-                                       reinterpret_cast<void**>(
-                                               &symbols_.vd_set_reference));
-            }
-            if (result == Result::Pass) {
-                result = ResolveSymbol(symbols_.route_handle, kVdPath,
-                                       "vdhdr_process",
-                                       reinterpret_cast<void**>(
-                                               &symbols_.vd_process));
-            }
-            if (result == Result::Pass) {
-                result = ResolveSymbol(symbols_.route_handle, kVdPath,
-                                       "vdhdr_release",
-                                       reinterpret_cast<void**>(
-                                               &symbols_.vd_release));
-            }
-        }
-        if (result != Result::Pass) {
-            return result;
         }
     }
     resolved_ = true;
@@ -577,8 +564,8 @@ Result WrapperProbe::RunInitOnly(Route route) {
         return Result::VendorFailure;
     }
     if (module->dispatch == 0 || module->release == 0 ||
-        !AddressInExecutableModule(module->dispatch, kNativePath) ||
-        !AddressInExecutableModule(module->release, kNativePath)) {
+        !AddressInExecutableModule(module->dispatch, kVendorNativePath) ||
+        !AddressInExecutableModule(module->release, kVendorNativePath)) {
         return Result::SymbolMismatch;
     }
     // Initialization was observed; release calling convention and ownership
@@ -590,18 +577,20 @@ Result WrapperProbe::RunInitOnly(Route route) {
 Result WrapperProbe::RunJob(Route route,
                             abi::JobPrefix32* job,
                             abi::Frame32* output,
+                            void* service_context,
                             CompletionEvidence* evidence) {
     if (route != Route::RearArcSoft && route != Route::FrontVisidon) {
         return Result::UnknownAbi;
     }
-    if (job == nullptr || output == nullptr || evidence == nullptr) {
+    if (job == nullptr || output == nullptr || service_context == nullptr ||
+        evidence == nullptr) {
         return Result::InvalidRequest;
     }
     *evidence = CompletionEvidence{};
     if (symbols_.run_wrapper == nullptr) {
         return Result::SymbolMismatch;
     }
-    symbols_.run_wrapper(job, output, nullptr);
+    symbols_.run_wrapper(job, output, service_context);
     evidence->call_returned = true;
     // Wrapper return type is void and no processing status, worker
     // quiescence, or ownership release evidence is exposed.
@@ -642,7 +631,8 @@ Result ArcSoftProbe::RunDetect(const abi::ArcImage32& image,
     DetectOutput* out = static_cast<DetectOutput*>(output_record.data());
     const int32_t status = symbols_.arc_detect(
             static_cast<abi::ArcImage32*>(image_record.data()),
-            160, 120, 0, &out->count, out->shots);
+            kArcDetectMinimumEv, kArcDetectMaximumEv, kArcDetectEvStep,
+            &out->count, out->shots);
     const bool intact =
             image_record.Intact() && output_record.Intact();
     *raw_status = status;
@@ -653,7 +643,17 @@ Result ArcSoftProbe::RunDetect(const abi::ArcImage32& image,
     if (!intact) {
         return Result::Corruption;
     }
-    return status == 0 ? Result::Pass : Result::VendorFailure;
+    if (status != 0) {
+        return Result::VendorFailure;
+    }
+    if (out->count < 0 ||
+        out->count > static_cast<int32_t>(abi::kFrameCount)) {
+        return Result::UnknownAbi;
+    }
+    if (out->count != static_cast<int32_t>(abi::kFrameCount)) {
+        return Result::EvidenceMissing;
+    }
+    return Result::Pass;
 }
 
 Result ArcSoftProbe::RunProcessing() {

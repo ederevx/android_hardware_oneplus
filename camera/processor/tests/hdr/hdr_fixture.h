@@ -164,6 +164,21 @@ class CalibrationPolicy final {
                           const CalibrationContext* evidence = nullptr);
 };
 
+struct EnvironmentState {
+    char context[256] = {};
+    bool context_ok = false;
+    bool control_prop_readable = false;
+    bool props_readable = false;
+    bool props_disabled = false;
+};
+
+struct CompletionEvidence {
+    bool call_returned = false;
+    bool processing_succeeded = false;
+    bool worker_quiescent = false;
+    bool ownership_released = false;
+};
+
 class DispatchPolicy final {
   public:
     static Result Check(Route route,
@@ -171,6 +186,28 @@ class DispatchPolicy final {
                         const char* selinux_context,
                         bool processing,
                         const char* approved_context);
+};
+
+Result CheckVendorGate(Route route,
+                       bool abi_verified,
+                       bool processing,
+                       const EnvironmentState& environment,
+                       const char* approved_context);
+
+class CompletionPolicy final {
+  public:
+    static Result Check(const CompletionEvidence& evidence);
+};
+
+class LifecyclePolicy final {
+  public:
+    static Result AfterJob(const CompletionEvidence& evidence,
+                           bool* may_reuse);
+    static Result FinalResult(bool resource_evaluated,
+                              Result resource_result,
+                              bool completion_ok,
+                              uint32_t completed_jobs,
+                              uint32_t expected_jobs);
 };
 
 class FailurePolicy final {

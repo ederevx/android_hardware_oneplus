@@ -604,6 +604,65 @@ Result DispatchPolicy::Check(Route route,
     return Result::Pass;
 }
 
+Result CheckVendorGate(Route route,
+                       bool abi_verified,
+                       bool processing,
+                       const EnvironmentState& environment,
+                       const char* approved_context) {
+    if (processing && !abi_verified) {
+        return Result::UnknownAbi;
+    }
+    if (!environment.control_prop_readable ||
+        !environment.props_readable) {
+        return Result::EvidenceMissing;
+    }
+    if (!environment.props_disabled) {
+        return Result::EvidenceMissing;
+    }
+    if (processing && !environment.context_ok) {
+        return Result::WrongDomain;
+    }
+    if (processing && environment.context[0] == '\0') {
+        return Result::WrongDomain;
+    }
+    return DispatchPolicy::Check(route, abi_verified, environment.context,
+                                 processing, approved_context);
+}
+
+Result CompletionPolicy::Check(const CompletionEvidence& evidence) {
+    if (!evidence.call_returned || !evidence.processing_succeeded ||
+        !evidence.worker_quiescent || !evidence.ownership_released) {
+        return Result::EvidenceMissing;
+    }
+    return Result::Pass;
+}
+
+Result LifecyclePolicy::AfterJob(const CompletionEvidence& evidence,
+                                 bool* may_reuse) {
+    if (may_reuse == nullptr) {
+        return Result::InvalidRequest;
+    }
+    *may_reuse = false;
+    const Result completion = CompletionPolicy::Check(evidence);
+    if (completion != Result::Pass) {
+        return completion;
+    }
+    *may_reuse = true;
+    return Result::Pass;
+}
+
+Result LifecyclePolicy::FinalResult(bool resource_evaluated,
+                                    Result resource_result,
+                                    bool completion_ok,
+                                    uint32_t completed_jobs,
+                                    uint32_t expected_jobs) {
+    if (!resource_evaluated || !completion_ok ||
+        completed_jobs != expected_jobs) {
+        return Result::EvidenceMissing;
+    }
+    return resource_result == Result::Pass ? Result::Pass : resource_result;
+}
+
 Result FailurePolicy::Preserve(int32_t first_failure, int32_t release) {
     if (first_failure != 0 || release != 0) {
         return Result::VendorFailure;

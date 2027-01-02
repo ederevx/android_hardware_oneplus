@@ -27,6 +27,7 @@
 #include "hdr_vendor.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,6 +42,31 @@ namespace {
 
 using namespace opcamera::hdr;
 
+enum ProgressKind : uint32_t {
+    kProgressJobStart = 1,
+    kProgressJobAfterCall = 2,
+    kProgressJobEnd = 3,
+};
+
+struct ProgressMessage {
+    uint32_t kind;
+    uint32_t iteration;
+    uint32_t stage;
+};
+
+int g_progress_fd = -1;
+
+void ReportProgress(ProgressKind kind, uint32_t iteration,
+                    uint32_t stage) {
+    if (g_progress_fd < 0) {
+        return;
+    }
+    ProgressMessage message = {kind, iteration, stage};
+    const ssize_t written = write(g_progress_fd, &message,
+                                  sizeof(message));
+    (void)written;
+}
+
 struct Options {
     const char* case_name = "inventory";
     Route route = Route::RearArcSoft;
@@ -53,6 +79,8 @@ struct Options {
     uint32_t iterations = 0;
     bool timeout_set = false;
     uint32_t timeout_seconds = 0;
+    bool job_timeout_set = false;
+    uint32_t job_timeout_seconds = 0;
     uint32_t seed = 1;
     bool calibration_set = false;
     CalibrationMode calibration = CalibrationMode::SensorPack;
@@ -166,6 +194,13 @@ Options ParseOptions(int argc, char** argv) {
                        options.timeout_seconds > 86400)) {
                 ok = false;
             }
+        } else if (strcmp(arg, "--job-timeout-seconds") == 0) {
+            options.job_timeout_seconds = ParseUnsigned(value, &ok);
+            options.job_timeout_set = true;
+            if (ok && (options.job_timeout_seconds == 0 ||
+                       options.job_timeout_seconds > 86400)) {
+                ok = false;
+            }
         } else if (strcmp(arg, "--seed") == 0) {
             options.seed = ParseUnsigned(value, &ok);
         } else if (strcmp(arg, "--calibration") == 0) {
@@ -214,6 +249,16 @@ Options ParseOptions(int argc, char** argv) {
         }
     } else {
         options.timeout_seconds = lifecycle ? 7200 : 60;
+    }
+    if (options.job_timeout_set) {
+        if (options.job_timeout_seconds == 0 ||
+            options.job_timeout_seconds > 86400) {
+            options.valid = false;
+            options.error = "bad_job_timeout";
+            return options;
+        }
+    } else {
+        options.job_timeout_seconds = lifecycle ? 300 : 60;
     }
     if (!options.sensor_set) {
         memcpy(options.sensor, options.front ?
@@ -349,48 +394,88 @@ bool ReadSelinuxContext(char* buffer, size_t size) {
     return true;
 }
 
-bool ReadProperty(const char* name, char* buffer, size_t size) {
-    if (buffer == nullptr || size == 0 || name == nullptr) {
+struct PropertyReadState {
+    char* buffer;
+    size_t size;
+    bool called;
+    bool overflow;
+};
+
+void PropertyReadCallback(void* cookie, const char* name,
+                          const char* value, uint32_t serial) {
+    (void)name;
+    (void)serial;
+    PropertyReadState* state = static_cast<PropertyReadState*>(cookie);
+    if (state == nullptr || state->buffer == nullptr || state->size == 0 ||
+        value == nullptr) {
+        return;
+    }
+    state->called = true;
+    const size_t length = strlen(value);
+    if (length + 1 > state->size) {
+        state->overflow = true;
+        state->buffer[0] = '\0';
+        return;
+    }
+    memcpy(state->buffer, value, length + 1);
+}
+
+bool ReadProperty(const char* name, char* buffer, size_t size,
+                  bool* present) {
+    if (buffer == nullptr || size == 0 || name == nullptr ||
+        present == nullptr) {
         return false;
     }
     memset(buffer, 0, size);
-    const int length = __system_property_get(name, buffer);
-    if (length < 0) {
-        buffer[0] = '\0';
-        return false;
+    *present = false;
+    const prop_info* info = __system_property_find(name);
+    if (info == nullptr) {
+        return true;
     }
-    buffer[size - 1] = '\0';
-    return true;
+    *present = true;
+    PropertyReadState state = {buffer, size, false, false};
+    __system_property_read_callback(info, PropertyReadCallback, &state);
+    return state.called && !state.overflow;
 }
 
 struct EnvironmentPreflight {
-    char context[256] = {};
+    EnvironmentState state = {};
     char ashdr[PROP_VALUE_MAX] = {};
     char vdhdr[PROP_VALUE_MAX] = {};
     char hdrdump[PROP_VALUE_MAX] = {};
-    bool context_ok = false;
-    bool props_readable = false;
-    bool props_disabled = false;
 };
 
 EnvironmentPreflight ReadEnvironment() {
     EnvironmentPreflight env;
-    env.context_ok = ReadSelinuxContext(env.context, sizeof(env.context));
-    if (!env.context_ok) {
-        snprintf(env.context, sizeof(env.context), "unknown");
+    env.state.context_ok = ReadSelinuxContext(
+            env.state.context, sizeof(env.state.context));
+    if (!env.state.context_ok) {
+        snprintf(env.state.context, sizeof(env.state.context), "unknown");
     }
+    char control[32] = {};
+    bool control_present = false;
+    const bool control_ok = ReadProperty(
+            "ro.build.version.sdk", control, sizeof(control),
+            &control_present) && control_present && control[0] != '\0';
+    bool a_present = false;
+    bool v_present = false;
+    bool h_present = false;
     const bool a = ReadProperty("persist.camera.ashdrdump",
-                                env.ashdr, sizeof(env.ashdr));
+                                env.ashdr, sizeof(env.ashdr), &a_present);
     const bool v = ReadProperty("persist.camera.vdhdrdump",
-                                env.vdhdr, sizeof(env.vdhdr));
+                                env.vdhdr, sizeof(env.vdhdr), &v_present);
     const bool h = ReadProperty("persist.camera.hdrdump",
-                                env.hdrdump, sizeof(env.hdrdump));
-    env.props_readable = a && v && h;
-    env.props_disabled =
-            env.props_readable &&
-            (env.ashdr[0] == '\0' || strcmp(env.ashdr, "0") == 0) &&
-            (env.vdhdr[0] == '\0' || strcmp(env.vdhdr, "0") == 0) &&
-            (env.hdrdump[0] == '\0' || strcmp(env.hdrdump, "0") == 0);
+                                env.hdrdump, sizeof(env.hdrdump), &h_present);
+    env.state.control_prop_readable = control_ok;
+    env.state.props_readable = control_ok && a && v && h;
+    const bool a_disabled = !a_present || env.ashdr[0] == '\0' ||
+                            strcmp(env.ashdr, "0") == 0;
+    const bool v_disabled = !v_present || env.vdhdr[0] == '\0' ||
+                            strcmp(env.vdhdr, "0") == 0;
+    const bool h_disabled = !h_present || env.hdrdump[0] == '\0' ||
+                            strcmp(env.hdrdump, "0") == 0;
+    env.state.props_disabled = env.state.props_readable &&
+                               a_disabled && v_disabled && h_disabled;
     return env;
 }
 
@@ -398,17 +483,8 @@ Result CheckEnvironment(const Options& options,
                         const EnvironmentPreflight& env,
                         bool processing,
                         bool abi_verified) {
-    if (processing && !abi_verified) {
-        return Result::UnknownAbi;
-    }
-    if (!env.props_readable || !env.props_disabled) {
-        return Result::EvidenceMissing;
-    }
-    if (processing && !env.context_ok) {
-        return Result::WrongDomain;
-    }
-    return DispatchPolicy::Check(options.route, abi_verified, env.context,
-                                 processing, kApprovedVendorContext);
+    return CheckVendorGate(options.route, abi_verified, processing,
+                           env.state, kApprovedVendorContext);
 }
 
 bool ReadAvailableBytes(uint64_t* available) {
@@ -605,15 +681,15 @@ Result RunInventory(const Options& options) {
             abi::kNativeModuleSha256, &size, native_digest);
     printf("{\"case\":\"inventory\",\"pid\":%d,\"uid\":%u,\"selinux\":",
            static_cast<int>(getpid()), static_cast<unsigned>(getuid()));
-    PrintQuoted(env.context);
+    PrintQuoted(env.state.context);
     printf(",\"native_hash_result\":\"%s\",\"native_sha256\":\"",
            ResultName(native));
     PrintHex(native_digest, sizeof(native_digest));
     printf("\",\"native_size\":%llu,\"props_readable\":%s,"
            "\"props_ok\":%s,\"ashdrdump\":",
            static_cast<unsigned long long>(size),
-           env.props_readable ? "true" : "false",
-           env.props_disabled ? "true" : "false");
+           env.state.props_readable ? "true" : "false",
+           env.state.props_disabled ? "true" : "false");
     PrintQuoted(env.ashdr);
     printf(",\"vdhdrdump\":");
     PrintQuoted(env.vdhdr);
@@ -666,7 +742,7 @@ Result RunInventory(const Options& options) {
         printf("\",\"vendor_open_observed\":false}\n");
     }
     Result result = Result::Pass;
-    if (!env.props_readable || !env.props_disabled) {
+    if (!env.state.props_readable || !env.state.props_disabled) {
         result = Result::EvidenceMissing;
     } else {
         VendorLibraries libraries;
@@ -693,7 +769,7 @@ Result RunInventory(const Options& options) {
             char detail[384] = {};
             snprintf(detail, sizeof(detail),
                      "\"role\":\"inventory\",\"props_ok\":%s%s",
-                     env.props_disabled ? "true" : "false", ledger);
+                     env.state.props_disabled ? "true" : "false", ledger);
             PrintRecord(options, detail, result, 0);
             return result;
         }
@@ -764,7 +840,7 @@ Result RunNcf(const Options& options, const abi::RequestV1& request) {
 
 Result RunInit(const Options& options) {
     const EnvironmentPreflight env = ReadEnvironment();
-    Result result = CheckEnvironment(options, env, false, true);
+    Result result = CheckEnvironment(options, env, true, true);
     uint32_t calls = 0;
     LoaderLedger ledger = {};
     if (result == Result::Pass) {
@@ -821,8 +897,8 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
         snprintf(detail, sizeof(detail),
                  "\"calibration_path\":\"%s\",\"context\":\"%s\","
                  "\"props_ok\":%s,\"requested_output_bytes\":%u",
-                 path, env.context,
-                 env.props_disabled ? "true" : "false",
+                 path, env.state.context,
+                 env.state.props_disabled ? "true" : "false",
                  static_cast<unsigned>(geometry.frameBytes));
         PrintRecord(options, detail, result, 0);
         return result;
@@ -836,14 +912,19 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
     bool guards_intact = true;
     size_t descriptors_size = sizeof(abi::Frame32) * (abi::kFrameCount + 1);
     size_t job_size = sizeof(abi::JobPrefix32);
+    constexpr size_t kServiceContextBytes = 256;
     size_t descriptors_mapping_bytes = 0;
     size_t job_mapping_bytes = 0;
+    size_t context_mapping_bytes = 0;
     size_t descriptors_accessible = 0;
     size_t job_accessible = 0;
+    size_t context_accessible = 0;
     void* descriptors_mapping = nullptr;
     void* job_mapping = nullptr;
+    void* context_mapping = nullptr;
     uint8_t* descriptors_data = nullptr;
     uint8_t* job_data = nullptr;
+    uint8_t* context_data = nullptr;
     SyntheticFrames frames;
     if (result == Result::Pass) {
         result = frames.Allocate(geometry);
@@ -856,7 +937,10 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
                              &descriptors_mapping, &descriptors_data,
                              &descriptors_accessible) ||
             !GuardedAllocate(job_size, &job_mapping_bytes,
-                             &job_mapping, &job_data, &job_accessible)) {
+                             &job_mapping, &job_data, &job_accessible) ||
+            !GuardedAllocate(kServiceContextBytes, &context_mapping_bytes,
+                             &context_mapping, &context_data,
+                             &context_accessible)) {
             result = Result::ResourceFailure;
         }
     }
@@ -876,19 +960,49 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
     if (result == Result::Pass) {
         WrapperProbe probe(libraries.Symbols());
         const bool invoked = libraries.Symbols().run_wrapper != nullptr;
-        result = probe.RunJob(options.route, job, output, &evidence);
+        ReportProgress(kProgressJobStart, 0, 1);
+        result = probe.RunJob(options.route, job, output,
+                              context_data, &evidence);
         calls = invoked ? 1 : 0;
+        ReportProgress(kProgressJobAfterCall, 0, 1);
+        const Result completion = CompletionPolicy::Check(evidence);
+        if (completion != Result::Pass) {
+            char missing[1024] = {};
+            snprintf(missing, sizeof(missing),
+                     "\"calibration_path\":\"%s\",\"context\":\"%s\","
+                     "\"output_inspected\":false,"
+                     "\"completion\":{\"call_returned\":%s,"
+                     "\"processing_succeeded\":%s,\"worker_quiescent\":%s,"
+                     "\"ownership_released\":%s},"
+                     "\"fixture_loader_opened\":%u,"
+                     "\"fixture_loader_closed\":%u,"
+                     "\"fixture_loader_outstanding\":%d,"
+                     "\"vendor_internal_loader_refs\":\"not_observed\"",
+                     path, env.state.context,
+                     evidence.call_returned ? "true" : "false",
+                     evidence.processing_succeeded ? "true" : "false",
+                     evidence.worker_quiescent ? "true" : "false",
+                     evidence.ownership_released ? "true" : "false",
+                     static_cast<unsigned>(libraries.Ledger().opened()),
+                     static_cast<unsigned>(libraries.Ledger().closed()),
+                     static_cast<int>(libraries.Ledger().outstanding()));
+            PrintRecord(options, missing, completion, calls);
+            fflush(stdout);
+            _exit(ExitFor(completion));
+        }
+        ReportProgress(kProgressJobEnd, 0, 1);
+        result = completion;
         output_result = frames.ValidateOutput(&observation);
         guards_intact =
                 GuardedIntact(descriptors_data, descriptors_size,
                               descriptors_accessible) &&
-                GuardedIntact(job_data, job_size, job_accessible);
+                GuardedIntact(job_data, job_size, job_accessible) &&
+                GuardedIntact(context_data, kServiceContextBytes,
+                              context_accessible);
         if (!guards_intact) {
             result = Result::Corruption;
         } else if (output_result != Result::Pass) {
             result = output_result;
-        } else if (result == Result::Pass) {
-            result = Result::EvidenceMissing;
         }
     }
     char detail[1400] = {};
@@ -906,7 +1020,7 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
              "\"chroma_asymmetric\":%s},"
              "\"loader_opened\":%u,\"loader_closed\":%u,"
              "\"loader_outstanding\":%d",
-             path, env.context,
+             path, env.state.context,
              evidence.call_returned ? "true" : "false",
              evidence.processing_succeeded ? "true" : "false",
              evidence.worker_quiescent ? "true" : "false",
@@ -937,6 +1051,9 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
     }
     if (job_mapping != nullptr) {
         munmap(job_mapping, job_mapping_bytes);
+    }
+    if (context_mapping != nullptr) {
+        munmap(context_mapping, context_mapping_bytes);
     }
     return result;
 }
@@ -1006,9 +1123,12 @@ Result RunArcDetect(const Options& options, const abi::RequestV1& request) {
             image.pitches[1] = abi::kWidth;
             ArcSoftProbe probe(libraries.Symbols());
             const bool invoked = libraries.Symbols().arc_detect != nullptr;
+            ReportProgress(kProgressJobStart, 0, 1);
             result = probe.RunDetect(image, &raw_status,
                                      &shot_count, shots);
+            ReportProgress(kProgressJobAfterCall, 0, 1);
             calls = invoked ? 1 : 0;
+            ReportProgress(kProgressJobEnd, 0, 1);
             if (!GuardedIntact(descriptors_data, descriptors_size,
                                descriptors_accessible)) {
                 result = Result::Corruption;
@@ -1020,7 +1140,7 @@ Result RunArcDetect(const Options& options, const abi::RequestV1& request) {
              "\"context\":\"%s\",\"raw_status\":%d,"
              "\"shot_count\":%d,\"shots\":[%d,%d,%d],\"image_source\":"
              "\"reference_storage_1\",\"image_format\":%u",
-             env.context, raw_status, shot_count,
+             env.state.context, raw_status, shot_count,
              shots[0], shots[1], shots[2],
              static_cast<unsigned>(abi::kArcFormatSelectorZero));
     PrintRecord(options, detail, result, calls);
@@ -1089,6 +1209,44 @@ Result RunVdProcess(const Options& options, const abi::RequestV1& request) {
     return result;
 }
 
+void PrintLifecycleStopAndExit(const Options& options,
+                               const char* path,
+                               const char* context,
+                               uint32_t iteration,
+                               uint32_t completed_jobs,
+                               uint32_t succeeded_jobs,
+                               const CompletionEvidence& evidence,
+                               const LoaderLedger& ledger,
+                               Result stop_result) {
+    char detail[1024] = {};
+    snprintf(detail, sizeof(detail),
+             "\"calibration_path\":\"%s\",\"context\":\"%s\","
+             "\"iteration\":%u,\"completed_jobs\":%u,"
+             "\"succeeded_jobs\":%u,\"resource_evaluated\":false,"
+             "\"resource_result\":\"not_evaluated\","
+             "\"completion_evidence\":false,"
+             "\"completion\":{\"call_returned\":%s,"
+             "\"processing_succeeded\":%s,\"worker_quiescent\":%s,"
+             "\"ownership_released\":%s},"
+             "\"fixture_loader_opened\":%u,"
+             "\"fixture_loader_closed\":%u,"
+             "\"fixture_loader_outstanding\":%d,"
+             "\"vendor_internal_loader_refs\":\"not_observed\"",
+             path, context, static_cast<unsigned>(iteration),
+             static_cast<unsigned>(completed_jobs),
+             static_cast<unsigned>(succeeded_jobs),
+             evidence.call_returned ? "true" : "false",
+             evidence.processing_succeeded ? "true" : "false",
+             evidence.worker_quiescent ? "true" : "false",
+             evidence.ownership_released ? "true" : "false",
+             static_cast<unsigned>(ledger.opened()),
+             static_cast<unsigned>(ledger.closed()),
+             static_cast<int>(ledger.outstanding()));
+    PrintRecord(options, detail, stop_result, 0);
+    fflush(stdout);
+    _exit(ExitFor(stop_result));
+}
+
 Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
     Geometry geometry = {};
     Result result = RequestValidator::Validate(
@@ -1116,9 +1274,10 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
         char detail[512] = {};
         snprintf(detail, sizeof(detail),
                  "\"calibration_path\":\"%s\",\"context\":\"%s\","
-                 "\"props_ok\":%s",
-                 path, env.context,
-                 env.props_disabled ? "true" : "false");
+                 "\"props_ok\":%s,\"resource_evaluated\":false,"
+                 "\"resource_result\":\"not_evaluated\"",
+                 path, env.state.context,
+                 env.state.props_disabled ? "true" : "false");
         PrintRecord(options, detail, result, 0);
         return result;
     }
@@ -1129,17 +1288,23 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
     ResourceSnapshot warmup = {};
     ResourceSnapshot samples[100] = {};
     size_t sample_count = 0;
+    uint32_t succeeded_jobs = 0;
     SyntheticFrames frames;
     size_t descriptors_size = sizeof(abi::Frame32) * (abi::kFrameCount + 1);
     size_t job_size = sizeof(abi::JobPrefix32);
+    constexpr size_t kServiceContextBytes = 256;
     size_t descriptors_mapping_bytes = 0;
     size_t job_mapping_bytes = 0;
+    size_t context_mapping_bytes = 0;
     size_t descriptors_accessible = 0;
     size_t job_accessible = 0;
+    size_t context_accessible = 0;
     void* descriptors_mapping = nullptr;
     void* job_mapping = nullptr;
+    void* context_mapping = nullptr;
     uint8_t* descriptors_data = nullptr;
     uint8_t* job_data = nullptr;
+    uint8_t* context_data = nullptr;
     if (result == Result::Pass) {
         result = frames.Allocate(geometry);
     }
@@ -1148,7 +1313,10 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                              &descriptors_mapping, &descriptors_data,
                              &descriptors_accessible) ||
             !GuardedAllocate(job_size, &job_mapping_bytes,
-                             &job_mapping, &job_data, &job_accessible)) {
+                             &job_mapping, &job_data, &job_accessible) ||
+            !GuardedAllocate(kServiceContextBytes, &context_mapping_bytes,
+                             &context_mapping, &context_data,
+                             &context_accessible)) {
             result = Result::ResourceFailure;
         }
     }
@@ -1158,11 +1326,12 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
             reinterpret_cast<abi::JobPrefix32*>(job_data);
     abi::Frame32* output = nullptr;
     WrapperProbe probe(libraries.Symbols());
+    bool guards_intact = true;
+    CompletionEvidence evidence = {};
+    OutputObservation observation = {};
     if (result == Result::Pass) {
         result = CollectResources(&baseline);
     }
-    bool completion_missing = false;
-    bool guards_intact = true;
     if (result == Result::Pass) {
         result = frames.Prepare(options.seed);
     }
@@ -1174,21 +1343,38 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
         result = BuildJob(options, request, options.calibration,
                           descriptors, job, &output);
     }
-    CompletionEvidence evidence = {};
-    OutputObservation observation = {};
     if (result == Result::Pass) {
-        const Result job_result = probe.RunJob(options.route, job,
-                                               output, &evidence);
-        if (libraries.Symbols().run_wrapper != nullptr) {
-            ++calls;
+        const bool invoked = libraries.Symbols().run_wrapper != nullptr;
+        ReportProgress(kProgressJobStart, 0, 1);
+        result = probe.RunJob(options.route, job, output,
+                              context_data, &evidence);
+        calls = invoked ? 1 : 0;
+        ReportProgress(kProgressJobAfterCall, 0, 1);
+        if (!invoked) {
+            PrintLifecycleStopAndExit(options, path, env.state.context, 0,
+                                      0, 0, evidence, libraries.Ledger(),
+                                      Result::SymbolMismatch);
         }
-        completion_missing = !evidence.processing_succeeded ||
-                             !evidence.worker_quiescent ||
-                             !evidence.ownership_released;
+        bool may_reuse = false;
+        const Result completion = LifecyclePolicy::AfterJob(
+                evidence, &may_reuse);
+        if (completion != Result::Pass || !may_reuse) {
+            PrintLifecycleStopAndExit(options, path, env.state.context, 0,
+                                      0, 0, evidence, libraries.Ledger(),
+                                      completion == Result::Pass ?
+                                              Result::EvidenceMissing :
+                                              completion);
+        }
+        ReportProgress(kProgressJobEnd, 0, 1);
         result = frames.ValidateOutput(&observation);
-        if (result == Result::Pass && job_result != Result::Pass &&
-            job_result != Result::EvidenceMissing) {
-            result = job_result;
+        guards_intact =
+                GuardedIntact(descriptors_data, descriptors_size,
+                              descriptors_accessible) &&
+                GuardedIntact(job_data, job_size, job_accessible) &&
+                GuardedIntact(context_data, kServiceContextBytes,
+                              context_accessible);
+        if (!guards_intact) {
+            result = Result::Corruption;
         }
     }
     if (result == Result::Pass) {
@@ -1208,26 +1394,39 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
         }
         if (result == Result::Pass) {
             CompletionEvidence iteration_evidence = {};
-            const Result job_result = probe.RunJob(
-                    options.route, job, output, &iteration_evidence);
-            if (libraries.Symbols().run_wrapper != nullptr) {
+            const bool invoked = libraries.Symbols().run_wrapper != nullptr;
+            ReportProgress(kProgressJobStart, iteration, 1);
+            result = probe.RunJob(options.route, job, output,
+                                  context_data, &iteration_evidence);
+            if (invoked) {
                 ++calls;
             }
-            completion_missing = completion_missing ||
-                                 !iteration_evidence.processing_succeeded ||
-                                 !iteration_evidence.worker_quiescent ||
-                                 !iteration_evidence.ownership_released;
-            result = frames.ValidateOutput(&observation);
-            if (result == Result::Pass && job_result != Result::Pass &&
-                job_result != Result::EvidenceMissing) {
-                result = job_result;
+            ReportProgress(kProgressJobAfterCall, iteration, 1);
+            if (!invoked) {
+                PrintLifecycleStopAndExit(
+                        options, path, env.state.context, iteration,
+                        succeeded_jobs, succeeded_jobs, iteration_evidence,
+                        libraries.Ledger(), Result::SymbolMismatch);
             }
-        }
-        if (result == Result::Pass) {
+            bool may_reuse = false;
+            const Result completion = LifecyclePolicy::AfterJob(
+                    iteration_evidence, &may_reuse);
+            if (completion != Result::Pass || !may_reuse) {
+                PrintLifecycleStopAndExit(
+                        options, path, env.state.context, iteration,
+                        succeeded_jobs, succeeded_jobs, iteration_evidence,
+                        libraries.Ledger(),
+                        completion == Result::Pass ?
+                                Result::EvidenceMissing : completion);
+            }
+            ReportProgress(kProgressJobEnd, iteration, 1);
+            result = frames.ValidateOutput(&observation);
             guards_intact =
                     GuardedIntact(descriptors_data, descriptors_size,
                                   descriptors_accessible) &&
-                    GuardedIntact(job_data, job_size, job_accessible);
+                    GuardedIntact(job_data, job_size, job_accessible) &&
+                    GuardedIntact(context_data, kServiceContextBytes,
+                                  context_accessible);
             if (!guards_intact) {
                 result = Result::Corruption;
             }
@@ -1237,11 +1436,16 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
         }
         if (result == Result::Pass) {
             ++sample_count;
+            ++succeeded_jobs;
             printf("{\"case\":\"lifecycle\",\"iteration\":%u,"
-                   "\"result\":\"pass\",\"rss\":%llu,\"hwm\":%llu,"
-                   "\"threads\":%u,\"fds\":%u,\"mappings\":%u,"
-                   "\"completion_evidence\":%s}\n",
+                   "\"result\":\"pass\",\"completed_jobs\":%u,"
+                   "\"resource_evaluated\":false,"
+                   "\"resource_result\":\"not_evaluated\","
+                   "\"completion_evidence\":true,\"rss\":%llu,"
+                   "\"hwm\":%llu,\"threads\":%u,\"fds\":%u,"
+                   "\"mappings\":%u}\n",
                    static_cast<unsigned>(iteration),
+                   static_cast<unsigned>(succeeded_jobs),
                    static_cast<unsigned long long>(
                            samples[sample_count - 1].rss_bytes),
                    static_cast<unsigned long long>(
@@ -1251,40 +1455,37 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                    static_cast<unsigned>(
                            samples[sample_count - 1].fds),
                    static_cast<unsigned>(
-                           samples[sample_count - 1].mappings),
-                   completion_missing ? "false" : "true");
+                           samples[sample_count - 1].mappings));
         }
     }
     int64_t drift = 0;
-    Result resource_result = Result::Pass;
+    bool resource_evaluated = false;
+    Result resource_result = Result::EvidenceMissing;
     if (result == Result::Pass) {
         const Result accepted = LifecycleAcceptance::Evaluate(
                 baseline, &warmup, samples, sample_count, 100, &drift);
-        if (accepted != Result::Pass) {
-            resource_result = accepted;
-        }
+        resource_evaluated = true;
+        resource_result = accepted;
+        result = LifecyclePolicy::FinalResult(
+                resource_evaluated, resource_result, true,
+                succeeded_jobs, 100);
     }
-    if (result == Result::Pass && resource_result != Result::Pass) {
-        result = resource_result;
-    }
-    if (result == Result::Pass && completion_missing) {
-        result = Result::EvidenceMissing;
-    }
-    if (result == Result::Pass && !guards_intact) {
-        result = Result::Corruption;
-    }
-    char detail[768] = {};
+    char detail[1024] = {};
     snprintf(detail, sizeof(detail),
              "\"calibration_path\":\"%s\",\"context\":\"%s\","
-             "\"samples\":%zu,\"rss_drift\":%lld,"
-             "\"resource_result\":\"%s\",\"completion_evidence\":%s,"
-             "\"guards_intact\":%s,"
-             "\"loader_opened\":%u,\"loader_closed\":%u,"
-             "\"loader_outstanding\":%d",
-             path, env.context, sample_count,
+             "\"samples\":%zu,\"completed_jobs\":%u,\"rss_drift\":%lld,"
+             "\"resource_evaluated\":%s,\"resource_result\":\"%s\","
+             "\"completion_evidence\":%s,\"guards_intact\":%s,"
+             "\"fixture_loader_opened\":%u,\"fixture_loader_closed\":%u,"
+             "\"fixture_loader_outstanding\":%d,"
+             "\"vendor_internal_loader_refs\":\"not_observed\"",
+             path, env.state.context, sample_count,
+             static_cast<unsigned>(succeeded_jobs),
              static_cast<long long>(drift),
-             ResultName(resource_result),
-             completion_missing ? "false" : "true",
+             resource_evaluated ? "true" : "false",
+             resource_evaluated ? ResultName(resource_result) :
+                                  "not_evaluated",
+             result == Result::Pass ? "true" : "false",
              guards_intact ? "true" : "false",
              static_cast<unsigned>(libraries.Ledger().opened()),
              static_cast<unsigned>(libraries.Ledger().closed()),
@@ -1335,14 +1536,16 @@ double MonotonicSeconds() {
            static_cast<double>(now.tv_nsec) / 1000000000.0;
 }
 
-void PrintTimeout(const Options& options) {
+void PrintTimeout(const Options& options, const char* reason) {
     printf("{\"case\":");
     PrintQuoted(options.case_name);
     printf(",\"camera\":");
     PrintQuoted(CameraName(options));
     printf(",\"sensor\":");
     PrintQuoted(options.sensor);
-    printf(",\"result\":\"timeout\",\"exit\":7}\n");
+    printf(",\"result\":\"timeout\",\"reason\":");
+    PrintQuoted(reason);
+    printf(",\"exit\":7}\n");
 }
 
 void PrintCrash(const Options& options, int signal_number) {
@@ -1398,23 +1601,41 @@ int main(int argc, char** argv) {
     }
     abi::RequestV1 request = {};
     BuildRequest(options, &request);
+    int progress_pipe[2] = {-1, -1};
+    if (pipe(progress_pipe) != 0) {
+        printf("{\"case\":\"invalid\",\"result\":\"resource_failure\","
+               "\"reason\":\"pipe\",\"exit\":8}\n");
+        return 8;
+    }
     const pid_t child = fork();
     if (child < 0) {
+        close(progress_pipe[0]);
+        close(progress_pipe[1]);
         printf("{\"case\":\"invalid\",\"result\":\"resource_failure\","
                "\"reason\":\"fork\",\"exit\":8}\n");
         return 8;
     }
     if (child == 0) {
+        close(progress_pipe[0]);
+        g_progress_fd = progress_pipe[1];
         const Result result = RunCase(options, request);
         fflush(stdout);
         _exit(ExitFor(result));
     }
+    close(progress_pipe[1]);
+    const int flags = fcntl(progress_pipe[0], F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(progress_pipe[0], F_SETFL, flags | O_NONBLOCK);
+    }
     const double start = MonotonicSeconds();
     double last_heartbeat = start;
+    double last_progress = start;
+    bool job_active = false;
     int status = 0;
     for (;;) {
         const pid_t waited = waitpid(child, &status, WNOHANG);
         if (waited == child) {
+            close(progress_pipe[0]);
             if (WIFSIGNALED(status)) {
                 PrintCrash(options, WTERMSIG(status));
                 return 6;
@@ -1425,6 +1646,7 @@ int main(int argc, char** argv) {
             if (errno == EINTR) {
                 continue;
             }
+            close(progress_pipe[0]);
             if (!ReapChild(child, &status, 5.0)) {
                 printf("{\"case\":\"invalid\",\"result\":"
                        "\"resource_failure\",\"reason\":\"waitpid\","
@@ -1434,10 +1656,31 @@ int main(int argc, char** argv) {
             return 5;
         }
         const double now = MonotonicSeconds();
+        ProgressMessage message = {};
+        while (read(progress_pipe[0], &message, sizeof(message)) ==
+               static_cast<ssize_t>(sizeof(message))) {
+            last_progress = now;
+            if (message.kind == kProgressJobStart) {
+                job_active = true;
+                last_progress = now;
+            } else if (message.kind == kProgressJobEnd) {
+                job_active = false;
+            }
+        }
         const double elapsed = now - start;
-        if (elapsed >= static_cast<double>(options.timeout_seconds)) {
+        const char* timeout_reason = nullptr;
+        if (job_active &&
+            now - last_progress >= static_cast<double>(
+                    options.job_timeout_seconds)) {
+            timeout_reason = "job_timeout";
+        } else if (elapsed >= static_cast<double>(
+                           options.timeout_seconds)) {
+            timeout_reason = "overall_timeout";
+        }
+        if (timeout_reason != nullptr) {
             if (SupervisionPolicy::RequiresKillOnTimeout()) {
                 if (kill(child, SIGKILL) != 0 && errno != ESRCH) {
+                    close(progress_pipe[0]);
                     printf("{\"case\":\"invalid\",\"result\":"
                            "\"resource_failure\",\"reason\":\"kill\","
                            "\"exit\":8}\n");
@@ -1447,13 +1690,15 @@ int main(int argc, char** argv) {
             // Never invoke in-flight teardown; only signal and reap.
             if (!SupervisionPolicy::AllowsTeardownInFlight()) {
                 if (!ReapChild(child, &status, 5.0)) {
+                    close(progress_pipe[0]);
                     printf("{\"case\":\"invalid\",\"result\":"
                            "\"resource_failure\",\"reason\":"
                            "\"reap_timeout\",\"exit\":8}\n");
                     return 8;
                 }
             }
-            PrintTimeout(options);
+            close(progress_pipe[0]);
+            PrintTimeout(options, timeout_reason);
             return 7;
         }
         if (now - last_heartbeat >= 5.0) {

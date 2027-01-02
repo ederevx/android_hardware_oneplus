@@ -16,9 +16,11 @@
  */
 
 #include "hdr_fixture.h"
+#include "hdr_vendor.h"
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 namespace {
@@ -778,6 +780,305 @@ bool OneHundredSettledJobsRequired() {
     return true;
 }
 
+bool ElfHasSymbol(const char* path, const char* name) {
+    char command[1024] = {};
+    snprintf(command, sizeof(command),
+             "readelf --dyn-syms -W \"%s\" 2>/dev/null", path);
+    FILE* pipe = popen(command, "r");
+    if (pipe == nullptr) {
+        return false;
+    }
+    char line[2048];
+    bool found = false;
+    const size_t name_length = strlen(name);
+    while (fgets(line, sizeof(line), pipe) != nullptr) {
+        if (strstr(line, "GLOBAL") == nullptr ||
+            strstr(line, " DEFAULT ") == nullptr ||
+            (strstr(line, " FUNC ") == nullptr &&
+             strstr(line, " OBJECT ") == nullptr)) {
+            continue;
+        }
+        const char* hit = strstr(line, name);
+        while (hit != nullptr) {
+            const bool left_ok = hit == line || hit[-1] == ' ' ||
+                                 hit[-1] == '\t';
+            const char after = hit[name_length];
+            const bool right_ok = after == '\0' || after == ' ' ||
+                                  after == '\n' || after == '\t' ||
+                                  after == '\r';
+            if (left_ok && right_ok) {
+                found = true;
+                break;
+            }
+            hit = strstr(hit + 1, name);
+        }
+        if (found) {
+            break;
+        }
+    }
+    pclose(pipe);
+    return found;
+}
+
+bool NativeSymbolNamesMatchPinnedElf() {
+    CHECK(kRequiredSymbolCount == 14);
+    const char* directory = getenv("OP_HDR_VENDOR_LIB_DIR");
+    if (directory == nullptr || directory[0] == '\0') {
+        directory = "../../../../../vendor/oneplus/msm8998-common/"
+                    "proprietary/vendor/lib";
+    }
+    for (size_t i = 0; i < kRequiredSymbolCount; ++i) {
+        const char* library = kRequiredSymbols[i].library;
+        const char* slash = strrchr(library, '/');
+        const char* basename = slash == nullptr ? library : slash + 1;
+        char path[1024] = {};
+        snprintf(path, sizeof(path), "%s/%s", directory, basename);
+        FILE* file = fopen(path, "rb");
+        CHECK(file != nullptr);
+        fclose(file);
+        CHECK(ElfHasSymbol(path, kRequiredSymbols[i].name));
+    }
+    return true;
+}
+
+bool RearAndFrontResolveDistinctWrappers() {
+    CHECK(strcmp(InitModuleSymbol(Route::RearArcSoft),
+                 "init_op_hdr_module") == 0);
+    CHECK(strcmp(InitModuleSymbol(Route::FrontVisidon),
+                 "init_op_vdhdr_module") == 0);
+    CHECK(strcmp(WrapperSymbol(Route::RearArcSoft), "do_hdr") == 0);
+    CHECK(strcmp(WrapperSymbol(Route::FrontVisidon), "do_vdhdr") == 0);
+    CHECK(strcmp(InitModuleSymbol(Route::RearArcSoft),
+                 InitModuleSymbol(Route::FrontVisidon)) != 0);
+    CHECK(strcmp(WrapperSymbol(Route::RearArcSoft),
+                 WrapperSymbol(Route::FrontVisidon)) != 0);
+    return true;
+}
+
+struct FakeWrapperCall {
+    int calls = 0;
+    void* job = nullptr;
+    void* output = nullptr;
+    void* context = nullptr;
+};
+
+FakeWrapperCall g_wrapper_call;
+
+void FakeWrapperFn(abi::JobPrefix32* job,
+                   abi::Frame32* output,
+                   void* context) {
+    ++g_wrapper_call.calls;
+    g_wrapper_call.job = job;
+    g_wrapper_call.output = output;
+    g_wrapper_call.context = context;
+}
+
+bool WrapperReceivesNonNullContext() {
+    g_wrapper_call = FakeWrapperCall{};
+    VendorSymbols symbols = {};
+    symbols.run_wrapper = FakeWrapperFn;
+    abi::JobPrefix32 job = {};
+    abi::Frame32 output = {};
+    CompletionEvidence evidence = {};
+    WrapperProbe probe(symbols);
+    int context = 0;
+    CHECK(probe.RunJob(Route::RearArcSoft, &job, &output,
+                       &context, &evidence) == Result::EvidenceMissing);
+    CHECK(g_wrapper_call.calls == 1);
+    CHECK(g_wrapper_call.job == &job);
+    CHECK(g_wrapper_call.output == &output);
+    CHECK(g_wrapper_call.context == &context);
+    CHECK(g_wrapper_call.context != nullptr);
+    CHECK(evidence.call_returned);
+    CHECK(!evidence.processing_succeeded);
+    CHECK(probe.RunJob(Route::RearArcSoft, &job, &output,
+                       nullptr, &evidence) == Result::InvalidRequest);
+    CHECK(g_wrapper_call.calls == 1);
+    return true;
+}
+
+struct FakeArcCall {
+    int calls = 0;
+    void* image = nullptr;
+    int32_t minimum_ev = 0;
+    int32_t maximum_ev = 0;
+    int32_t ev_step = 0;
+    int32_t status = 0;
+    int32_t count = 3;
+    int32_t shots[3] = {0, -2, 2};
+    bool corrupt_guard = false;
+};
+
+FakeArcCall g_arc_call;
+
+int32_t FakeArcFn(abi::ArcImage32* image,
+                  int32_t minimum_ev,
+                  int32_t maximum_ev,
+                  int32_t ev_step,
+                  int32_t* count,
+                  int32_t* shots) {
+    ++g_arc_call.calls;
+    g_arc_call.image = image;
+    g_arc_call.minimum_ev = minimum_ev;
+    g_arc_call.maximum_ev = maximum_ev;
+    g_arc_call.ev_step = ev_step;
+    if (count != nullptr) {
+        *count = g_arc_call.count;
+    }
+    if (shots != nullptr) {
+        shots[0] = g_arc_call.shots[0];
+        shots[1] = g_arc_call.shots[1];
+        shots[2] = g_arc_call.shots[2];
+        if (g_arc_call.corrupt_guard) {
+            shots[3] = 0x12345678;
+        }
+    }
+    return g_arc_call.status;
+}
+
+bool ArcDetectUsesObservedEvArguments() {
+    g_arc_call = FakeArcCall{};
+    VendorSymbols symbols = {};
+    symbols.arc_detect = FakeArcFn;
+    abi::ArcImage32 image = {};
+    image.format = abi::kArcFormatSelectorZero;
+    image.width = abi::kWidth;
+    image.height = abi::kHeight;
+    int32_t raw_status = -99;
+    int32_t shot_count = -99;
+    int32_t shots[3] = {};
+    ArcSoftProbe probe(symbols);
+    CHECK(probe.RunDetect(image, &raw_status, &shot_count, shots) ==
+          Result::Pass);
+    CHECK(g_arc_call.calls == 1);
+    CHECK(g_arc_call.image != nullptr);
+    CHECK(g_arc_call.minimum_ev == -3);
+    CHECK(g_arc_call.maximum_ev == 3);
+    CHECK(g_arc_call.ev_step == 1);
+    CHECK(raw_status == 0);
+    CHECK(shot_count == 3);
+    CHECK(shots[0] == 0 && shots[1] == -2 && shots[2] == 2);
+    return true;
+}
+
+bool ArcDetectRejectsInvalidShotCount() {
+    VendorSymbols symbols = {};
+    symbols.arc_detect = FakeArcFn;
+    abi::ArcImage32 image = {};
+    int32_t raw_status = 0;
+    int32_t shot_count = 0;
+    int32_t shots[3] = {};
+    ArcSoftProbe probe(symbols);
+    g_arc_call = FakeArcCall{};
+    g_arc_call.count = -1;
+    CHECK(probe.RunDetect(image, &raw_status, &shot_count, shots) ==
+          Result::UnknownAbi);
+    g_arc_call = FakeArcCall{};
+    g_arc_call.count = 4;
+    CHECK(probe.RunDetect(image, &raw_status, &shot_count, shots) ==
+          Result::UnknownAbi);
+    g_arc_call = FakeArcCall{};
+    g_arc_call.count = 2;
+    CHECK(probe.RunDetect(image, &raw_status, &shot_count, shots) ==
+          Result::EvidenceMissing);
+    g_arc_call = FakeArcCall{};
+    g_arc_call.status = 7;
+    CHECK(probe.RunDetect(image, &raw_status, &shot_count, shots) ==
+          Result::VendorFailure);
+    CHECK(raw_status == 7);
+    g_arc_call = FakeArcCall{};
+    g_arc_call.corrupt_guard = true;
+    CHECK(probe.RunDetect(image, &raw_status, &shot_count, shots) ==
+          Result::Corruption);
+    return true;
+}
+
+bool InitRequiresApprovedContext() {
+    EnvironmentState env = {};
+    snprintf(env.context, sizeof(env.context), "u:r:shell:s0");
+    env.context_ok = true;
+    env.control_prop_readable = true;
+    env.props_readable = true;
+    env.props_disabled = true;
+    CHECK(CheckVendorGate(Route::RearArcSoft, true, true, env, "") ==
+          Result::WrongDomain);
+    CHECK(CheckVendorGate(Route::RearArcSoft, true, true, env,
+                          "u:r:vendor_test:s0") == Result::WrongDomain);
+    snprintf(env.context, sizeof(env.context), "u:r:vendor_test:s0");
+    CHECK(CheckVendorGate(Route::RearArcSoft, true, true, env,
+                          "u:r:vendor_test:s0") == Result::Pass);
+    CHECK(CheckVendorGate(Route::RearArcSoft, true, true, env, "") ==
+          Result::WrongDomain);
+    return true;
+}
+
+bool UnreadablePropertyBlocksVendorLoad() {
+    EnvironmentState env = {};
+    snprintf(env.context, sizeof(env.context), "u:r:vendor_test:s0");
+    env.context_ok = true;
+    env.control_prop_readable = true;
+    env.props_readable = true;
+    env.props_disabled = true;
+    env.control_prop_readable = false;
+    CHECK(CheckVendorGate(Route::RearArcSoft, true, true, env,
+                          "u:r:vendor_test:s0") == Result::EvidenceMissing);
+    env.control_prop_readable = true;
+    env.props_readable = false;
+    CHECK(CheckVendorGate(Route::RearArcSoft, true, true, env,
+                          "u:r:vendor_test:s0") == Result::EvidenceMissing);
+    env.props_readable = true;
+    env.props_disabled = false;
+    CHECK(CheckVendorGate(Route::RearArcSoft, true, true, env,
+                          "u:r:vendor_test:s0") == Result::EvidenceMissing);
+    return true;
+}
+
+bool MissingCompletionStopsBeforeReuse() {
+    CompletionEvidence evidence = {};
+    evidence.call_returned = true;
+    bool may_reuse = true;
+    CHECK(LifecyclePolicy::AfterJob(evidence, &may_reuse) ==
+          Result::EvidenceMissing);
+    CHECK(!may_reuse);
+    evidence.processing_succeeded = true;
+    evidence.worker_quiescent = true;
+    may_reuse = false;
+    CHECK(LifecyclePolicy::AfterJob(evidence, &may_reuse) ==
+          Result::EvidenceMissing);
+    CHECK(!may_reuse);
+    evidence.ownership_released = true;
+    CHECK(LifecyclePolicy::AfterJob(evidence, &may_reuse) == Result::Pass);
+    CHECK(may_reuse);
+    return true;
+}
+
+bool MissingCompletionDoesNotEmitPass() {
+    CompletionEvidence evidence = {};
+    CHECK(CompletionPolicy::Check(evidence) == Result::EvidenceMissing);
+    CHECK(LifecyclePolicy::FinalResult(false, Result::Pass, false,
+                                       0, 100) ==
+          Result::EvidenceMissing);
+    return true;
+}
+
+bool UnevaluatedResourcesCannotPass() {
+    CHECK(LifecyclePolicy::FinalResult(false, Result::Pass, true,
+                                       100, 100) ==
+          Result::EvidenceMissing);
+    CHECK(LifecyclePolicy::FinalResult(true, Result::Pass, false,
+                                       100, 100) ==
+          Result::EvidenceMissing);
+    CHECK(LifecyclePolicy::FinalResult(true, Result::Pass, true,
+                                       99, 100) ==
+          Result::EvidenceMissing);
+    CHECK(LifecyclePolicy::FinalResult(true, Result::ResourceFailure, true,
+                                       100, 100) ==
+          Result::ResourceFailure);
+    CHECK(LifecyclePolicy::FinalResult(true, Result::Pass, true,
+                                       100, 100) == Result::Pass);
+    return true;
+}
+
 template <typename Test>
 void Run(const char* name, Test test) {
     if (test()) {
@@ -845,6 +1146,22 @@ int main() {
     Run("RssExactTwoMiBRejected", RssExactTwoMiBRejected);
     Run("LoaderReferenceGrowthRejected", LoaderReferenceGrowthRejected);
     Run("OneHundredSettledJobsRequired", OneHundredSettledJobsRequired);
+    Run("NativeSymbolNamesMatchPinnedElf", NativeSymbolNamesMatchPinnedElf);
+    Run("RearAndFrontResolveDistinctWrappers",
+        RearAndFrontResolveDistinctWrappers);
+    Run("WrapperReceivesNonNullContext", WrapperReceivesNonNullContext);
+    Run("ArcDetectUsesObservedEvArguments",
+        ArcDetectUsesObservedEvArguments);
+    Run("ArcDetectRejectsInvalidShotCount",
+        ArcDetectRejectsInvalidShotCount);
+    Run("InitRequiresApprovedContext", InitRequiresApprovedContext);
+    Run("UnreadablePropertyBlocksVendorLoad",
+        UnreadablePropertyBlocksVendorLoad);
+    Run("MissingCompletionStopsBeforeReuse",
+        MissingCompletionStopsBeforeReuse);
+    Run("MissingCompletionDoesNotEmitPass",
+        MissingCompletionDoesNotEmitPass);
+    Run("UnevaluatedResourcesCannotPass", UnevaluatedResourcesCannotPass);
     printf("SUMMARY passed=%d failed=%d\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
