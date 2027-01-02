@@ -734,6 +734,21 @@ bool InputMutationRejected() {
     return true;
 }
 
+bool WorkingCopyIsolationKeepsSourcesIntact() {
+    SyntheticFrames frames;
+    CHECK(frames.Allocate(SmallGeometry()) == Result::Pass);
+    CHECK(frames.Prepare(19) == Result::Pass);
+    CHECK(frames.WorkingInputData(0) != nullptr);
+    CHECK(frames.WorkingInputData(0) != frames.InputData(0));
+    memcpy(const_cast<uint8_t*>(frames.WorkingInputData(0)),
+           frames.InputData(1), frames.FrameBytes());
+    OutputObservation observation = {};
+    CHECK(frames.ObserveOutput(&observation) == Result::Pass);
+    CHECK(observation.inputs_intact);
+    CHECK(observation.guards_intact);
+    return true;
+}
+
 bool ReferenceCopyRejected() {
     SyntheticFrames frames;
     CHECK(frames.Allocate(SmallGeometry()) == Result::Pass);
@@ -1521,6 +1536,8 @@ int main() {
     Run("PoisonOutputRejected", PoisonOutputRejected);
     Run("SparseOutputRejected", SparseOutputRejected);
     Run("InputMutationRejected", InputMutationRejected);
+    Run("WorkingCopyIsolationKeepsSourcesIntact",
+        WorkingCopyIsolationKeepsSourcesIntact);
     Run("ReferenceCopyRejected", ReferenceCopyRejected);
     Run("UniformOutputWithOneVuPairRejected",
         UniformOutputWithOneVuPairRejected);

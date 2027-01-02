@@ -45,8 +45,13 @@ LogVPrintFn g_real_vprint = nullptr;
 
 void ResolveRealVPrint() {
     if (g_real_vprint == nullptr) {
-        g_real_vprint = reinterpret_cast<LogVPrintFn>(
-                dlsym(RTLD_NEXT, "__android_log_vprint"));
+        // liblog may be loaded in the vendor library's local namespace; open
+        // it directly so forwarding is independent of the caller's namespace.
+        void* liblog = dlopen("liblog.so", RTLD_NOW | RTLD_GLOBAL);
+        if (liblog != nullptr) {
+            g_real_vprint = reinterpret_cast<LogVPrintFn>(
+                    dlsym(liblog, "__android_log_vprint"));
+        }
     }
 }
 

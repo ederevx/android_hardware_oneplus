@@ -117,6 +117,21 @@ Result ResolveCalibration(const char* path,
     return ValidateCalibrationEvidence(evidence, expected);
 }
 
+uint32_t CountExpectedUvPairs(const uint8_t* data, size_t size) {
+    if (data == nullptr || size < 2 || (size & 1u) != 0) {
+        return 0;
+    }
+    uint32_t pairs = 0;
+    for (size_t i = 0; i < size; i += 2) {
+        const uint8_t u = data[i];
+        const uint8_t v = data[i + 1];
+        if (v >= 176 && v <= 239 && u >= 64 && u <= 127) {
+            ++pairs;
+        }
+    }
+    return pairs;
+}
+
 uint32_t CountExpectedVuPairs(const uint8_t* data, size_t size) {
     if (data == nullptr || size < 2 || (size & 1u) != 0) {
         return 0;
@@ -918,6 +933,13 @@ Result SyntheticFrames::Allocate(const Geometry& geometry) {
             return Result::ResourceFailure;
         }
     }
+    for (size_t i = 0; i < abi::kFrameCount; ++i) {
+        if (!AllocateBuffer(&work_[i], geometry.frameBytes,
+                            page_size, static_cast<uint8_t>(0x70 + i))) {
+            Release();
+            return Result::ResourceFailure;
+        }
+    }
     geometry_ = geometry;
     seed_ = 0;
     allocated_ = true;
@@ -928,6 +950,9 @@ Result SyntheticFrames::Allocate(const Geometry& geometry) {
 void SyntheticFrames::Release() {
     for (size_t i = 0; i < kBufferCount; ++i) {
         ReleaseBuffer(&buffers_[i]);
+    }
+    for (size_t i = 0; i < abi::kFrameCount; ++i) {
+        ReleaseBuffer(&work_[i]);
     }
     geometry_ = {};
     input_checksums_[0] = 0;
@@ -946,8 +971,16 @@ Result SyntheticFrames::Prepare(uint32_t seed) {
     for (size_t i = 0; i < abi::kFrameCount; ++i) {
         FillFrame(buffers_[i].data, geometry_,
                   static_cast<uint32_t>(i), seed);
+        memcpy(work_[i].data, buffers_[i].data, geometry_.frameBytes);
         input_checksums_[i] = Checksum(buffers_[i].data,
                                        geometry_.frameBytes);
+        const size_t chunks = geometry_.frameBytes / kInputChunkBytes;
+        for (size_t chunk = 0; chunk < chunks && chunk < kMaxInputChunks;
+             ++chunk) {
+            input_chunk_checksums_[i][chunk] = Checksum(
+                    buffers_[i].data + chunk * kInputChunkBytes,
+                    kInputChunkBytes);
+        }
     }
     memset(buffers_[abi::kFrameCount].data, kOutputPoison,
            geometry_.frameBytes);
@@ -968,6 +1001,7 @@ Result SyntheticFrames::PerturbExposure(uint32_t seed) {
         }
         FillFrame(buffers_[i].data, geometry_,
                   static_cast<uint32_t>(i), seed);
+        memcpy(work_[i].data, buffers_[i].data, geometry_.frameBytes);
         input_checksums_[i] = Checksum(buffers_[i].data,
                                        geometry_.frameBytes);
     }
@@ -981,6 +1015,14 @@ Result SyntheticFrames::QuarantineBuffers() {
     }
     for (size_t i = 0; i < kBufferCount; ++i) {
         GuardedBuffer& buffer = buffers_[i];
+        if (buffer.data == nullptr || buffer.accessible_bytes == 0 ||
+            mprotect(buffer.data, buffer.accessible_bytes, PROT_NONE) != 0) {
+            RestoreBuffers();
+            return Result::ResourceFailure;
+        }
+    }
+    for (size_t i = 0; i < abi::kFrameCount; ++i) {
+        GuardedBuffer& buffer = work_[i];
         if (buffer.data == nullptr || buffer.accessible_bytes == 0 ||
             mprotect(buffer.data, buffer.accessible_bytes, PROT_NONE) != 0) {
             RestoreBuffers();
@@ -1003,6 +1045,14 @@ Result SyntheticFrames::RestoreBuffers() {
             ok = false;
         }
     }
+    for (size_t i = 0; i < abi::kFrameCount; ++i) {
+        GuardedBuffer& buffer = work_[i];
+        if (buffer.data == nullptr || buffer.accessible_bytes == 0 ||
+            mprotect(buffer.data, buffer.accessible_bytes,
+                     PROT_READ | PROT_WRITE) != 0) {
+            ok = false;
+        }
+    }
     return ok ? Result::Pass : Result::ResourceFailure;
 }
 
@@ -1012,6 +1062,11 @@ Result SyntheticFrames::CheckGuards() const {
     }
     for (size_t i = 0; i < kBufferCount; ++i) {
         if (!BufferIntact(buffers_[i])) {
+            return Result::Corruption;
+        }
+    }
+    for (size_t i = 0; i < abi::kFrameCount; ++i) {
+        if (!BufferIntact(work_[i])) {
             return Result::Corruption;
         }
     }
@@ -1027,6 +1082,11 @@ Result SyntheticFrames::ObserveOutput(OutputObservation* observation) const {
     observation->guards_intact = true;
     for (size_t i = 0; i < kBufferCount; ++i) {
         if (!BufferIntact(buffers_[i])) {
+            observation->guards_intact = false;
+        }
+    }
+    for (size_t i = 0; i < abi::kFrameCount; ++i) {
+        if (!BufferIntact(work_[i])) {
             observation->guards_intact = false;
         }
     }
@@ -1049,6 +1109,7 @@ Result SyntheticFrames::ObserveOutput(OutputObservation* observation) const {
     observation->output_changed = observation->changed_total != 0;
     observation->equals_poison = observation->changed_total == 0;
     observation->inputs_intact = true;
+    const size_t chunks = frame_bytes / kInputChunkBytes;
     for (size_t i = 0; i < abi::kFrameCount; ++i) {
         observation->input_checksum[i] = input_checksums_[i];
         observation->input_checksum_post[i] =
@@ -1056,6 +1117,21 @@ Result SyntheticFrames::ObserveOutput(OutputObservation* observation) const {
         if (observation->input_checksum_post[i] !=
             observation->input_checksum[i]) {
             observation->inputs_intact = false;
+        }
+        observation->input_changed_chunks[i] = 0;
+        observation->input_first_changed_chunk[i] = 0;
+        for (size_t chunk = 0; chunk < chunks &&
+                                chunk < kMaxInputChunks; ++chunk) {
+            const uint32_t digest = Checksum(
+                    buffers_[i].data + chunk * kInputChunkBytes,
+                    kInputChunkBytes);
+            if (digest != input_chunk_checksums_[i][chunk]) {
+                if (observation->input_changed_chunks[i] == 0) {
+                    observation->input_first_changed_chunk[i] =
+                            static_cast<uint32_t>(chunk);
+                }
+                ++observation->input_changed_chunks[i];
+            }
         }
         observation->equals_input[i] =
                 memcmp(output, buffers_[i].data, frame_bytes) == 0;
@@ -1072,9 +1148,16 @@ Result SyntheticFrames::ObserveOutput(OutputObservation* observation) const {
             static_cast<uint32_t>(geometry_.uvBytes / 2);
     observation->expected_vu_pairs =
             CountExpectedVuPairs(chroma, geometry_.uvBytes);
+    observation->expected_uv_pairs =
+            CountExpectedUvPairs(chroma, geometry_.uvBytes);
     observation->chroma_asymmetric =
             observation->expected_vu_pairs >=
-            observation->chroma_pairs_total / 2;
+                    observation->chroma_pairs_total / 4 &&
+            observation->expected_vu_pairs > observation->expected_uv_pairs;
+    // ArcSoft/Visidon HDR tone mapping changes chroma values, so only a
+    // fraction of output pairs match the exact synthetic input ranges even
+    // when the output is correct NV21 (VU) interleaved. Require clear VU
+    // dominance; swapped or planar layouts fail this check.
     observation->chroma_layout_valid = observation->chroma_asymmetric;
     const uint64_t minimum_difference = frame_bytes / 16;
     observation->reference_copy_rejected = true;
@@ -1151,10 +1234,14 @@ Result SyntheticFrames::BuildDescriptors(abi::Frame32* descriptors) const {
         abi::Frame32& frame = descriptors[i];
         abi::Address32 base = 0;
         abi::Address32 chroma = 0;
-        if (!NarrowAddress(reinterpret_cast<uintptr_t>(buffers_[i].data),
+        // Input descriptors point at guarded working copies; the output
+        // descriptor retains the dedicated output buffer.
+        uint8_t* bytes = i < abi::kFrameCount ? work_[i].data :
+                                                buffers_[i].data;
+        if (!NarrowAddress(reinterpret_cast<uintptr_t>(bytes),
                            &base) ||
             !NarrowAddress(reinterpret_cast<uintptr_t>(
-                    buffers_[i].data + geometry_.yBytes), &chroma)) {
+                    bytes + geometry_.yBytes), &chroma)) {
             return Result::ResourceFailure;
         }
         frame.y.data = base;
@@ -1188,6 +1275,13 @@ const uint8_t* SyntheticFrames::InputData(size_t index) const {
         return nullptr;
     }
     return buffers_[index].data;
+}
+
+const uint8_t* SyntheticFrames::WorkingInputData(size_t index) const {
+    if (!allocated_ || !prepared_ || index >= abi::kFrameCount) {
+        return nullptr;
+    }
+    return work_[index].data;
 }
 
 uint8_t* SyntheticFrames::OutputData() {

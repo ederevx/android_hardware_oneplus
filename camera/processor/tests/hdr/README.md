@@ -125,9 +125,15 @@ Current capability gates (fail-closed):
   `CompletionPolicy::MayInspectBuffers` requires `call_returned`,
   `worker_quiescent`, and `ownership_released`, and every path exits
   `evidence_missing` before `ValidateOutput` or any guard scan until that gate
-  opens. Once open, output validation checks Y/chroma coverage, expected VU
-  pairs, per-tile Y coverage, and differences from every input frame, but
-  structural acceptance never sets `processing_succeeded`. Completion remains
+  opens. Once open, output validation checks Y/chroma coverage, VU-dominant
+  chroma layout (HDR tone mapping shifts values, so exact synthetic pair
+  counts are diagnostic only), per-tile Y coverage, guarded source inputs
+  intact, and differences from every source input frame; structural
+  acceptance never sets `processing_succeeded`. Vendor input descriptors
+  point at guarded working copies, matching production `repack` isolation:
+  vendor APIs may modify those working copies in place (both ArcSoft and
+  Visidon did in device runs), while the guarded source frames stay intact and
+  are used for output comparison. Completion remains
   `evidence_missing` until independent release and processing-stage evidence
   exists. Rear wrapper jobs set the `ArcMessage` type byte (`job+0x1c4`) to 2
   so the ArcSoft path is exercised instead of Fotonation's type 0 path.

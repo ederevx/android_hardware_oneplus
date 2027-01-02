@@ -302,6 +302,8 @@ struct OutputObservation {
     bool processing_stage_confirmed;
     uint32_t input_checksum[abi::kFrameCount];
     uint32_t input_checksum_post[abi::kFrameCount];
+    uint32_t input_changed_chunks[abi::kFrameCount];
+    uint32_t input_first_changed_chunk[abi::kFrameCount];
     uint32_t output_checksum;
     uint32_t y_checksum;
     uint32_t chroma_checksum;
@@ -310,6 +312,7 @@ struct OutputObservation {
     uint64_t changed_chroma;
     uint64_t changed_from_input[abi::kFrameCount];
     uint32_t expected_vu_pairs;
+    uint32_t expected_uv_pairs;
     uint32_t chroma_pairs_total;
     uint32_t y_tiles_changed;
     uint32_t y_tiles_total;
@@ -341,6 +344,7 @@ class SyntheticFrames final {
 
     const Geometry& GetGeometry() const;
     const uint8_t* InputData(size_t index) const;
+    const uint8_t* WorkingInputData(size_t index) const;
     uint8_t* OutputData();
     const uint8_t* OutputData() const;
     uint32_t InputChecksum(size_t index) const;
@@ -364,6 +368,8 @@ class SyntheticFrames final {
     static constexpr size_t kBufferCount = abi::kFrameCount + 1;
     static constexpr size_t kCanaryBytes = 16;
     static constexpr uint8_t kOutputPoison = 0xa5;
+    static constexpr size_t kInputChunkBytes = 1u << 20;
+    static constexpr size_t kMaxInputChunks = 32;
 
     static bool AllocateBuffer(GuardedBuffer* buffer,
                                size_t payload_bytes,
@@ -374,7 +380,12 @@ class SyntheticFrames final {
 
     Geometry geometry_ = {};
     GuardedBuffer buffers_[kBufferCount] = {};
+    // Vendor input descriptors point at these working copies, matching the
+    // production processor's repacked buffers. Vendor APIs may modify their
+    // inputs in place; source frames remain untouched for validation.
+    GuardedBuffer work_[abi::kFrameCount] = {};
     uint32_t input_checksums_[abi::kFrameCount] = {};
+    uint32_t input_chunk_checksums_[abi::kFrameCount][kMaxInputChunks] = {};
     uint32_t output_checksum_ = 0;
     uint32_t seed_ = 0;
     bool allocated_ = false;

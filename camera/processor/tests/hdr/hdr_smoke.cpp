@@ -1160,7 +1160,11 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
             result = Result::Pass;
         }
     }
-    char detail[1800] = {};
+    if (evidence.worker_quiescent) {
+        libraries.MarkQuiescent();
+        libraries.CloseAfterQuiescence();
+    }
+    char detail[2600] = {};
     snprintf(detail, sizeof(detail),
              "\"calibration_path\":\"%s\",\"context\":\"%s\","
              "\"completion\":{\"call_returned\":%s,"
@@ -1177,6 +1181,11 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
              "\"chroma_layout_valid\":%s,"
              "\"reference_copy_rejected\":%s,"
              "\"processing_stage_confirmed\":%s,"
+             "\"expected_vu_pairs\":%u,\"expected_uv_pairs\":%u,"
+             "\"chroma_pairs_total\":%u,"
+             "\"input_checksum_pre\":[%u,%u,%u],"
+             "\"input_checksum_post\":[%u,%u,%u],"
+             "\"input_changed_chunks\":[%u,%u,%u],"
              "\"changed_from_input\":[%llu,%llu,%llu]},"
              "\"loader_opened\":%u,\"loader_closed\":%u,"
              "\"loader_outstanding\":%d",
@@ -1202,6 +1211,18 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
              observation.chroma_layout_valid ? "true" : "false",
              observation.reference_copy_rejected ? "true" : "false",
              observation.processing_stage_confirmed ? "true" : "false",
+             static_cast<unsigned>(observation.expected_vu_pairs),
+             static_cast<unsigned>(observation.expected_uv_pairs),
+             static_cast<unsigned>(observation.chroma_pairs_total),
+             static_cast<unsigned>(observation.input_checksum[0]),
+             static_cast<unsigned>(observation.input_checksum[1]),
+             static_cast<unsigned>(observation.input_checksum[2]),
+             static_cast<unsigned>(observation.input_checksum_post[0]),
+             static_cast<unsigned>(observation.input_checksum_post[1]),
+             static_cast<unsigned>(observation.input_checksum_post[2]),
+             static_cast<unsigned>(observation.input_changed_chunks[0]),
+             static_cast<unsigned>(observation.input_changed_chunks[1]),
+             static_cast<unsigned>(observation.input_changed_chunks[2]),
              static_cast<unsigned long long>(observation.changed_from_input[0]),
              static_cast<unsigned long long>(observation.changed_from_input[1]),
              static_cast<unsigned long long>(observation.changed_from_input[2]),
@@ -1783,6 +1804,10 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
     bool resource_evaluated = false;
     Result resource_result = Result::EvidenceMissing;
     ResourceEvidence resources = {};
+    if (result == Result::Pass && completion_ok) {
+        libraries.MarkQuiescent();
+        libraries.CloseAfterQuiescence();
+    }
     if (result == Result::Pass) {
         const Result accepted = LifecycleAcceptance::Evaluate(
                 baseline, &warmup, samples, sample_count, 100, &drift);
