@@ -488,6 +488,64 @@ bool Iso617ControlRequiresExplicitSelection() {
     return true;
 }
 
+bool Sha256KnownVector() {
+    static const uint8_t kExpectedAbc[32] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+        0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+        0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+    };
+    static const uint8_t kExpectedEmpty[32] = {
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
+        0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+        0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c,
+        0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55
+    };
+    uint8_t digest[32] = {};
+    Sha256Digest(reinterpret_cast<const uint8_t*>("abc"), 3, digest);
+    CHECK(memcmp(digest, kExpectedAbc, 32) == 0);
+    Sha256Context context;
+    Sha256Init(&context);
+    Sha256Update(&context, reinterpret_cast<const uint8_t*>("a"), 1);
+    Sha256Update(&context, reinterpret_cast<const uint8_t*>("bc"), 2);
+    Sha256Final(&context, digest);
+    CHECK(memcmp(digest, kExpectedAbc, 32) == 0);
+    Sha256Digest(nullptr, 0, digest);
+    CHECK(memcmp(digest, kExpectedEmpty, 32) == 0);
+    return true;
+}
+
+bool JsonStringFormattingEscapes() {
+    char buffer[128] = {};
+    CHECK(FormatJsonString("a\"b", buffer, sizeof(buffer)));
+    CHECK(strcmp(buffer, "\"a\\\"b\"") == 0);
+    CHECK(FormatJsonString("", buffer, sizeof(buffer)));
+    CHECK(strcmp(buffer, "\"\"") == 0);
+    CHECK(FormatJsonString("a\nb", buffer, sizeof(buffer)));
+    CHECK(strcmp(buffer, "\"a\\u000ab\"") == 0);
+    CHECK(!FormatJsonString("abc", buffer, 2));
+    CHECK(!FormatJsonString(nullptr, buffer, sizeof(buffer)));
+    return true;
+}
+
+bool Iso617ControlRejectsWrongSensor() {
+    FakeCalibration fake;
+    fake.exists = true;
+    fake.readable = true;
+    fake.regular = true;
+    fake.size = 1024;
+    memcpy(fake.digest, kIso617Sha256, sizeof(fake.digest));
+    const CalibrationContext context = MakeContext(&fake);
+    abi::RequestV1 request = MakeRequest(Route::RearArcSoft);
+    memcpy(request.sensorName, abi::kFrontSensor, abi::kSensorBytes);
+    char path[128] = {};
+    CHECK(CalibrationPolicy::Resolve(
+            request, Route::RearArcSoft, CalibrationMode::Iso617Control,
+            path, sizeof(path), &context) == Result::UnsupportedSensor);
+    CHECK(fake.probes == 0);
+    return true;
+}
+
 bool FrontPackInventoryDoesNotImplyVisidonUse() {
     FakeCalibration fake;
     fake.exists = true;
@@ -765,6 +823,9 @@ int main() {
     Run("UnreadableCalibrationRejected", UnreadableCalibrationRejected);
     Run("Iso617ControlRequiresExplicitSelection",
         Iso617ControlRequiresExplicitSelection);
+    Run("Iso617ControlRejectsWrongSensor", Iso617ControlRejectsWrongSensor);
+    Run("Sha256KnownVector", Sha256KnownVector);
+    Run("JsonStringFormattingEscapes", JsonStringFormattingEscapes);
     Run("FrontPackInventoryDoesNotImplyVisidonUse",
         FrontPackInventoryDoesNotImplyVisidonUse);
     Run("UnverifiedAbiCannotDispatch", UnverifiedAbiCannotDispatch);

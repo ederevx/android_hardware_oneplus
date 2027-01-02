@@ -142,7 +142,7 @@ Host test invocation is the locked Makefile at
 `hardware/oneplus/camera/processor/tests/Makefile`: from the ROM root run
 `make -C hardware/oneplus/camera/processor/tests test`, or from the
 `hardware/oneplus` repo root run `make -C camera/processor/tests test`. It
-builds and runs `hdr_fixture_test` (43 host cases) together with the other
+builds and runs `hdr_fixture_test` (46 host cases) together with the other
 fixture tests.
 
 ## Device matrix (Windows-side qualification)
@@ -163,6 +163,13 @@ installed binary under `/data/nativetest*/` and invoke it directly; the CLI is
 [--width N --height N] [--iterations N] [--timeout-seconds N]
 [--seed N] [--calibration sensor-pack|iso617-control|not-applicable]`.)
 
+Every emitted line is a JSON object; validate captures before parsing results:
+
+```bash
+adb shell /data/nativetest/vendor/opcamera_hdr_abi_smoke --case inventory \
+    | python3 -c 'import sys,json; [json.loads(line) for line in sys.stdin]'
+```
+
 Run from the approved vendor-domain context once `kApprovedVendorContext` is
 filled from device qualification; a shell run is preliminary and may only
 pass non-processing inventory/validate/ncf checks. All processing cases
@@ -182,14 +189,14 @@ processing may still be active.
 | 7 | `ncf --camera front --sensor imx371` | front pack inventory; Visidon consumption `not_observed` |
 | 8 | `init --camera rear` | initialization observed in disposable child; release not called; `evidence_missing` (exit 9) until release ABI resolved |
 | 9 | `init --camera front` | same as order 8 |
-| 10 | `arc-detect --camera rear` | gated by approved context; guarded exposure list, raw return and count |
+| 10 | `arc-detect --camera rear` | `wrong_domain` (exit 5) in shell; in approved context gated guarded exposure list, raw return and count |
 | 11 | `arc-process --camera rear` | explicit `unknown_abi` before loading until parameter graph is complete |
-| 12 | `wrapper --camera rear --sensor imx398 --calibration iso617-control` | controlled rear wrapper call and output observation; exit 9 `wrong_domain` in shell, `evidence_missing` in approved context until completion evidence exists |
+| 12 | `wrapper --camera rear --sensor imx398 --calibration iso617-control` | `wrong_domain` (exit 5) in shell; in approved context controlled rear wrapper call and output observation, exit 9 `evidence_missing` until completion evidence exists |
 | 13 | `vd-defaults --camera front` | explicit `unknown_abi` before loading until compiled ARM call sequence is inspected |
 | 14 | `vd-process --camera front --sensor imx371` | explicit `unknown_abi` before loading; per-stage masks remain zero |
-| 15 | `wrapper --camera front --sensor imx371` | required front wrapper call; same completion-evidence gate as order 12 |
-| 16 | `lifecycle --camera rear --iterations 100 --calibration iso617-control` | 100-iteration resource/loader ledger report; exit 9 `evidence_missing` until completion evidence exists |
-| 17 | `lifecycle --camera front --iterations 100` | 100-iteration resource/loader ledger report; same completion-evidence gate |
+| 15 | `wrapper --camera front --sensor imx371` | required front wrapper call; same wrong-domain/completion-evidence gate as order 12 |
+| 16 | `lifecycle --camera rear --iterations 100 --calibration iso617-control` | `wrong_domain` (exit 5) in shell before the loop; in approved context 100-iteration resource/loader ledger report, exit 9 `evidence_missing` until completion evidence exists |
+| 17 | `lifecycle --camera front --iterations 100` | same wrong-domain/completion-evidence gate as order 16 |
 
 The fixture emits one unbuffered JSON record per result and per lifecycle
 iteration, with heartbeats while a child is alive. Rear sensor-pack positive

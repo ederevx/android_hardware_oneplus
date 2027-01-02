@@ -110,6 +110,24 @@ constexpr uint8_t kFrontPackSha256[32] = {
     0x14, 0xcd, 0xa4, 0x89, 0xbe, 0xf9, 0xf6, 0x76
 };
 
+constexpr uint64_t kMaxCalibrationBytes = 16ULL * 1024 * 1024;
+
+struct Sha256Context {
+    uint32_t state[8];
+    uint64_t total;
+    uint8_t buffer[64];
+    size_t used;
+};
+
+void Sha256Init(Sha256Context* context);
+void Sha256Update(Sha256Context* context,
+                  const uint8_t* data,
+                  size_t size);
+void Sha256Final(Sha256Context* context, uint8_t out[32]);
+void Sha256Digest(const uint8_t* data, size_t size, uint8_t out[32]);
+
+bool FormatJsonString(const char* value, char* out, size_t capacity);
+
 struct CalibrationFileEvidence {
     bool exists;
     bool readable;

@@ -15,6 +15,14 @@
  * limitations under the License.
  */
 
+#if !defined(__arm__) || defined(__aarch64__)
+#error "OpCamera HDR smoke requires 32-bit ARM"
+#endif
+#if !defined(__BYTE_ORDER__) || \
+        (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#error "OpCamera HDR smoke requires little-endian ARM32"
+#endif
+
 #include "hdr_fixture.h"
 #include "hdr_vendor.h"
 
@@ -279,36 +287,28 @@ const char* CameraName(const Options& options) {
     return options.front ? "front" : "rear";
 }
 
-void PrintEscaped(const char* value) {
-    if (value == nullptr) {
-        return;
-    }
-    for (size_t i = 0; value[i] != '\0'; ++i) {
-        const unsigned char c = static_cast<unsigned char>(value[i]);
-        if (c == '"') {
-            printf("\\\"");
-        } else if (c == '\\') {
-            printf("\\\\");
-        } else if (c < 0x20) {
-            printf("\\u%04x", static_cast<unsigned>(c));
-        } else {
-            putchar(c);
-        }
+void PrintQuoted(const char* value) {
+    char buffer[4096];
+    if (FormatJsonString(value != nullptr ? value : "",
+                         buffer, sizeof(buffer))) {
+        fputs(buffer, stdout);
+    } else {
+        fputs("\"\"", stdout);
     }
 }
 
 void PrintRecord(const Options& options, const char* detail,
                  Result result, uint32_t vendor_calls) {
     printf("{\"case\":");
-    PrintEscaped(options.case_name);
+    PrintQuoted(options.case_name);
     printf(",\"camera\":");
-    PrintEscaped(CameraName(options));
+    PrintQuoted(CameraName(options));
     printf(",\"sensor\":");
-    PrintEscaped(options.sensor);
+    PrintQuoted(options.sensor);
     printf(",\"width\":%u,\"height\":%u,\"calibration\":",
            static_cast<unsigned>(options.width),
            static_cast<unsigned>(options.height));
-    PrintEscaped(CalibrationModeName(options.calibration));
+    PrintQuoted(CalibrationModeName(options.calibration));
     printf(",\"result\":\"%s\",\"vendor_calls\":%u,\"exit\":%d",
            ResultName(result), static_cast<unsigned>(vendor_calls),
            ExitFor(result));
@@ -605,7 +605,7 @@ Result RunInventory(const Options& options) {
             abi::kNativeModuleSha256, &size, native_digest);
     printf("{\"case\":\"inventory\",\"pid\":%d,\"uid\":%u,\"selinux\":",
            static_cast<int>(getpid()), static_cast<unsigned>(getuid()));
-    PrintEscaped(env.context);
+    PrintQuoted(env.context);
     printf(",\"native_hash_result\":\"%s\",\"native_sha256\":\"",
            ResultName(native));
     PrintHex(native_digest, sizeof(native_digest));
@@ -614,11 +614,11 @@ Result RunInventory(const Options& options) {
            static_cast<unsigned long long>(size),
            env.props_readable ? "true" : "false",
            env.props_disabled ? "true" : "false");
-    PrintEscaped(env.ashdr);
+    PrintQuoted(env.ashdr);
     printf(",\"vdhdrdump\":");
-    PrintEscaped(env.vdhdr);
+    PrintQuoted(env.vdhdr);
     printf(",\"hdrdump\":");
-    PrintEscaped(env.hdrdump);
+    PrintQuoted(env.hdrdump);
     printf("}\n");
     const char* library_paths[] = {
         "/vendor/lib/libarcsoft_hdr_denoise_api.so",
@@ -633,9 +633,9 @@ Result RunInventory(const Options& options) {
         const Result hashed = VerifyFileHash(library_paths[i],
                                              library_hashes[i],
                                              &size, digest);
-        printf("{\"case\":\"inventory\",\"library\":\"");
-        PrintEscaped(library_paths[i]);
-        printf("\",\"hash_result\":\"%s\",\"library_sha256\":\"",
+        printf("{\"case\":\"inventory\",\"library\":");
+        PrintQuoted(library_paths[i]);
+        printf(",\"hash_result\":\"%s\",\"library_sha256\":\"",
                ResultName(hashed));
         PrintHex(digest, sizeof(digest));
         printf("\",\"size\":%llu}\n",
@@ -650,9 +650,9 @@ Result RunInventory(const Options& options) {
     for (const char* path : ncf_paths) {
         evidence = CalibrationFileEvidence{};
         const bool probed = ProbeCalibrationFile(nullptr, path, &evidence);
-        printf("{\"case\":\"inventory\",\"file\":\"");
-        PrintEscaped(path);
-        printf("\",\"probed\":%s,\"exists\":%s,\"readable\":%s,"
+        printf("{\"case\":\"inventory\",\"file\":");
+        PrintQuoted(path);
+        printf(",\"probed\":%s,\"exists\":%s,\"readable\":%s,"
                "\"regular\":%s,\"size\":%llu,\"inode\":%llu,"
                "\"device\":%llu,\"sha256\":\"",
                probed ? "true" : "false",
@@ -675,10 +675,6 @@ Result RunInventory(const Options& options) {
             result = libraries.OpenForRoute(options.route, true);
             if (result == Result::Pass) {
                 result = libraries.ResolveForRoute(options.route);
-            }
-            if (libraries.quiescent() ||
-                libraries.Ledger().outstanding() >= 0) {
-                // No vendor processing occurred; symbols only.
             }
             if (result == Result::Pass) {
                 libraries.MarkQuiescent();
@@ -879,8 +875,9 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
     }
     if (result == Result::Pass) {
         WrapperProbe probe(libraries.Symbols());
+        const bool invoked = libraries.Symbols().run_wrapper != nullptr;
         result = probe.RunJob(options.route, job, output, &evidence);
-        calls = 1;
+        calls = invoked ? 1 : 0;
         output_result = frames.ValidateOutput(&observation);
         guards_intact =
                 GuardedIntact(descriptors_data, descriptors_size,
@@ -948,6 +945,14 @@ Result RunArcDetect(const Options& options, const abi::RequestV1& request) {
     Geometry geometry = {};
     Result result = RequestValidator::Validate(
             request, options.route, &geometry);
+    uint64_t available = 0;
+    if (result == Result::Pass) {
+        if (!ReadAvailableBytes(&available)) {
+            result = Result::EvidenceMissing;
+        } else {
+            result = MemoryBudget::Check(options.route, geometry, available);
+        }
+    }
     const EnvironmentPreflight env = ReadEnvironment();
     if (result == Result::Pass) {
         result = CheckEnvironment(options, env, true, true);
@@ -1000,9 +1005,10 @@ Result RunArcDetect(const Options& options, const abi::RequestV1& request) {
             image.pitches[0] = abi::kWidth;
             image.pitches[1] = abi::kWidth;
             ArcSoftProbe probe(libraries.Symbols());
+            const bool invoked = libraries.Symbols().arc_detect != nullptr;
             result = probe.RunDetect(image, &raw_status,
                                      &shot_count, shots);
-            calls = 1;
+            calls = invoked ? 1 : 0;
             if (!GuardedIntact(descriptors_data, descriptors_size,
                                descriptors_accessible)) {
                 result = Result::Corruption;
@@ -1110,7 +1116,7 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
         char detail[512] = {};
         snprintf(detail, sizeof(detail),
                  "\"calibration_path\":\"%s\",\"context\":\"%s\","
-                 "\"props_ok\":%s\"",
+                 "\"props_ok\":%s",
                  path, env.context,
                  env.props_disabled ? "true" : "false");
         PrintRecord(options, detail, result, 0);
@@ -1173,7 +1179,9 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
     if (result == Result::Pass) {
         const Result job_result = probe.RunJob(options.route, job,
                                                output, &evidence);
-        ++calls;
+        if (libraries.Symbols().run_wrapper != nullptr) {
+            ++calls;
+        }
         completion_missing = !evidence.processing_succeeded ||
                              !evidence.worker_quiescent ||
                              !evidence.ownership_released;
@@ -1202,7 +1210,9 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
             CompletionEvidence iteration_evidence = {};
             const Result job_result = probe.RunJob(
                     options.route, job, output, &iteration_evidence);
-            ++calls;
+            if (libraries.Symbols().run_wrapper != nullptr) {
+                ++calls;
+            }
             completion_missing = completion_missing ||
                                  !iteration_evidence.processing_succeeded ||
                                  !iteration_evidence.worker_quiescent ||
@@ -1327,28 +1337,28 @@ double MonotonicSeconds() {
 
 void PrintTimeout(const Options& options) {
     printf("{\"case\":");
-    PrintEscaped(options.case_name);
+    PrintQuoted(options.case_name);
     printf(",\"camera\":");
-    PrintEscaped(CameraName(options));
+    PrintQuoted(CameraName(options));
     printf(",\"sensor\":");
-    PrintEscaped(options.sensor);
+    PrintQuoted(options.sensor);
     printf(",\"result\":\"timeout\",\"exit\":7}\n");
 }
 
 void PrintCrash(const Options& options, int signal_number) {
     printf("{\"case\":");
-    PrintEscaped(options.case_name);
+    PrintQuoted(options.case_name);
     printf(",\"camera\":");
-    PrintEscaped(CameraName(options));
+    PrintQuoted(CameraName(options));
     printf(",\"sensor\":");
-    PrintEscaped(options.sensor);
+    PrintQuoted(options.sensor);
     printf(",\"result\":\"corruption\",\"signal\":%d,\"exit\":6}\n",
            signal_number);
 }
 
 void PrintHeartbeat(const Options& options, double elapsed) {
     printf("{\"case\":");
-    PrintEscaped(options.case_name);
+    PrintQuoted(options.case_name);
     printf(",\"event\":\"heartbeat\",\"elapsed\":%.1f,"
            "\"phase\":\"child\"}\n", elapsed);
 }
@@ -1381,8 +1391,8 @@ int main(int argc, char** argv) {
     if (!options.valid) {
         printf("{\"case\":\"invalid\",\"result\":\"invalid_request\","
                "\"reason\":");
-        PrintEscaped(options.error != nullptr ?
-                     options.error : "invalid");
+        PrintQuoted(options.error != nullptr ?
+                    options.error : "invalid");
         printf(",\"exit\":2}\n");
         return 2;
     }
