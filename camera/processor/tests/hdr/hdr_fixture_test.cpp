@@ -792,8 +792,9 @@ bool UnchangedOutputUnderExposurePerturbationUnproven() {
     if (candidate == nullptr) {
         return false;
     }
+    const Geometry& geometry = frames.GetGeometry();
     memcpy(candidate, frames.InputData(0), frames.FrameBytes());
-    for (size_t i = 0; i < frames.FrameBytes(); ++i) {
+    for (size_t i = 0; i < geometry.yBytes; ++i) {
         candidate[i] ^= 0x5a;
     }
     memcpy(frames.OutputData(), candidate, frames.FrameBytes());
@@ -801,16 +802,23 @@ bool UnchangedOutputUnderExposurePerturbationUnproven() {
     const uint32_t reference_before = frames.InputChecksum(1);
     const uint32_t light_before = frames.InputChecksum(2);
     OutputObservation first = {};
-    CHECK(frames.ValidateOutput(&first) == Result::OutputUnproven);
-    CHECK(!first.processing_stage_confirmed);
+    CHECK(frames.ValidateOutput(&first) == Result::Pass);
+    CHECK(first.coverage_valid);
+    CHECK(first.chroma_layout_valid);
+    CHECK(first.reference_copy_rejected);
+    CHECK(!OutputValidationPolicy::ProcessingConfirmed(first));
     CHECK(frames.PerturbExposure(77) == Result::Pass);
     CHECK(frames.InputChecksum(1) == reference_before);
     CHECK(frames.InputChecksum(0) != dark_before);
     CHECK(frames.InputChecksum(2) != light_before);
     memcpy(frames.OutputData(), candidate, frames.FrameBytes());
     OutputObservation second = {};
-    CHECK(frames.ValidateOutput(&second) == Result::OutputUnproven);
-    CHECK(!second.processing_stage_confirmed);
+    CHECK(frames.ValidateOutput(&second) == Result::Pass);
+    CHECK(second.coverage_valid);
+    CHECK(second.chroma_layout_valid);
+    CHECK(second.reference_copy_rejected);
+    CHECK(first.output_checksum == second.output_checksum);
+    CHECK(!OutputValidationPolicy::ProcessingConfirmed(second));
     free(candidate);
     return true;
 }
