@@ -139,6 +139,7 @@ cc_test {
 
     srcs: [
         "tests/hdr/hdr_fixture.cpp",
+        "tests/hdr/hdr_log_capture.cpp",
         "tests/hdr/hdr_vendor.cpp",
         "tests/hdr/hdr_smoke.cpp",
     ],
@@ -146,6 +147,9 @@ cc_test {
     local_include_dirs: ["jni/include"],
     shared_libs: [
         "libdl",
+    ],
+    ldflags: [
+        "-Wl,--export-dynamic",
     ],
 
     gtest: false,

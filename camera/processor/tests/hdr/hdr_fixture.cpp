@@ -975,6 +975,37 @@ Result SyntheticFrames::PerturbExposure(uint32_t seed) {
     return CheckGuards();
 }
 
+Result SyntheticFrames::QuarantineBuffers() {
+    if (!allocated_) {
+        return Result::InvalidRequest;
+    }
+    for (size_t i = 0; i < kBufferCount; ++i) {
+        GuardedBuffer& buffer = buffers_[i];
+        if (buffer.data == nullptr || buffer.accessible_bytes == 0 ||
+            mprotect(buffer.data, buffer.accessible_bytes, PROT_NONE) != 0) {
+            RestoreBuffers();
+            return Result::ResourceFailure;
+        }
+    }
+    return Result::Pass;
+}
+
+Result SyntheticFrames::RestoreBuffers() {
+    if (!allocated_) {
+        return Result::InvalidRequest;
+    }
+    bool ok = true;
+    for (size_t i = 0; i < kBufferCount; ++i) {
+        GuardedBuffer& buffer = buffers_[i];
+        if (buffer.data == nullptr || buffer.accessible_bytes == 0 ||
+            mprotect(buffer.data, buffer.accessible_bytes,
+                     PROT_READ | PROT_WRITE) != 0) {
+            ok = false;
+        }
+    }
+    return ok ? Result::Pass : Result::ResourceFailure;
+}
+
 Result SyntheticFrames::CheckGuards() const {
     if (!allocated_ || !prepared_) {
         return Result::ResourceFailure;
@@ -1236,6 +1267,93 @@ Result WaitForThreadBaseline(uint32_t baseline_threads,
             return Result::EvidenceMissing;
         }
         usleep(5000);
+    }
+}
+
+bool ScanTasks(uint32_t* count, bool* named_worker) {
+    if (count == nullptr || named_worker == nullptr) {
+        return false;
+    }
+    *count = 0;
+    *named_worker = false;
+    DIR* directory = opendir("/proc/self/task");
+    if (directory == nullptr) {
+        return false;
+    }
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(directory)) != nullptr) {
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        ++(*count);
+        char path[512] = {};
+        snprintf(path, sizeof(path), "/proc/self/task/%s/comm",
+                 entry->d_name);
+        FILE* comm = fopen(path, "r");
+        if (comm == nullptr) {
+            continue;
+        }
+        char name[64] = {};
+        if (fgets(name, sizeof(name), comm) != nullptr) {
+            const size_t length = strlen(name);
+            if (length > 0 && name[length - 1] == '\n') {
+                name[length - 1] = '\0';
+            }
+            if (strcmp(name, "op_hdr") == 0 ||
+                strcmp(name, "op_vdhdr") == 0) {
+                *named_worker = true;
+            }
+        }
+        fclose(comm);
+    }
+    closedir(directory);
+    return true;
+}
+
+Result ProbeWorkerQuiescence(uint32_t baseline_threads,
+                             uint32_t hold_ms,
+                             WorkerQuiescenceObservation* observation) {
+    if (observation == nullptr) {
+        return Result::InvalidRequest;
+    }
+    *observation = WorkerQuiescenceObservation{};
+    const uint64_t start_ms = MonotonicMs();
+    const uint64_t deadline_ms = start_ms + static_cast<uint64_t>(hold_ms) +
+            5000ULL;
+    uint64_t stable_since_ms = 0;
+    bool stable = false;
+    for (;;) {
+        uint32_t threads = 0;
+        bool named = false;
+        if (!ScanTasks(&threads, &named)) {
+            return Result::ResourceFailure;
+        }
+        if (threads > observation->max_threads) {
+            observation->max_threads = threads;
+        }
+        const bool ok = !named && threads <= baseline_threads;
+        const uint64_t now_ms = MonotonicMs();
+        if (ok) {
+            if (!stable) {
+                stable = true;
+                stable_since_ms = now_ms;
+            }
+            if (now_ms - stable_since_ms >= hold_ms) {
+                observation->named_workers_absent = true;
+                observation->baseline_restored = true;
+                observation->sustained = true;
+                return Result::Pass;
+            }
+        } else {
+            stable = false;
+            observation->named_workers_absent = !named;
+            observation->baseline_restored = threads <= baseline_threads;
+        }
+        if (now_ms >= deadline_ms) {
+            return Result::EvidenceMissing;
+        }
+        usleep(20000);
     }
 }
 

@@ -24,6 +24,7 @@
 #endif
 
 #include "hdr_fixture.h"
+#include "hdr_log_capture.h"
 #include "hdr_vendor.h"
 
 #include <errno.h>
@@ -84,6 +85,8 @@ struct Options {
     uint32_t seed = 1;
     bool calibration_set = false;
     CalibrationMode calibration = CalibrationMode::SensorPack;
+    bool vd_success_code_set = false;
+    int vd_success_code = 0;
     bool valid = true;
     const char* error = nullptr;
 };
@@ -208,6 +211,15 @@ Options ParseOptions(int argc, char** argv) {
                 ok = false;
             } else {
                 options.calibration_set = true;
+            }
+        } else if (strcmp(arg, "--vd-success-code") == 0) {
+            const uint32_t parsed = ParseUnsigned(value, &ok);
+            if (ok && parsed > 0x7fffffffU) {
+                ok = false;
+            }
+            if (ok) {
+                options.vd_success_code = static_cast<int>(parsed);
+                options.vd_success_code_set = true;
             }
         } else {
             options.valid = false;
@@ -567,6 +579,100 @@ bool GuardedIntact(const uint8_t* data, size_t size, size_t accessible) {
     return true;
 }
 
+constexpr uint32_t kOwnershipQuarantineMs = 2000;
+constexpr uint32_t kQuiescenceHoldMs = 1000;
+
+bool ProtectGuardedRegion(uint8_t* data, size_t accessible, int prot) {
+    return data != nullptr && accessible > 0 &&
+           mprotect(data, accessible, prot) == 0;
+}
+
+bool RunOwnershipQuarantine(SyntheticFrames* frames,
+                            uint8_t* descriptors_data,
+                            size_t descriptors_size,
+                            size_t descriptors_accessible,
+                            uint8_t* job_data,
+                            size_t job_size,
+                            size_t job_accessible,
+                            uint8_t* context_data,
+                            size_t context_size,
+                            size_t context_accessible) {
+    if (frames == nullptr) {
+        return false;
+    }
+    const bool quarantined =
+            frames->QuarantineBuffers() == Result::Pass &&
+            ProtectGuardedRegion(descriptors_data, descriptors_accessible,
+                                 PROT_NONE) &&
+            ProtectGuardedRegion(job_data, job_accessible, PROT_NONE) &&
+            ProtectGuardedRegion(context_data, context_accessible,
+                                 PROT_NONE);
+    if (!quarantined) {
+        frames->RestoreBuffers();
+        ProtectGuardedRegion(descriptors_data, descriptors_accessible,
+                             PROT_READ | PROT_WRITE);
+        ProtectGuardedRegion(job_data, job_accessible,
+                             PROT_READ | PROT_WRITE);
+        ProtectGuardedRegion(context_data, context_accessible,
+                             PROT_READ | PROT_WRITE);
+        return false;
+    }
+    usleep(kOwnershipQuarantineMs * 1000U);
+    const bool restored =
+            frames->RestoreBuffers() == Result::Pass &&
+            ProtectGuardedRegion(descriptors_data, descriptors_accessible,
+                                 PROT_READ | PROT_WRITE) &&
+            ProtectGuardedRegion(job_data, job_accessible,
+                                 PROT_READ | PROT_WRITE) &&
+            ProtectGuardedRegion(context_data, context_accessible,
+                                 PROT_READ | PROT_WRITE);
+    if (!restored) {
+        return false;
+    }
+    return frames->CheckGuards() == Result::Pass &&
+           GuardedIntact(descriptors_data, descriptors_size,
+                         descriptors_accessible) &&
+           GuardedIntact(job_data, job_size, job_accessible) &&
+           GuardedIntact(context_data, context_size, context_accessible);
+}
+
+bool EvaluateProcessingLog(const Options& options,
+                           bool* vd_found,
+                           int* vd_code) {
+    if (vd_found != nullptr) {
+        *vd_found = false;
+    }
+    if (vd_code != nullptr) {
+        *vd_code = 0;
+    }
+    if (options.front) {
+        int code = 0;
+        const bool found = opcamera_log_capture_find_int(
+                "OPCAMERA_VDHDR", "VDHDR_Process=", &code);
+        if (vd_found != nullptr) {
+            *vd_found = found;
+        }
+        if (vd_code != nullptr) {
+            *vd_code = code;
+        }
+        return options.vd_success_code_set && found &&
+               code == options.vd_success_code &&
+               !opcamera_log_capture_contains(
+                       "OPCAMERA_VDHDR",
+                       "VDInitializeHDRWithCores fail") &&
+               !opcamera_log_capture_contains(
+                       "OPCAMERA_VDHDR", "Error in release") &&
+               !opcamera_log_capture_contains(
+                       "OPCAM_SERVICE_PROC", "process hdr failed");
+    }
+    return opcamera_log_capture_contains(
+                   "OPCAMERA_HDR", "process PASS, result 0") &&
+           !opcamera_log_capture_contains(
+                   "OPCAMERA_HDR", "process error ") &&
+           !opcamera_log_capture_contains(
+                   "OPCAM_SERVICE_PROC", "process hdr failed");
+}
+
 Result BuildRequest(const Options& options, abi::RequestV1* request) {
     if (request == nullptr) {
         return Result::InvalidRequest;
@@ -919,6 +1025,9 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
     OutputObservation observation = {};
     CompletionEvidence evidence = {};
     Result output_result = Result::EvidenceMissing;
+    bool processing_log_confirmed = false;
+    bool vd_code_found = false;
+    int vd_process_code = 0;
     bool guards_intact = true;
     size_t descriptors_size = sizeof(abi::Frame32) * (abi::kFrameCount + 1);
     size_t job_size = sizeof(abi::JobPrefix32);
@@ -976,15 +1085,27 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
         }
         if (result == Result::Pass) {
             ReportProgress(kProgressJobStart, 0, 1);
+            opcamera_log_capture_start();
             result = probe.RunJob(options.route, job, output,
                                   context_data, &evidence);
+            opcamera_log_capture_stop();
             calls = 1;
             ReportProgress(kProgressJobAfterCall, 0, 1);
-            uint32_t final_threads = 0;
-            const Result quiescent = WaitForThreadBaseline(
-                    pre_job.threads, 2000, &final_threads);
-            CompletionPolicy::RecordThreadBaseline(
-                    &evidence, quiescent == Result::Pass);
+            evidence.ownership_released = RunOwnershipQuarantine(
+                    &frames, descriptors_data, descriptors_size,
+                    descriptors_accessible, job_data, job_size,
+                    job_accessible, context_data, kServiceContextBytes,
+                    context_accessible);
+            WorkerQuiescenceObservation quiescence = {};
+            const Result quiescence_result = ProbeWorkerQuiescence(
+                    pre_job.threads, kQuiescenceHoldMs, &quiescence);
+            evidence.worker_quiescent =
+                    quiescence_result == Result::Pass &&
+                    quiescence.named_workers_absent &&
+                    quiescence.baseline_restored && quiescence.sustained;
+            evidence.thread_baseline_restored = quiescence.baseline_restored;
+            processing_log_confirmed = EvaluateProcessingLog(
+                    options, &vd_code_found, &vd_process_code);
         }
         if (!CompletionPolicy::MayInspectBuffers(evidence)) {
             char missing[1200] = {};
@@ -1021,8 +1142,9 @@ Result RunWrapper(const Options& options, const abi::RequestV1& request) {
                 GuardedIntact(context_data, kServiceContextBytes,
                               context_accessible);
         // Structural output acceptance never confirms the vendor processing
-        // stage; keep processing_succeeded false until independent evidence
-        // exists, which leaves completion at evidence_missing.
+        // stage; processing_stage_confirmed is set only from the correlated
+        // per-job vendor log evidence captured by the log interposer.
+        observation.processing_stage_confirmed = processing_log_confirmed;
         evidence.processing_succeeded =
                 output_result == Result::Pass && guards_intact &&
                 observation.inputs_intact &&
@@ -1455,6 +1577,9 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
     CompletionEvidence completion_evidence = {};
     bool completion_ok = false;
     OutputObservation observation = {};
+    bool processing_log_confirmed = false;
+    bool vd_code_found = false;
+    int vd_process_code = 0;
     if (result == Result::Pass) {
         result = CollectResources(&baseline);
     }
@@ -1472,8 +1597,10 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
     if (result == Result::Pass) {
         const bool invoked = libraries.Symbols().run_wrapper != nullptr;
         ReportProgress(kProgressJobStart, 0, 1);
+        opcamera_log_capture_start();
         result = probe.RunJob(options.route, job, output,
                               context_data, &evidence);
+        opcamera_log_capture_stop();
         calls = invoked ? 1 : 0;
         ReportProgress(kProgressJobAfterCall, 0, 1);
         if (!invoked) {
@@ -1482,11 +1609,20 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                                       libraries.Ledger(),
                                       Result::SymbolMismatch);
         }
-        uint32_t final_threads = 0;
-        const Result quiescent = WaitForThreadBaseline(
-                baseline.threads, 2000, &final_threads);
-        CompletionPolicy::RecordThreadBaseline(
-                &evidence, quiescent == Result::Pass);
+        evidence.ownership_released = RunOwnershipQuarantine(
+                &frames, descriptors_data, descriptors_size,
+                descriptors_accessible, job_data, job_size, job_accessible,
+                context_data, kServiceContextBytes, context_accessible);
+        WorkerQuiescenceObservation quiescence = {};
+        const Result quiescence_result = ProbeWorkerQuiescence(
+                baseline.threads, kQuiescenceHoldMs, &quiescence);
+        evidence.worker_quiescent =
+                quiescence_result == Result::Pass &&
+                quiescence.named_workers_absent &&
+                quiescence.baseline_restored && quiescence.sustained;
+        evidence.thread_baseline_restored = quiescence.baseline_restored;
+        processing_log_confirmed = EvaluateProcessingLog(
+                options, &vd_code_found, &vd_process_code);
         if (!CompletionPolicy::MayInspectBuffers(evidence)) {
             PrintLifecycleStopAndExit(options, path, env.state.context, 0,
                                       0, 0, calls, evidence,
@@ -1501,6 +1637,7 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                 GuardedIntact(job_data, job_size, job_accessible) &&
                 GuardedIntact(context_data, kServiceContextBytes,
                               context_accessible);
+        observation.processing_stage_confirmed = processing_log_confirmed;
         evidence.processing_succeeded =
                 result == Result::Pass && guards_intact &&
                 observation.inputs_intact &&
@@ -1543,8 +1680,10 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
             CompletionEvidence iteration_evidence = {};
             const bool invoked = libraries.Symbols().run_wrapper != nullptr;
             ReportProgress(kProgressJobStart, iteration, 1);
+            opcamera_log_capture_start();
             result = probe.RunJob(options.route, job, output,
                                   context_data, &iteration_evidence);
+            opcamera_log_capture_stop();
             if (invoked) {
                 ++calls;
             }
@@ -1556,11 +1695,22 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                         iteration_evidence, libraries.Ledger(),
                         Result::SymbolMismatch);
             }
-            uint32_t final_threads = 0;
-            const Result quiescent = WaitForThreadBaseline(
-                    baseline.threads, 2000, &final_threads);
-            CompletionPolicy::RecordThreadBaseline(
-                    &iteration_evidence, quiescent == Result::Pass);
+            iteration_evidence.ownership_released = RunOwnershipQuarantine(
+                    &frames, descriptors_data, descriptors_size,
+                    descriptors_accessible, job_data, job_size,
+                    job_accessible, context_data, kServiceContextBytes,
+                    context_accessible);
+            WorkerQuiescenceObservation quiescence = {};
+            const Result quiescence_result = ProbeWorkerQuiescence(
+                    baseline.threads, kQuiescenceHoldMs, &quiescence);
+            iteration_evidence.worker_quiescent =
+                    quiescence_result == Result::Pass &&
+                    quiescence.named_workers_absent &&
+                    quiescence.baseline_restored && quiescence.sustained;
+            iteration_evidence.thread_baseline_restored =
+                    quiescence.baseline_restored;
+            processing_log_confirmed = EvaluateProcessingLog(
+                    options, &vd_code_found, &vd_process_code);
             if (!CompletionPolicy::MayInspectBuffers(iteration_evidence)) {
                 PrintLifecycleStopAndExit(
                         options, path, env.state.context, iteration,
@@ -1576,6 +1726,7 @@ Result RunLifecycle(const Options& options, const abi::RequestV1& request) {
                     GuardedIntact(job_data, job_size, job_accessible) &&
                     GuardedIntact(context_data, kServiceContextBytes,
                                   context_accessible);
+            observation.processing_stage_confirmed = processing_log_confirmed;
             iteration_evidence.processing_succeeded =
                     result == Result::Pass && guards_intact &&
                     observation.inputs_intact &&

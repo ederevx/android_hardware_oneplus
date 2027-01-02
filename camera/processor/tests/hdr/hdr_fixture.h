@@ -332,6 +332,8 @@ class SyntheticFrames final {
     Result Prepare(uint32_t seed);
     Result PerturbExposure(uint32_t seed);
     Result CheckGuards() const;
+    Result QuarantineBuffers();
+    Result RestoreBuffers();
     Result ObserveOutput(OutputObservation* observation) const;
     Result ValidateOutput(OutputObservation* observation) const;
     Result BuildDescriptors(abi::Frame32* descriptors) const;
@@ -405,6 +407,19 @@ Result CollectResources(ResourceSnapshot* snapshot);
 Result WaitForThreadBaseline(uint32_t baseline_threads,
                              uint32_t timeout_ms,
                              uint32_t* final_threads);
+
+struct WorkerQuiescenceObservation {
+    bool named_workers_absent = false;
+    bool baseline_restored = false;
+    bool sustained = false;
+    uint32_t max_threads = 0;
+};
+
+// Requires the named vendor worker threads (op_hdr/op_vdhdr) to be absent
+// and the total task count to remain at or below baseline for hold_ms.
+Result ProbeWorkerQuiescence(uint32_t baseline_threads,
+                             uint32_t hold_ms,
+                             WorkerQuiescenceObservation* observation);
 
 const char* ResultName(Result result);
 const char* RouteName(Route route);
