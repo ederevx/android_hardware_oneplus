@@ -40,6 +40,8 @@ import org.lineageos.opcamera.processing.ProcessingStatus
 
 private const val PROXY_UID = 10100
 private const val PROXY_PACKAGE = "com.android.cameraextensions"
+private const val APERTURE_UID = 10201
+private const val APERTURE_PACKAGE = "org.lineageos.aperture"
 private const val REGION_BYTES = 24
 
 private class FakePackageManager(
@@ -59,6 +61,15 @@ private class FakePackageManager(
     override fun checkSignatures(packageName: String, otherPackageName: String): Int =
         signatureResult
 }
+
+private fun aperturePackageManager(): FakePackageManager =
+    FakePackageManager(
+        proxyInfo = ApplicationInfo().apply {
+            uid = APERTURE_UID
+            flags = ApplicationInfo.FLAG_SYSTEM
+        },
+        packages = arrayOf(APERTURE_PACKAGE)
+    )
 
 private class FakeToken(
     private val linkFailure: RemoteException? = null
@@ -161,6 +172,12 @@ private class FailingMapMemory(
             throw IllegalStateException("map failure at $calls")
         }
         return super.mapReadWrite()
+    }
+}
+
+private class OomMapMemory(size: Int) : SharedMemory(size) {
+    override fun mapReadWrite(): ByteBuffer {
+        throw OutOfMemoryError("map oom")
     }
 }
 
@@ -726,9 +743,9 @@ private fun testFactorySessionsAreIndependent() {
 }
 
 private fun testServiceReturnsFactoryAndGatesAction() {
-    resetBinder(PROXY_UID)
+    resetBinder(APERTURE_UID)
     val service = OpCameraProcessingService()
-    service.applicationContext.packageManager = FakePackageManager()
+    service.applicationContext.packageManager = aperturePackageManager()
 
     check(
         service.onBind(Intent("androidx.camera.extensions.action.VENDOR_ACTION")) == null
@@ -790,9 +807,9 @@ private fun testServiceReturnsFactoryAndGatesAction() {
 }
 
 private fun testServiceUnbindDoesNotCloseFactorySessions() {
-    resetBinder(PROXY_UID)
+    resetBinder(APERTURE_UID)
     val service = OpCameraProcessingService()
-    service.applicationContext.packageManager = FakePackageManager()
+    service.applicationContext.packageManager = aperturePackageManager()
     val bindIntent = Intent("org.lineageos.opcamera.processor.action.BIND_SESSION")
     val factory = service.onBind(bindIntent) as IProcessingSessionFactory
     val firstSession = factory.createSession()
@@ -814,6 +831,17 @@ private fun testServiceUnbindDoesNotCloseFactorySessions() {
     secondSession.close()
     check(input.closeCount == 1)
     check(output.closeCount == 1)
+}
+
+private fun testServiceDeniesProxyIdentity() {
+    resetBinder(PROXY_UID)
+    val service = OpCameraProcessingService()
+    service.applicationContext.packageManager = FakePackageManager()
+    val factory = service.onBind(
+        Intent("org.lineageos.opcamera.processor.action.BIND_SESSION")
+    ) as IProcessingSessionFactory
+    expectSecurityException { factory.createSession() }
+    expectSecurityException { factory.getHdrCapabilities() }
 }
 
 private fun testUnauthorizedBeginProcessCloseThrowSecurityException() {
@@ -894,14 +922,14 @@ private fun testBeginRequestDeliversMetadataAndFrames() {
     check(backend.lastInputSpecs[2].planes[0].offset == 2 * REGION_BYTES)
     check(backend.lastOutputSpec?.width == 4)
     checkPlanesCopied(input, output)
-    check(input.mapCount == 3)
+    check(input.mapCount == 1)
     check(output.mapCount == 1)
     session.close()
-    check(input.closeCount == 3)
+    check(input.closeCount == 1)
     check(output.closeCount == 1)
     check(backend.closeCount == 1)
     check(token.unlinkCount == 1)
-    check(SharedMemory.unmapCount == 4)
+    check(SharedMemory.unmapCount == 2)
 }
 
 private fun testOldBeginDeliversSingleFrameAndEmptyMetadata() {
@@ -987,21 +1015,40 @@ private fun testBeginRequestMappingFailureAfterSomeFramesReleasesOnce() {
     SharedMemory.resetUnmapCount()
     val backend = SyntheticFrameProcessor()
     val session = newSession(FrameProcessorProvider { backend })
-    val input = FailingMapMemory(3 * REGION_BYTES, 3)
+    val input = FailingMapMemory(3 * REGION_BYTES, 1)
     val output = SharedMemory(REGION_BYTES)
     val token = FakeToken()
     check(
         session.beginRequest(threeFrameRequest(), input, output, token) ==
             ProcessingStatus.INVALID_FRAME
     )
-    check(input.mapCount == 2)
-    check(input.closeCount == 3)
+    check(input.mapCount == 1)
+    check(input.closeCount == 1)
     check(output.mapCount == 0)
     check(output.closeCount == 1)
     check(backend.closeCount == 1)
     check(backend.processCount == 0)
     check(token.linkCount == 0)
-    check(SharedMemory.unmapCount == 2)
+    check(SharedMemory.unmapCount == 0)
+    check(session.process() == ProcessingStatus.NOT_OPEN)
+}
+
+private fun testBeginRequestMappingOomReleasesOnce() {
+    resetBinder(PROXY_UID)
+    val backend = SyntheticFrameProcessor()
+    val session = newSession(FrameProcessorProvider { backend })
+    val input = OomMapMemory(3 * REGION_BYTES)
+    val output = SharedMemory(REGION_BYTES)
+    val token = FakeToken()
+    check(
+        session.beginRequest(threeFrameRequest(), input, output, token) ==
+            ProcessingStatus.INVALID_FRAME
+    )
+    check(input.closeCount == 1)
+    check(output.closeCount == 1)
+    check(backend.closeCount == 1)
+    check(backend.processCount == 0)
+    check(token.linkCount == 0)
     check(session.process() == ProcessingStatus.NOT_OPEN)
 }
 
@@ -1018,17 +1065,17 @@ private fun testBeginRequestReleaseOnCloseAndDeathOnce() {
             ProcessingStatus.OK
     )
     session.close()
-    check(input.closeCount == 3)
+    check(input.closeCount == 1)
     check(output.closeCount == 1)
     check(backend.closeCount == 1)
     check(token.unlinkCount == 1)
-    check(SharedMemory.unmapCount == 4)
+    check(SharedMemory.unmapCount == 2)
     check(session.process() == ProcessingStatus.NOT_OPEN)
     session.close()
-    check(input.closeCount == 3)
+    check(input.closeCount == 1)
     check(output.closeCount == 1)
     check(backend.closeCount == 1)
-    check(SharedMemory.unmapCount == 4)
+    check(SharedMemory.unmapCount == 2)
 
     SharedMemory.resetUnmapCount()
     val dyingBackend = SyntheticFrameProcessor()
@@ -1045,16 +1092,16 @@ private fun testBeginRequestReleaseOnCloseAndDeathOnce() {
         ) == ProcessingStatus.OK
     )
     dyingToken.fireDeath()
-    check(dyingInput.closeCount == 3)
+    check(dyingInput.closeCount == 1)
     check(dyingOutput.closeCount == 1)
     check(dyingBackend.closeCount == 1)
-    check(SharedMemory.unmapCount == 4)
+    check(SharedMemory.unmapCount == 2)
     check(dyingSession.process() == ProcessingStatus.NOT_OPEN)
     dyingSession.close()
-    check(dyingInput.closeCount == 3)
+    check(dyingInput.closeCount == 1)
     check(dyingOutput.closeCount == 1)
     check(dyingBackend.closeCount == 1)
-    check(SharedMemory.unmapCount == 4)
+    check(SharedMemory.unmapCount == 2)
 }
 
 private fun testBeginRequestBackendExceptionKeepsSessionOpen() {
@@ -1074,7 +1121,7 @@ private fun testBeginRequestBackendExceptionKeepsSessionOpen() {
     check(input.closeCount == 0)
     check(output.closeCount == 0)
     session.close()
-    check(input.closeCount == 3)
+    check(input.closeCount == 1)
     check(output.closeCount == 1)
     check(backend.closeCount == 1)
 }
@@ -1115,7 +1162,7 @@ private fun testBeginRequestAlreadyOpenForBothBeginForms() {
     check(secondOutput.closeCount == 1)
     check(secondToken.linkCount == 0)
     session.close()
-    check(input.closeCount == 3)
+    check(input.closeCount == 1)
     check(output.closeCount == 1)
     check(backend.closeCount == 1)
 
@@ -1202,11 +1249,11 @@ private fun testAuthorizedBeginRequestThroughBinder() {
     check(backend.lastOutputPlaneLengths == listOf(16, 4, 4))
     checkPlanesCopied(input, output)
     binder.close()
-    check(input.closeCount == 3)
+    check(input.closeCount == 1)
     check(output.closeCount == 1)
     check(backend.closeCount == 1)
     check(token.unlinkCount == 1)
-    check(SharedMemory.unmapCount == 4)
+    check(SharedMemory.unmapCount == 2)
 }
 
 private fun testUnauthorizedBeginRequestThroughBinderDeniedWithoutStateChange() {
@@ -1243,7 +1290,7 @@ private fun testUnauthorizedBeginRequestThroughBinderDeniedWithoutStateChange() 
     )
     check(createCount == 1)
     binder.close()
-    check(allowedInput.closeCount == 3)
+    check(allowedInput.closeCount == 1)
     check(allowedOutput.closeCount == 1)
     check(backend.closeCount == 1)
 }
@@ -1267,16 +1314,16 @@ private fun testRegistryCloseAllReleasesBeginRequestSessionOnce() {
             ProcessingStatus.OK.code
     )
     registry.closeAll()
-    check(input.closeCount == 3)
+    check(input.closeCount == 1)
     check(output.closeCount == 1)
     check(backend.closeCount == 1)
     check(token.unlinkCount == 1)
-    check(SharedMemory.unmapCount == 4)
+    check(SharedMemory.unmapCount == 2)
     binder.close()
-    check(input.closeCount == 3)
+    check(input.closeCount == 1)
     check(output.closeCount == 1)
     check(backend.closeCount == 1)
-    check(SharedMemory.unmapCount == 4)
+    check(SharedMemory.unmapCount == 2)
 }
 
 private fun runCase(name: String, block: () -> Unit): Boolean {
@@ -1325,6 +1372,7 @@ fun main() {
         "factorySessionsAreIndependent" to ::testFactorySessionsAreIndependent,
         "serviceReturnsFactoryAndGatesAction" to
             ::testServiceReturnsFactoryAndGatesAction,
+        "serviceDeniesProxyIdentity" to ::testServiceDeniesProxyIdentity,
         "serviceUnbindDoesNotCloseFactorySessions" to
             ::testServiceUnbindDoesNotCloseFactorySessions,
         "unauthorizedBeginProcessCloseThrowSecurityException" to
@@ -1337,6 +1385,8 @@ fun main() {
             ::testBeginRequestInvalidLeavesClosedAndNeverCreatesBackend,
         "beginRequestMappingFailureAfterSomeFramesReleasesOnce" to
             ::testBeginRequestMappingFailureAfterSomeFramesReleasesOnce,
+        "beginRequestMappingOomReleasesOnce" to
+            ::testBeginRequestMappingOomReleasesOnce,
         "beginRequestReleaseOnCloseAndDeathOnce" to
             ::testBeginRequestReleaseOnCloseAndDeathOnce,
         "beginRequestBackendExceptionKeepsSessionOpen" to

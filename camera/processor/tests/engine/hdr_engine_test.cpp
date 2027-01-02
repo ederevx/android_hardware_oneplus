@@ -37,6 +37,11 @@ struct FakeState {
     int wrapper_calls = 0;
     int init_calls = 0;
     bool verify_result = true;
+    bool debug_props_clear = true;
+    bool use_hash_allowlist = false;
+    uint8_t allowed_hash[32] = {};
+    HdrEngine *close_engine = nullptr;
+    bool close_result = false;
     bool nested_busy = false;
     bool write_output = true;
     int nested_result = -1;
@@ -91,7 +96,7 @@ void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
         }
     }
     if (job->frameCount == 3 && job->word1c4 == 2 &&
-        job->isoCandidate == 0 && job->rotationCandidate == 90 &&
+        job->isoCandidate == 0 && job->rotationCandidate == 0 &&
         memcmp(job->name04, "imx398\0\0", 8) == 0 &&
         memcmp(job->name24, "imx398\0\0", 8) == 0 &&
         order[0] == 0 && order[1] == 2 && order[2] == 1) {
@@ -99,6 +104,10 @@ void FakeWrapper(::oneplus::hdr::abi::JobPrefix32 *job,
     }
     if (g_state->write_output && g_state->out_ptr != nullptr) {
         memset(g_state->out_ptr, 0x3c, kHdrFrameBytes);
+    }
+    if (g_state->close_engine != nullptr) {
+        g_state->close_result = g_state->close_engine->Close();
+        g_state->close_engine = nullptr;
     }
     if (g_state->nested_busy && g_state->engine != nullptr &&
         g_state->nested_frames != nullptr) {
@@ -133,8 +142,13 @@ uint64_t FakeMonotonic(void *) {
 }
 
 bool FakeVerify(void *, const char *, const uint8_t expected[32]) {
-    (void)expected;
-    return g_state->verify_result;
+    if (!g_state->verify_result) {
+        return false;
+    }
+    if (!g_state->use_hash_allowlist) {
+        return true;
+    }
+    return memcmp(expected, g_state->allowed_hash, 32) == 0;
 }
 
 bool FakeNarrow(void *, const void *ptr, uint32_t *out) {
@@ -149,6 +163,10 @@ bool FakeIs32Bit(void *) {
     return true;
 }
 
+bool FakeDebugPropsClear(void *) {
+    return g_state->debug_props_clear;
+}
+
 HdrEngineOps MakeOps() {
     HdrEngineOps ops = {};
     ops.open = FakeOpen;
@@ -160,6 +178,7 @@ HdrEngineOps MakeOps() {
     ops.verify_file = FakeVerify;
     ops.narrow_address = FakeNarrow;
     ops.is_32bit = FakeIs32Bit;
+    ops.debug_props_clear = FakeDebugPropsClear;
     return ops;
 }
 
@@ -191,7 +210,7 @@ HdrJob MakeJob() {
     job.width = kMaxHdrWidth;
     job.height = kMaxHdrHeight;
     job.outMaxBytes = kHdrFrameBytes;
-    job.flags = (90u << 8) | 0x3;
+    job.flags = 0x3;
     job.frameCount = 3;
     memcpy(job.sensorName, "imx398\0\0", 8);
     memcpy(job.digest, kNativeHash, 32);
@@ -328,6 +347,89 @@ int Run() {
         InitEngine(&engine, ops, &record, 1);
         if (engine.Open() != kHdrDigestMismatch) {
             failures += Fail("nativeHashMismatch");
+        }
+    }
+    {
+        FakeState props_state;
+        props_state.out_ptr = output;
+        props_state.debug_props_clear = false;
+        g_state = &props_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(job, frames, output) != kHdrUnqualified) {
+            failures += Fail("debugPropsBlocked");
+        }
+        if (props_state.wrapper_calls != 0) {
+            failures += Fail("debugPropsNoWrapper");
+        }
+        engine.Close();
+    }
+    {
+        FakeState rotation_state;
+        rotation_state.out_ptr = output;
+        g_state = &rotation_state;
+        HdrEngine engine;
+        InitEngine(&engine, ops, &record, 1);
+        HdrJob rotated = job;
+        rotated.flags |= 1u << 8;
+        if (engine.Open() != kHdrOk ||
+            engine.Process(rotated, frames, output) != kHdrInvalid ||
+            rotation_state.wrapper_calls != 0) {
+            failures += Fail("rotationRejected");
+        }
+        engine.Close();
+    }
+    {
+        FakeState cross_state;
+        cross_state.out_ptr = output;
+        cross_state.use_hash_allowlist = true;
+        memcpy(cross_state.allowed_hash, kNativeHash, 32);
+        g_state = &cross_state;
+        HdrQualificationRecord records[2] = {record, record};
+        records[1].route = kRouteFrontVisidon;
+        records[1].cameraId = 1;
+        records[1].facing = 1;
+        memcpy(records[1].sensorName, "imx371\0\0", 8);
+        uint8_t other_hash[32];
+        memcpy(other_hash, kNativeHash, 32);
+        other_hash[0] ^= 0xff;
+        memcpy(records[1].nativeModuleSha256, other_hash, 32);
+        HdrJob front_job = job;
+        front_job.cameraId = 1;
+        front_job.facing = 1;
+        memcpy(front_job.sensorName, "imx371\0\0", 8);
+        memcpy(front_job.digest, other_hash, 32);
+        HdrEngine engine;
+        InitEngine(&engine, ops, records, 2);
+        if (engine.Open() != kHdrOk ||
+            engine.Process(front_job, frames, output) != kHdrDigestMismatch ||
+            cross_state.wrapper_calls != 0) {
+            failures += Fail("crossRecordDigestRejected");
+        }
+        engine.Close();
+    }
+    {
+        FakeState close_state;
+        close_state.out_ptr = output;
+        g_state = &close_state;
+        HdrEngine first;
+        HdrEngine second;
+        InitEngine(&first, ops, &record, 1);
+        InitEngine(&second, ops, &record, 1);
+        if (first.Open() != kHdrOk || second.Open() != kHdrOk) {
+            failures += Fail("twoEngineOpen");
+        }
+        close_state.close_engine = &second;
+        if (first.Process(job, frames, output) != kHdrOk ||
+            close_state.close_result != false) {
+            failures += Fail("closeInFlightRejected");
+        }
+        if (!second.Close() || close_state.close_calls != 1) {
+            failures += Fail("deferredCloseAfterFlush");
+        }
+        if (!first.Close() || close_state.close_calls != 2) {
+            failures += Fail("firstEngineClose");
         }
     }
     {

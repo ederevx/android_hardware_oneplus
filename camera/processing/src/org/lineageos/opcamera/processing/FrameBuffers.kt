@@ -21,6 +21,7 @@ package org.lineageos.opcamera.processing
 import android.os.SharedMemory
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class FrameBuffers private constructor(
     val spec: FrameSpec,
@@ -51,21 +52,56 @@ class FrameBuffers private constructor(
         }
 
         // Takes ownership of memory; the returned buffers unmap and close it.
-        fun map(spec: FrameSpec, memory: SharedMemory): FrameBuffers {
+        fun map(spec: FrameSpec, memory: SharedMemory): FrameBuffers =
+            mapAll(listOf(spec), memory).single()
+
+        // Maps one shared region once and slices every frame from it. The
+        // region is unmapped and the memory closed when the last view closes.
+        fun mapAll(
+            specs: List<FrameSpec>,
+            memory: SharedMemory
+        ): List<FrameBuffers> {
             val region = try {
                 memory.mapReadWrite()
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 memory.close()
+                if (error is OutOfMemoryError) {
+                    throw error
+                }
                 throw IllegalStateException("Unable to map shared memory", error)
             }
 
-            return try {
-                of(spec, region) {
+            val remaining = AtomicInteger(specs.size)
+            val released = AtomicBoolean(false)
+            val releaseRegion = {
+                if (released.compareAndSet(false, true)) {
                     unmapAndClose(region, memory)
                 }
-            } catch (error: RuntimeException) {
-                unmapAndClose(region, memory)
-                throw error
+            }
+            if (specs.isEmpty()) {
+                releaseRegion()
+                return emptyList()
+            }
+            val release = {
+                if (remaining.decrementAndGet() == 0) {
+                    releaseRegion()
+                }
+            }
+            val buffers = ArrayList<FrameBuffers>(specs.size)
+            var transferred = false
+            try {
+                for (spec in specs) {
+                    buffers.add(of(spec, region, release))
+                }
+                transferred = true
+                return buffers
+            } finally {
+                if (!transferred) {
+                    for (buffer in buffers) {
+                        buffer.close()
+                    }
+                    releaseRegion()
+                }
             }
         }
 

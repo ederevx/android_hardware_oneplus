@@ -92,6 +92,7 @@ struct HdrEngineOps {
                         const uint8_t expected[32]);
     bool (*narrow_address)(void *ctx, const void *ptr, uint32_t *out);
     bool (*is_32bit)(void *ctx);
+    bool (*debug_props_clear)(void *ctx);
 };
 
 const HdrEngineOps &PlatformHdrEngineOps();
@@ -105,7 +106,7 @@ class HdrEngine {
     int Open();
     int Process(const HdrJob &job, const uint8_t *const frames[3],
                 uint8_t *out);
-    void Close();
+    bool Close();
 
   private:
     void *Resolve(const char *name);
@@ -123,6 +124,7 @@ class HdrEngine {
     void *wrapper_front_;
     bool opened_;
     bool in_flight_;
+    uint8_t opened_module_sha256_[32];
 };
 
 }  // namespace hdr

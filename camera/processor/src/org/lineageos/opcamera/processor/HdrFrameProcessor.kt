@@ -18,6 +18,7 @@
 
 package org.lineageos.opcamera.processor
 
+import android.content.Context
 import java.nio.ByteBuffer
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -30,7 +31,10 @@ import org.lineageos.opcamera.processing.ProcessingStatus
 internal class HdrFrameProcessor private constructor(
     private val transport: HdrFrameTransport,
     private var handle: Long,
-    private val job: HdrJobSpec
+    private val job: HdrJobSpec,
+    private val context: Context?,
+    private var packed: Array<ByteBuffer>?,
+    private var nativeOutput: ByteBuffer?
 ) : FrameProcessor {
     private val lock = ReentrantLock()
 
@@ -39,7 +43,9 @@ internal class HdrFrameProcessor private constructor(
         inputs: List<FrameBuffers>,
         output: FrameBuffers
     ): ProcessingStatus = lock.withLock {
-        if (handle == 0L) {
+        val packedBuffers = packed
+        val nativeOutputBuffer = nativeOutput
+        if (handle == 0L || packedBuffers == null || nativeOutputBuffer == null) {
             return@withLock ProcessingStatus.NOT_OPEN
         }
         val parsed = HdrJobMetadata.parse(
@@ -54,27 +60,47 @@ internal class HdrFrameProcessor private constructor(
             return@withLock ProcessingStatus.BUSY
         }
         val watchdog = HdrJobGate.startWatchdog()
+        if (watchdog == null) {
+            HdrJobGate.release()
+            return@withLock ProcessingStatus.BACKEND_FAILURE
+        }
+        if (!HdrQuarantine.beginJob(context)) {
+            HdrJobGate.stopWatchdog(watchdog)
+            HdrJobGate.release()
+            return@withLock ProcessingStatus.BACKEND_FAILURE
+        }
         try {
-            val frameBytes = HdrFrameCodec.frameBytes(job.width, job.height)
-            val packed = Array(ProcessingMetadata.HDR_FRAME_COUNT) {
-                ByteBuffer.allocateDirect(frameBytes)
-            }
-            val nativeOutput = ByteBuffer.allocateDirect(frameBytes)
             for (slot in 0 until ProcessingMetadata.HDR_FRAME_COUNT) {
                 val source = inputs[job.canonicalIndex[slot]]
-                HdrFrameCodec.repack(source, job.width, job.height, packed[slot])
+                HdrFrameCodec.repack(
+                    source,
+                    job.width,
+                    job.height,
+                    packedBuffers[slot]
+                )
             }
-            val code = transport.process(handle, job.toNativeJob(), packed, nativeOutput)
+            val code = transport.process(
+                handle,
+                job.toNativeJob(),
+                packedBuffers,
+                nativeOutputBuffer
+            )
             if (code != RESULT_OK) {
                 return@withLock statusOf(code)
             }
-            HdrFrameCodec.unpack(nativeOutput, output, job.width, job.height)
+            HdrFrameCodec.unpack(
+                nativeOutputBuffer,
+                output,
+                job.width,
+                job.height
+            )
             ProcessingStatus.OK
         } catch (_: RuntimeException) {
             ProcessingStatus.BACKEND_FAILURE
         } catch (_: OutOfMemoryError) {
             ProcessingStatus.BACKEND_FAILURE
         } finally {
+            HdrQuarantine.finishJob(context)
             HdrJobGate.stopWatchdog(watchdog)
             HdrJobGate.release()
         }
@@ -83,6 +109,8 @@ internal class HdrFrameProcessor private constructor(
     override fun close() = lock.withLock {
         val current = handle
         handle = 0L
+        packed = null
+        nativeOutput = null
         if (current != 0L) {
             transport.close(current)
         }
@@ -114,7 +142,8 @@ internal class HdrFrameProcessor private constructor(
 
         fun open(
             transport: HdrFrameTransport,
-            request: ProcessingRequest
+            request: ProcessingRequest,
+            context: Context? = null
         ): HdrFrameProcessor? {
             val job = HdrJobMetadata.parse(
                 request.metadata,
@@ -131,7 +160,31 @@ internal class HdrFrameProcessor private constructor(
             if (handle == 0L) {
                 return null
             }
-            return HdrFrameProcessor(transport, handle, job)
+            val frameBytes = HdrFrameCodec.frameBytes(job.width, job.height)
+            val packed = try {
+                Array(ProcessingMetadata.HDR_FRAME_COUNT) {
+                    ByteBuffer.allocateDirect(frameBytes)
+                }
+            } catch (_: OutOfMemoryError) {
+                null
+            }
+            val nativeOutput = try {
+                if (packed == null) null else ByteBuffer.allocateDirect(frameBytes)
+            } catch (_: OutOfMemoryError) {
+                null
+            }
+            if (packed == null || nativeOutput == null) {
+                transport.close(handle)
+                return null
+            }
+            return HdrFrameProcessor(
+                transport,
+                handle,
+                job,
+                context,
+                packed,
+                nativeOutput
+            )
         }
     }
 }

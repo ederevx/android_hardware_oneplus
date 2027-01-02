@@ -33,6 +33,8 @@ internal object HdrJobGate {
         Thread(runnable, "hdr-watchdog").apply { isDaemon = true }
     }
 
+    internal var schedulerOverride: ((Runnable) -> ScheduledFuture<*>?)? = null
+
     fun tryAcquire(): Boolean = inFlight.compareAndSet(false, true)
 
     fun release() {
@@ -41,8 +43,9 @@ internal object HdrJobGate {
 
     fun startWatchdog(): ScheduledFuture<*>? =
         try {
-            scheduler.schedule(
-                Runnable { Process.killProcess(Process.myPid()) },
+            val task = Runnable { Process.killProcess(Process.myPid()) }
+            schedulerOverride?.invoke(task) ?: scheduler.schedule(
+                task,
                 DEADLINE_MS,
                 TimeUnit.MILLISECONDS
             )

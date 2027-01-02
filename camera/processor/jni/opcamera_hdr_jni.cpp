@@ -28,6 +28,52 @@ namespace {
 
 constexpr jsize kJobInts = 29;
 constexpr jsize kFrameCount = 3;
+constexpr int kMaxDeferredEngines = 32;
+
+opcamera::hdr::HdrEngine *g_deferred[kMaxDeferredEngines] = {};
+int g_deferred_count = 0;
+volatile int g_deferred_lock = 0;
+
+void LockDeferred() {
+    while (__sync_lock_test_and_set(&g_deferred_lock, 1)) {
+    }
+}
+
+void UnlockDeferred() {
+    __sync_lock_release(&g_deferred_lock);
+}
+
+void SweepDeferredLocked() {
+    for (int i = 0; i < g_deferred_count;) {
+        if (g_deferred[i]->Close()) {
+            free(g_deferred[i]);
+            g_deferred[i] = g_deferred[--g_deferred_count];
+            g_deferred[g_deferred_count] = nullptr;
+        } else {
+            ++i;
+        }
+    }
+}
+
+void CloseOrDefer(opcamera::hdr::HdrEngine *engine) {
+    if (engine == nullptr) {
+        return;
+    }
+    LockDeferred();
+    SweepDeferredLocked();
+    if (engine->Close()) {
+        free(engine);
+    } else if (g_deferred_count < kMaxDeferredEngines) {
+        g_deferred[g_deferred_count++] = engine;
+    }
+    UnlockDeferred();
+}
+
+void SweepDeferred() {
+    LockDeferred();
+    SweepDeferredLocked();
+    UnlockDeferred();
+}
 
 opcamera::hdr::HdrEngine *FromHandle(jlong handle) {
     return reinterpret_cast<opcamera::hdr::HdrEngine *>(
@@ -86,6 +132,7 @@ Java_org_lineageos_opcamera_processor_HdrFrameBridge_nativeOpen(
     if (sizeof(void *) != 4) {
         return 0;
     }
+    SweepDeferred();
     opcamera::hdr::HdrEngine *engine = static_cast<opcamera::hdr::HdrEngine *>(
             calloc(1, sizeof(opcamera::hdr::HdrEngine)));
     if (engine == nullptr) {
@@ -150,11 +197,7 @@ extern "C" JNIEXPORT void JNICALL
 Java_org_lineageos_opcamera_processor_HdrFrameBridge_nativeClose(
         JNIEnv *, jclass, jlong handle) {
     opcamera::hdr::HdrEngine *engine = FromHandle(handle);
-    if (engine == nullptr) {
-        return;
-    }
-    engine->Close();
-    free(engine);
+    CloseOrDefer(engine);
 }
 
 extern "C" JNIEXPORT jobjectArray JNICALL

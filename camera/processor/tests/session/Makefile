@@ -33,6 +33,7 @@ SHARED_STUBS := \
 	../../../processing/tests/stubs/android/os/Parcel.kt \
 	../../../processing/tests/stubs/android/os/Parcelable.kt \
 	../authorization/stubs/android/content/Context.kt \
+	../authorization/stubs/android/content/SharedPreferences.kt \
 	../authorization/stubs/android/content/pm/ApplicationInfo.kt \
 	../authorization/stubs/android/content/pm/PackageManager.kt \
 	../authorization/stubs/android/os/Binder.kt

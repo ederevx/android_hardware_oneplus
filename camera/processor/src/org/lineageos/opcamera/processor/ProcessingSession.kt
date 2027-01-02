@@ -133,32 +133,30 @@ internal class ProcessingSession(
                 return@withLock
             }
 
-            val inputs = ArrayList<FrameBuffers>(request.inputs.frames.size)
-            for (frame in request.inputs.frames) {
-                val buffers = try {
-                    FrameBuffers.map(frame, inputMemory)
-                } catch (error: RuntimeException) {
-                    Log.w(TAG, "input mapping failed", error)
-                    status = ProcessingStatus.INVALID_FRAME
-                    cleanup = {
-                        try {
-                            closeInputs(inputs)
-                        } finally {
-                            try {
-                                outputMemory.close()
-                            } finally {
-                                backend.close()
-                            }
-                        }
-                    }
-                    return@withLock
+            val inputs = try {
+                FrameBuffers.mapAll(request.inputs.frames, inputMemory)
+            } catch (error: Throwable) {
+                if (error !is RuntimeException && error !is OutOfMemoryError) {
+                    throw error
                 }
-                inputs.add(buffers)
+                Log.w(TAG, "input mapping failed", error)
+                status = ProcessingStatus.INVALID_FRAME
+                cleanup = {
+                    try {
+                        outputMemory.close()
+                    } finally {
+                        backend.close()
+                    }
+                }
+                return@withLock
             }
 
             val output = try {
                 FrameBuffers.map(request.output, outputMemory)
-            } catch (error: RuntimeException) {
+            } catch (error: Throwable) {
+                if (error !is RuntimeException && error !is OutOfMemoryError) {
+                    throw error
+                }
                 Log.w(TAG, "output mapping failed", error)
                 status = ProcessingStatus.INVALID_FRAME
                 cleanup = {

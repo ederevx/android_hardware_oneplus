@@ -24,12 +24,15 @@ import android.os.IBinder
 
 class OpCameraProcessingService : Service() {
     private val authorizer by lazy {
-        ProxyCallerAuthorizer(applicationContext)
+        ProxyCallerAuthorizer(
+            applicationContext,
+            setOf(ProxyCallerPolicy.APERTURE_PACKAGE)
+        )
     }
 
     private val registry = ProcessingSessionRegistry()
     private val backends = RequestFrameProcessorProvider { request ->
-        HdrBackendFactory.create(request)
+        HdrBackendFactory.create(applicationContext, request)
     }
     private val factory by lazy {
         ProcessingSessionFactoryBinder(authorizer, registry, backends)
